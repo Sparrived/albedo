@@ -841,13 +841,13 @@ func splitForDelivery(text string) []string {
 		return nil
 	}
 	runes := []rune(text)
-	if strings.Contains(text, "```") || strings.Count(text, "\n") >= 4 || len(runes) > 260 || len(runes) <= 36 {
+	if strings.Contains(text, "```") || strings.Count(text, "\n") >= 4 || len(runes) > 260 || len(runes) <= 22 {
 		return []string{text}
 	}
 	matches := sentenceSplitRe.FindAllString(text, -1)
 	var out []string
 	var cur strings.Builder
-	const minChunkRunes = 30
+	const minChunkRunes = 20
 	const maxBubbles = 3
 	for _, m := range matches {
 		part := strings.TrimSpace(m)

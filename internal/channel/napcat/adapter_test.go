@@ -7,7 +7,7 @@ import (
 )
 
 func TestSplitForDeliveryAndTypingDelay(t *testing.T) {
-	short := splitForDelivery("在呢在呢！临雀怎么啦，大半夜找本猫？")
+	short := splitForDelivery("在呢在呢！找本猫干嘛？")
 	if len(short) != 1 {
 		t.Fatalf("expected 1 bubble for short text, got %d: %v", len(short), short)
 	}
