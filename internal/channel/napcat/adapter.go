@@ -527,14 +527,31 @@ func (a *Adapter) Send(ctx context.Context, msg channel.OutgoingMessage) (string
 		}
 	}
 
-	// 3. Images and stickers via base64:// (works cleanly across Docker container boundaries).
-	for _, p := range append(append([]string{}, msg.ImagePaths...), msg.StickerPaths...) {
+	// 3. Normal images via base64:// (works cleanly across Docker container boundaries).
+	for _, p := range msg.ImagePaths {
 		b64, rerr := fileToBase64URI(p)
 		if rerr != nil {
 			return lastMsgID, rerr
 		}
 		mid, serr := a.sendSegments(ctx, isGroup, targetID, []map[string]any{
 			{"type": "image", "data": map[string]any{"file": b64}},
+		})
+		if serr != nil {
+			return lastMsgID, serr
+		}
+		if mid != "" {
+			lastMsgID = mid
+		}
+	}
+
+	// 3b. Stickers carry sub_type="1" so QQ renders them at sticker size instead of full image size.
+	for _, p := range msg.StickerPaths {
+		b64, rerr := fileToBase64URI(p)
+		if rerr != nil {
+			return lastMsgID, rerr
+		}
+		mid, serr := a.sendSegments(ctx, isGroup, targetID, []map[string]any{
+			{"type": "image", "data": map[string]any{"file": b64, "sub_type": "1"}},
 		})
 		if serr != nil {
 			return lastMsgID, serr
