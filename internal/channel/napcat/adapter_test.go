@@ -45,6 +45,7 @@ func TestAlbedoMarkdownCardDetectionAndHTML(t *testing.T) {
 		"<blockquote>映照真实世界，不做精密木偶。</blockquote>",
 		`<figure class="code-block">`,
 		`<span class="code-lang">go</span>`,
+		`color:#86efac`, // highlighted string token in Albedo Observatory palette
 		"<table><thead><tr>",
 		"albedo · reflected from live space",
 	} {

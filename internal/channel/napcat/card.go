@@ -11,7 +11,70 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/alecthomas/chroma/v2"
+	chromahtml "github.com/alecthomas/chroma/v2/formatters/html"
+	"github.com/alecthomas/chroma/v2/lexers"
 )
+
+var (
+	albedoCodeStyle = chroma.MustNewStyle("albedo-observatory", chroma.StyleEntries{
+		chroma.Background:          "#e2e8f0 bg:#111827",
+		chroma.Comment:             "italic #64748b",
+		chroma.Keyword:             "bold #93c5fd",
+		chroma.KeywordType:         "#c4b5fd",
+		chroma.Operator:            "#94a3b8",
+		chroma.Punctuation:         "#94a3b8",
+		chroma.NameFunction:        "#7dd3fc",
+		chroma.NameClass:           "bold #c4b5fd",
+		chroma.NameBuiltin:         "#a5b4fc",
+		chroma.NameDecorator:       "#f0abfc",
+		chroma.NameTag:             "bold #93c5fd",
+		chroma.NameAttribute:       "#cbd5e1",
+		chroma.LiteralString:       "#86efac",
+		chroma.LiteralStringEscape: "#fde68a",
+		chroma.LiteralNumber:       "#fda4af",
+		chroma.GenericInserted:     "#86efac",
+		chroma.GenericDeleted:      "#fca5a5",
+		chroma.GenericHeading:      "bold #e2e8f0",
+		chroma.Error:               "#fca5a5",
+	})
+	codeLangAliases = map[string]string{
+		"yml": "yaml", "jsonc": "json", "patch": "diff", "kt": "kotlin",
+		"sh": "bash", "shell": "bash", "zsh": "bash", "py": "python", "ts": "typescript", "js": "javascript",
+	}
+)
+
+func highlightCodeHTML(code, lang string) string {
+	key := strings.ToLower(strings.TrimSpace(lang))
+	if alias, ok := codeLangAliases[key]; ok {
+		key = alias
+	}
+	var lexer chroma.Lexer
+	if key != "" {
+		lexer = lexers.Get(key)
+	}
+	if lexer == nil {
+		lexer = lexers.Analyse(code)
+	}
+	if lexer == nil {
+		return html.EscapeString(code)
+	}
+	lexer = chroma.Coalesce(lexer)
+	it, err := lexer.Tokenise(nil, code)
+	if err != nil {
+		return html.EscapeString(code)
+	}
+	formatter := chromahtml.New(
+		chromahtml.PreventSurroundingPre(true),
+		chromahtml.WithClasses(false),
+	)
+	var buf bytes.Buffer
+	if err := formatter.Format(&buf, albedoCodeStyle, it); err != nil {
+		return html.EscapeString(code)
+	}
+	return buf.String()
+}
 
 const (
 	cardMaxContentRunes = 12000
@@ -584,7 +647,7 @@ func renderMarkdownBody(content string) string {
 		}
 		blocks = append(blocks, fmt.Sprintf(
 			`<figure class="code-block"><div class="code-head"><span class="code-phase"><i></i><i></i><i></i></span>%s</div><pre><code>%s</code></pre></figure>`,
-			langBadge, html.EscapeString(strings.Join(codeLines, "\n")),
+			langBadge, highlightCodeHTML(strings.Join(codeLines, "\n"), codeLang),
 		))
 		codeLines = nil
 		codeLang = ""
