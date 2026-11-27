@@ -84,7 +84,7 @@ func (t *sendMessageTool) Definition() llm.ToolDefinition {
 			Description: "向指定通道发送消息（支持文字、本地图片、本地文件、表情包、引用回复、@某人、戳一戳）。不传 channel 时默认发回触发本轮的通道。",
 			Parameters: schema(map[string]any{
 				"channel":    map[string]any{"type": "string", "description": "目标通道 ID，如 qq:private:123456 或 qq:group:987654；留空则发回当前通道"},
-				"text":       map[string]any{"type": "string", "description": "消息正文（可为空，例如只发表情包或图片或戳一戳）"},
+				"text":          map[string]any{"type": "string", "description": "要发出去的口语聊天正文，只写说出口的话（表情与互动通过 stickers 或 poke_user 表达；可为空）"},
 				"images":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "要发送的本地图片路径列表（支持 ~/ 开头）"},
 				"files":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "要发送的本地文件路径列表（支持 ~/ 开头）"},
 				"stickers":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "要发送的表情包名称列表（来自可用表情包名）"},
