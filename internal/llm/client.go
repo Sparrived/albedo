@@ -1,0 +1,450 @@
+package llm
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"mime/multipart"
+	"net/http"
+	"net/textproto"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"time"
+)
+
+const (
+	chatCompletionsPath  = "/v1/chat/completions"
+	imageGenerationsPath = "/v1/images/generations"
+	imageEditsPath       = "/v1/images/edits"
+	maxErrorBodyBytes    = 1 << 20
+	imageUserAgent       = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
+)
+
+// Client is a native Go AMKR client with SSE chunk-silence watchdog, local image
+// inlining, and image generation/editing support.
+type Client struct {
+	BaseURL      string
+	APIKey       string
+	Workspace    string
+	ChunkTimeout time.Duration
+	ImageTimeout time.Duration
+	MaxRetries   int
+	HTTPClient   *http.Client
+}
+
+// NewClient creates an AMKR client. HTTPClient.Timeout is intentionally 0 so
+// streaming calls use per-chunk silence timeouts instead of total timeouts.
+func NewClient(baseURL, apiKey, workspace string, chunkTimeout, imageTimeout time.Duration, maxRetries int) *Client {
+	if chunkTimeout <= 0 {
+		chunkTimeout = 60 * time.Second
+	}
+	if imageTimeout <= 0 {
+		imageTimeout = 120 * time.Second
+	}
+	if maxRetries < 0 {
+		maxRetries = 0
+	}
+	return &Client{
+		BaseURL:      strings.TrimRight(strings.TrimSpace(baseURL), "/"),
+		APIKey:       strings.TrimSpace(apiKey),
+		Workspace:    strings.TrimSpace(workspace),
+		ChunkTimeout: chunkTimeout,
+		ImageTimeout: imageTimeout,
+		MaxRetries:   maxRetries,
+		HTTPClient:   &http.Client{Transport: http.DefaultTransport},
+	}
+}
+
+// Chat sends one streaming chat completion request to AMKR with retries on transient errors.
+func (c *Client) Chat(ctx context.Context, req ChatRequest) (*ChatResult, error) {
+	var lastErr error
+	for attempt := 0; attempt <= c.MaxRetries; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(time.Duration(attempt) * 800 * time.Millisecond):
+			}
+		}
+		res, err := c.chatOnce(ctx, req)
+		if err == nil {
+			return res, nil
+		}
+		lastErr = err
+		var llmErr *Error
+		if !errors.As(err, &llmErr) || !llmErr.Retryable {
+			return nil, err
+		}
+	}
+	return nil, lastErr
+}
+
+func (c *Client) chatOnce(ctx context.Context, req ChatRequest) (*ChatResult, error) {
+	payload, err := buildChatPayload(req)
+	if err != nil {
+		return nil, &Error{Code: "REQUEST_BUILD", Message: err.Error()}
+	}
+
+	reqCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, c.BaseURL+chatCompletionsPath, bytes.NewReader(payload))
+	if err != nil {
+		return nil, &Error{Code: "CONNECTION", Message: err.Error(), Retryable: true}
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	if c.APIKey != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+c.APIKey)
+	}
+	if c.Workspace != "" {
+		httpReq.Header.Set("X-AMKR-Workspace", c.Workspace)
+	}
+
+	wd := newWatchdog(c.ChunkTimeout, cancel)
+	defer wd.stop()
+	started := time.Now()
+
+	resp, err := c.HTTPClient.Do(httpReq)
+	if err != nil {
+		if wd.fired() {
+			return nil, &Error{Code: "TIMEOUT", Message: fmt.Sprintf("stream silent for %s", c.ChunkTimeout), Retryable: true}
+		}
+		return nil, &Error{Code: "CONNECTION", Message: err.Error(), Retryable: true}
+	}
+	defer resp.Body.Close()
+
+	body := &idleReader{ReadCloser: resp.Body, wd: wd}
+	if resp.StatusCode >= 400 {
+		raw, _ := io.ReadAll(io.LimitReader(body, maxErrorBodyBytes))
+		return nil, statusToError(resp.StatusCode, string(raw))
+	}
+
+	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	var res *ChatResult
+	if strings.Contains(ct, "text/event-stream") {
+		res, err = aggregateSSE(body, req.OnDelta)
+		if err != nil {
+			if wd.fired() {
+				return nil, &Error{Code: "TIMEOUT", Message: fmt.Sprintf("stream silent for %s", c.ChunkTimeout), Retryable: true}
+			}
+			var llmErr *Error
+			if errors.As(err, &llmErr) {
+				return nil, llmErr
+			}
+			return nil, &Error{Code: "CONNECTION", Message: err.Error(), Retryable: true}
+		}
+	} else {
+		raw, readErr := io.ReadAll(body)
+		if readErr != nil {
+			if wd.fired() {
+				return nil, &Error{Code: "TIMEOUT", Message: fmt.Sprintf("read silent for %s", c.ChunkTimeout), Retryable: true}
+			}
+			return nil, &Error{Code: "CONNECTION", Message: readErr.Error(), Retryable: true}
+		}
+		res, err = parseJSONCompletion(raw, resp.StatusCode)
+		if err != nil {
+			return nil, err
+		}
+	}
+	res.UpstreamMs = float64(time.Since(started).Milliseconds())
+	return res, nil
+}
+
+// buildChatPayload builds an AMKR-compliant request body: stream=true, include_usage=true,
+// no sampling parameters, and local image paths converted to base64 data URLs.
+func buildChatPayload(req ChatRequest) ([]byte, error) {
+	msgs := make([]Message, 0, len(req.Messages)+1)
+	if strings.TrimSpace(req.SystemPrompt) != "" {
+		msgs = append(msgs, Message{Role: "system", Content: req.SystemPrompt})
+	}
+	for _, m := range req.Messages {
+		inlined, err := inlineLocalImages(m)
+		if err != nil {
+			return nil, err
+		}
+		msgs = append(msgs, inlined)
+	}
+	payload := map[string]any{
+		"model":          req.Model,
+		"messages":       msgs,
+		"stream":         true,
+		"stream_options": map[string]any{"include_usage": true},
+	}
+	if len(req.Tools) > 0 {
+		payload["tools"] = req.Tools
+	}
+	if req.ToolChoice != nil {
+		payload["tool_choice"] = req.ToolChoice
+	}
+	return json.Marshal(payload)
+}
+
+func inlineLocalImages(m Message) (Message, error) {
+	parts, ok := m.Content.([]ContentPart)
+	if !ok || len(parts) == 0 {
+		return m, nil
+	}
+	copied := make([]ContentPart, len(parts))
+	for i, part := range parts {
+		copied[i] = part
+		if part.Type == "image_url" && part.ImageURL != nil {
+			u := strings.TrimSpace(part.ImageURL.URL)
+			if u != "" && !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") && !strings.HasPrefix(u, "data:") {
+				dataURL, err := fileToDataURL(u)
+				if err != nil {
+					return m, fmt.Errorf("inline image %s: %w", u, err)
+				}
+				copied[i].ImageURL = &ImageURL{URL: dataURL}
+			}
+		}
+	}
+	m.Content = copied
+	return m, nil
+}
+
+func fileToDataURL(path string) (string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	mime := detectImageMIME(data, path)
+	return "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(data), nil
+}
+
+func detectImageMIME(data []byte, path string) string {
+	if len(data) >= 4 {
+		if bytes.HasPrefix(data, []byte{0x89, 'P', 'N', 'G'}) {
+			return "image/png"
+		}
+		if bytes.HasPrefix(data, []byte{0xFF, 0xD8, 0xFF}) {
+			return "image/jpeg"
+		}
+		if bytes.HasPrefix(data, []byte("GIF8")) {
+			return "image/gif"
+		}
+		if len(data) >= 12 && bytes.HasPrefix(data, []byte("RIFF")) && bytes.Equal(data[8:12], []byte("WEBP")) {
+			return "image/webp"
+		}
+	}
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".jpg", ".jpeg":
+		return "image/jpeg"
+	case ".gif":
+		return "image/gif"
+	case ".webp":
+		return "image/webp"
+	default:
+		return "image/png"
+	}
+}
+
+// GenerateImage calls AMKR /v1/images/generations or /v1/images/edits (with JSON fallback).
+func (c *Client) GenerateImage(ctx context.Context, req ImageRequest) (*ImageResult, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, c.ImageTimeout)
+	defer cancel()
+	started := time.Now()
+
+	var resp *http.Response
+	var endpoint string
+	var err error
+
+	if len(req.ReferencePaths) == 0 {
+		body, _ := json.Marshal(map[string]string{"model": req.Model, "prompt": req.Prompt})
+		resp, err = c.postImage(reqCtx, c.BaseURL+imageGenerationsPath, bytes.NewReader(body), "application/json")
+		endpoint = "generations"
+	} else {
+		form, ct, ferr := buildEditMultipart(req)
+		if ferr != nil {
+			return nil, ferr
+		}
+		resp, err = c.postImage(reqCtx, c.BaseURL+imageEditsPath, form, ct)
+		endpoint = "edits"
+		if err == nil && resp.StatusCode >= 400 && resp.StatusCode < 500 &&
+			resp.StatusCode != http.StatusUnauthorized && resp.StatusCode != http.StatusForbidden &&
+			resp.StatusCode != http.StatusRequestTimeout && resp.StatusCode != http.StatusTooManyRequests {
+			resp.Body.Close()
+			jbody, jerr := buildEditJSON(req)
+			if jerr != nil {
+				return nil, jerr
+			}
+			resp, err = c.postImage(reqCtx, c.BaseURL+imageEditsPath, bytes.NewReader(jbody), "application/json")
+			endpoint = "edits_json"
+		}
+	}
+	if err != nil {
+		return nil, &Error{Code: "CONNECTION", Message: err.Error(), Retryable: true}
+	}
+	defer resp.Body.Close()
+
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, &Error{Code: "CONNECTION", Message: err.Error(), Retryable: true}
+	}
+	if resp.StatusCode >= 400 {
+		return nil, statusToError(resp.StatusCode, string(raw))
+	}
+
+	var parsed struct {
+		Data []struct {
+			B64JSON string `json:"b64_json"`
+			URL     string `json:"url"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil || len(parsed.Data) == 0 {
+		return nil, &Error{Code: "INVALID_RESPONSE", Message: "invalid image response"}
+	}
+	item := parsed.Data[0]
+	var imgBytes []byte
+	if item.B64JSON != "" {
+		imgBytes, err = base64.StdEncoding.DecodeString(item.B64JSON)
+		if err != nil {
+			return nil, &Error{Code: "INVALID_RESPONSE", Message: err.Error()}
+		}
+	} else if item.URL != "" {
+		dlReq, err := http.NewRequestWithContext(reqCtx, http.MethodGet, item.URL, nil)
+		if err != nil {
+			return nil, err
+		}
+		dlReq.Header.Set("User-Agent", imageUserAgent)
+		dlResp, err := c.HTTPClient.Do(dlReq)
+		if err != nil {
+			return nil, err
+		}
+		defer dlResp.Body.Close()
+		imgBytes, err = io.ReadAll(dlResp.Body)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		return nil, &Error{Code: "INVALID_RESPONSE", Message: "image response has neither b64_json nor url"}
+	}
+
+	return &ImageResult{
+		Bytes:      imgBytes,
+		MimeType:   detectImageMIME(imgBytes, item.URL),
+		Endpoint:   endpoint,
+		UpstreamMs: float64(time.Since(started).Milliseconds()),
+	}, nil
+}
+
+func (c *Client) postImage(ctx context.Context, url string, body io.Reader, contentType string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, body)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", contentType)
+	req.Header.Set("User-Agent", imageUserAgent)
+	if c.APIKey != "" {
+		req.Header.Set("Authorization", "Bearer "+c.APIKey)
+	}
+	if c.Workspace != "" {
+		req.Header.Set("X-AMKR-Workspace", c.Workspace)
+	}
+	return c.HTTPClient.Do(req)
+}
+
+func buildEditMultipart(req ImageRequest) (*bytes.Buffer, string, error) {
+	buf := &bytes.Buffer{}
+	w := multipart.NewWriter(buf)
+	_ = w.WriteField("model", req.Model)
+	_ = w.WriteField("prompt", req.Prompt)
+	for _, p := range req.ReferencePaths {
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return nil, "", fmt.Errorf("read reference image %s: %w", p, err)
+		}
+		mime := detectImageMIME(data, p)
+		hdr := make(textproto.MIMEHeader)
+		hdr.Set("Content-Disposition", fmt.Sprintf("form-data; name=%q; filename=%q", "image", filepath.Base(p)))
+		hdr.Set("Content-Type", mime)
+		part, err := w.CreatePart(hdr)
+		if err != nil {
+			return nil, "", err
+		}
+		if _, err := part.Write(data); err != nil {
+			return nil, "", err
+		}
+	}
+	if err := w.Close(); err != nil {
+		return nil, "", err
+	}
+	return buf, w.FormDataContentType(), nil
+}
+
+func buildEditJSON(req ImageRequest) ([]byte, error) {
+	images := make([]map[string]string, 0, len(req.ReferencePaths))
+	for _, p := range req.ReferencePaths {
+		durl, err := fileToDataURL(p)
+		if err != nil {
+			return nil, err
+		}
+		images = append(images, map[string]string{"image_url": durl})
+	}
+	return json.Marshal(map[string]any{
+		"model":  req.Model,
+		"prompt": req.Prompt,
+		"images": images,
+	})
+}
+
+func statusToError(status int, body string) error {
+	retryable := status == http.StatusTooManyRequests || status == http.StatusRequestTimeout || status >= 500
+	code := "UPSTREAM_ERROR"
+	if status == http.StatusUnauthorized || status == http.StatusForbidden {
+		code = "AUTH_ERROR"
+	} else if status == http.StatusTooManyRequests {
+		code = "RATE_LIMITED"
+	}
+	if len(body) > 400 {
+		body = body[:400]
+	}
+	return &Error{Code: code, Message: strings.TrimSpace(body), StatusCode: status, Retryable: retryable}
+}
+
+type watchdog struct {
+	timeout time.Duration
+	timer   *time.Timer
+	tripped atomic.Bool
+}
+
+func newWatchdog(timeout time.Duration, cancel context.CancelFunc) *watchdog {
+	w := &watchdog{timeout: timeout}
+	w.timer = time.AfterFunc(timeout, func() {
+		w.tripped.Store(true)
+		cancel()
+	})
+	return w
+}
+
+func (w *watchdog) reset() {
+	if !w.tripped.Load() {
+		w.timer.Reset(w.timeout)
+	}
+}
+
+func (w *watchdog) stop() {
+	w.timer.Stop()
+}
+
+func (w *watchdog) fired() bool {
+	return w.tripped.Load()
+}
+
+type idleReader struct {
+	io.ReadCloser
+	wd *watchdog
+}
+
+func (r *idleReader) Read(p []byte) (int, error) {
+	n, err := r.ReadCloser.Read(p)
+	if n > 0 {
+		r.wd.reset()
+	}
+	return n, err
+}
