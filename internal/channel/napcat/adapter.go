@@ -500,8 +500,52 @@ func (a *Adapter) Send(ctx context.Context, msg channel.OutgoingMessage) (string
 
 	var lastMsgID string
 
-	// 2. Text (naturally split for chat delivery, keeping code blocks intact).
-	chunks := splitForDelivery(msg.Text)
+	// 2. Rich Markdown or long text -> Albedo Note Card PNG + copyable forward message.
+	sentTextAsCard := false
+	if strings.TrimSpace(msg.Text) != "" && ShouldRenderAsCard(msg.Text) {
+		sentTextAsCard = true
+		now := time.Now().In(a.being.Config.Location())
+		pngBytes, rerr := RenderCardPNG(ctx, a.being.Config.Name, msg.Text, now)
+		if rerr == nil && len(pngBytes) > 0 {
+			var segs []map[string]any
+			if msg.ReplyToID != "" {
+				segs = append(segs, map[string]any{"type": "reply", "data": map[string]any{"id": msg.ReplyToID}})
+			}
+			if isGroup {
+				for _, uid := range msg.MentionIDs {
+					if uid = strings.TrimSpace(uid); uid != "" {
+						segs = append(segs, map[string]any{"type": "at", "data": map[string]any{"qq": uid}})
+					}
+				}
+			}
+			segs = append(segs, map[string]any{
+				"type": "image",
+				"data": map[string]any{"file": "base64://" + base64.StdEncoding.EncodeToString(pngBytes)},
+			})
+			mid, serr := a.sendSegments(ctx, isGroup, targetID, segs)
+			if serr != nil {
+				return lastMsgID, serr
+			}
+			if mid != "" {
+				lastMsgID = mid
+			}
+			if err := sleepCtx(ctx, 700*time.Millisecond); err != nil {
+				return lastMsgID, err
+			}
+		} else if rerr != nil {
+			a.logger.Warn("albedo card render failed, falling back to forward message only", "err", rerr)
+		}
+		// Always follow up with a copyable forward message containing the full raw text.
+		if err := a.sendForwardText(ctx, isGroup, targetID, msg.Text); err != nil {
+			return lastMsgID, err
+		}
+	}
+
+	// 2b. Ordinary casual chat text (naturally packed bubbles + human-like typing cadence).
+	var chunks []string
+	if !sentTextAsCard {
+		chunks = splitForDelivery(msg.Text)
+	}
 	for i, chunk := range chunks {
 		var segs []map[string]any
 		if i == 0 && msg.ReplyToID != "" {
@@ -532,7 +576,7 @@ func (a *Adapter) Send(ctx context.Context, msg channel.OutgoingMessage) (string
 
 	// 3. Normal images via base64:// (works cleanly across Docker container boundaries).
 	for _, p := range msg.ImagePaths {
-		if len(chunks) > 0 {
+		if len(chunks) > 0 || sentTextAsCard {
 			if err := sleepCtx(ctx, 800*time.Millisecond); err != nil {
 				return lastMsgID, err
 			}
@@ -554,7 +598,7 @@ func (a *Adapter) Send(ctx context.Context, msg channel.OutgoingMessage) (string
 
 	// 3b. Stickers carry sub_type="1" so QQ renders them at sticker size instead of full image size.
 	for i, p := range msg.StickerPaths {
-		if len(chunks) > 0 || len(msg.ImagePaths) > 0 || i > 0 {
+		if len(chunks) > 0 || sentTextAsCard || len(msg.ImagePaths) > 0 || i > 0 {
 			jitter := time.Duration(rand.Intn(400)) * time.Millisecond
 			if err := sleepCtx(ctx, 750*time.Millisecond+jitter); err != nil {
 				return lastMsgID, err
@@ -625,6 +669,39 @@ func (a *Adapter) sendSegments(ctx context.Context, isGroup bool, targetID strin
 	}
 	_ = json.Unmarshal(resp.Data, &out)
 	return idString(out.MessageID), nil
+}
+
+func (a *Adapter) sendForwardText(ctx context.Context, isGroup bool, targetID, text string) error {
+	uin := a.resolveSelfID(nil)
+	if uin == "" {
+		uin = "10000"
+	}
+	nickname := strings.TrimSpace(a.being.Config.Name)
+	if nickname == "" {
+		nickname = "月白"
+	}
+	parts := SplitForwardNodes(text, forwardNodeMaxRunes)
+	nodes := make([]map[string]any, 0, len(parts))
+	for _, part := range parts {
+		nodes = append(nodes, map[string]any{
+			"type": "node",
+			"data": map[string]any{
+				"uin":      uin,
+				"nickname": nickname,
+				"content": []map[string]any{
+					{"type": "text", "data": map[string]any{"text": part}},
+				},
+			},
+		})
+	}
+	action := "send_private_forward_msg"
+	params := map[string]any{"user_id": toIntOrString(targetID), "messages": nodes}
+	if isGroup {
+		action = "send_group_forward_msg"
+		params = map[string]any{"group_id": toIntOrString(targetID), "messages": nodes}
+	}
+	_, err := a.callAPI(ctx, action, params)
+	return err
 }
 
 func (a *Adapter) callAPI(ctx context.Context, action string, params map[string]any) (onebotResp, error) {
