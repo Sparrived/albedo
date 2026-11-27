@@ -32,6 +32,9 @@ func RegisterBuiltin(b *core.Being) {
 	b.Tools.Register(&scheduleWakeTool{})
 	b.Tools.Register(&cancelWakeTool{})
 	b.Tools.Register(&webFetchTool{})
+	b.Tools.Register(&webSearchTool{})
+	b.Tools.Register(&browseWorldFeedTool{})
+	b.Tools.Register(&manageSubscriptionsTool{})
 	b.Tools.Register(&readImageTool{})
 	b.Tools.Register(&generateImageTool{})
 }

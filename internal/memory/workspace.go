@@ -10,7 +10,46 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"gopkg.in/yaml.v3"
 )
+
+// Subscription defines one RSS/Atom/GitHub feed the being follows on her own.
+type Subscription struct {
+	Name string   `yaml:"name"`
+	URL  string   `yaml:"url"`
+	Tags []string `yaml:"tags,omitempty"`
+}
+
+type subscriptionsFile struct {
+	Subscriptions []Subscription `yaml:"subscriptions"`
+}
+
+// LoadSubscriptions reads memory/subscriptions.yaml (returns empty slice if absent).
+func (w *Workspace) LoadSubscriptions() ([]Subscription, error) {
+	path := filepath.Join(w.DataDir, "memory", "subscriptions.yaml")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var doc subscriptionsFile
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		return nil, err
+	}
+	return doc.Subscriptions, nil
+}
+
+// SaveSubscriptions atomically persists memory/subscriptions.yaml.
+func (w *Workspace) SaveSubscriptions(subs []Subscription) error {
+	raw, err := yaml.Marshal(subscriptionsFile{Subscriptions: subs})
+	if err != nil {
+		return err
+	}
+	return w.WriteNote("memory/subscriptions.yaml", string(raw), false)
+}
 
 // Workspace manages a Being's transparent Markdown memory files and home overview.
 type Workspace struct {

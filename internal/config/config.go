@@ -42,13 +42,14 @@ type LLMConfig struct {
 
 // LoopConfig controls event debouncing, attention windows, and turn execution.
 type LoopConfig struct {
-	GroupDebounceMs       int `yaml:"group_debounce_ms"`
-	PrivateDebounceMs     int `yaml:"private_debounce_ms"`
-	HistoryMessages       int `yaml:"history_messages"`
-	MaxMemoryChars        int `yaml:"max_memory_chars"`
-	ActiveWindowSeconds   int `yaml:"active_window_seconds"`   // sliding window after addressed/speaking where follow-ups need no @
-	GlanceMinMessages     int `yaml:"glance_min_messages"`     // ambient group messages accumulated before a cheap glance
-	GlanceCooldownSeconds int `yaml:"glance_cooldown_seconds"` // min gap between ambient glances; 0 disables ambient glance
+	GroupDebounceMs       int     `yaml:"group_debounce_ms"`
+	PrivateDebounceMs     int     `yaml:"private_debounce_ms"`
+	HistoryMessages       int     `yaml:"history_messages"`
+	MaxMemoryChars        int     `yaml:"max_memory_chars"`
+	ActiveWindowSeconds   int     `yaml:"active_window_seconds"`   // sliding window after addressed/speaking where follow-ups need no @
+	GlanceMinMessages     int     `yaml:"glance_min_messages"`     // ambient group messages accumulated before a cheap glance
+	GlanceCooldownSeconds int     `yaml:"glance_cooldown_seconds"` // min gap between ambient glances; 0 disables ambient glance
+	IdleWanderHours       float64 `yaml:"idle_wander_hours"`       // organic wake after prolonged quiet (with jitter, skips deep night); 0 disables
 }
 
 // GuardConfig enforces minimal physical guardrails without scripting personality.
@@ -89,11 +90,13 @@ type MCPServer struct {
 	Deny    []string          `yaml:"deny"`
 }
 
-// SensorsConfig configures lightweight external world event inputs.
+// SensorsConfig configures lightweight external world event inputs and RSS/Atom feeds.
 type SensorsConfig struct {
-	WebhookListen string       `yaml:"webhook_listen"`
-	WebhookSecret string       `yaml:"webhook_secret"`
-	Polls         []PollSensor `yaml:"polls"`
+	WebhookListen   string       `yaml:"webhook_listen"`
+	WebhookSecret   string       `yaml:"webhook_secret"`
+	FeedPollMinutes int          `yaml:"feed_poll_minutes"`
+	SearchEndpoint  string       `yaml:"search_endpoint"` // optional SearXNG base URL; falls back to DuckDuckGo HTML
+	Polls           []PollSensor `yaml:"polls"`
 }
 
 // PollSensor periodically checks an HTTP URL and emits a world_change Event on diff.
@@ -161,6 +164,10 @@ func Default() *Config {
 			ActiveWindowSeconds:   240,
 			GlanceMinMessages:     12,
 			GlanceCooldownSeconds: 600,
+			IdleWanderHours:       6,
+		},
+		Sensors: SensorsConfig{
+			FeedPollMinutes: 120,
 		},
 		Guard: GuardConfig{
 			MaxToolSteps:                15,

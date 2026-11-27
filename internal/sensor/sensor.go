@@ -32,14 +32,47 @@ func NewRunner(cfg config.SensorsConfig, being *core.Being, logger *slog.Logger)
 	return &Runner{cfg: cfg, being: being, logger: logger}
 }
 
-// Start launches all configured pollers and webhook listener in background goroutines.
+// Start launches all configured pollers, RSS/Atom feed poller, and webhook listener in background goroutines.
 func (r *Runner) Start(ctx context.Context) {
 	for _, poll := range r.cfg.Polls {
 		p := poll
 		go r.runPoller(ctx, p)
 	}
+	if r.cfg.FeedPollMinutes > 0 {
+		go r.runFeedPoller(ctx)
+	}
 	if strings.TrimSpace(r.cfg.WebhookListen) != "" {
 		go r.runWebhookServer(ctx)
+	}
+}
+
+func (r *Runner) runFeedPoller(ctx context.Context) {
+	interval := time.Duration(r.cfg.FeedPollMinutes) * time.Minute
+	if interval < 15*time.Minute {
+		interval = 15 * time.Minute
+	}
+	// Short initial delay so startup stays instant.
+	select {
+	case <-ctx.Done():
+		return
+	case <-time.After(10 * time.Second):
+	}
+	pollOnce := func() {
+		added, errs := FetchAllFeeds(ctx, r.being.Workspace, r.being.Store)
+		if added > 0 || len(errs) > 0 {
+			r.logger.Info("world feed poll finished", "new_items", added, "errors", len(errs))
+		}
+	}
+	pollOnce()
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			pollOnce()
+		}
 	}
 }
 

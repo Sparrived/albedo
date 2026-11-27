@@ -66,6 +66,7 @@ loop:
   active_window_seconds: 240
   glance_min_messages: 12
   glance_cooldown_seconds: 600
+  idle_wander_hours: 6
 
 guard:
   max_tool_steps: 15
@@ -91,10 +92,12 @@ napcat:
 # 后续可直接挂接你服务器上的现成 MCP（例如 minecraft-rcon-mcp）
 mcp: []
 
-# 后续可直接挂接世界感知源（例如 microdevicestatus、博客更新等）
+# 世界感知配置（RSS/Atom 订阅源放在 memory/subscriptions.yaml，可由月白自主增删）
 sensors:
   webhook_listen: ""
   webhook_secret: ""
+  feed_poll_minutes: 120
+  search_endpoint: ""
   polls: []
 """
 

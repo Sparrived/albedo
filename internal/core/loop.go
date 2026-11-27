@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"math/rand"
 	"sort"
 	"strings"
 	"sync"
@@ -204,8 +205,10 @@ func (b *Being) Run(ctx context.Context) error {
 }
 
 func (b *Being) runWakeTicker(ctx context.Context) {
+	wanderCooldown := b.nextWanderDuration()
 	for {
-		due, err := b.Store.ClaimDueWakes(time.Now().UTC())
+		nowUTC := time.Now().UTC()
+		due, err := b.Store.ClaimDueWakes(nowUTC)
 		if err != nil {
 			b.Logger.Error("claim due wakes failed", "err", err)
 		}
@@ -221,12 +224,35 @@ func (b *Being) runWakeTicker(ctx context.Context) {
 				Actor:     Actor{ID: "self", Name: b.Config.Name},
 				Kind:      "wake_due",
 				Content:   w.Note,
-				Timestamp: time.Now().UTC(),
+				Timestamp: nowUTC,
 			})
 		}
 
+		pending, _ := b.Store.ListPendingWakes()
+		if len(due) == 0 && len(pending) == 0 && wanderCooldown > 0 && b.isAwakeLocalHour(nowUTC) {
+			if lastAct, lerr := b.Store.LastActivityTime(); lerr == nil && !lastAct.IsZero() && nowUTC.Sub(lastAct) >= wanderCooldown {
+				wanderCooldown = b.nextWanderDuration()
+				unread, _ := b.Store.CountUnreadFeed()
+				note := "有一阵子挺安静的，现在是你自己的空闲时间。"
+				if unread > 0 {
+					note += fmt.Sprintf("桌上攒了 %d 条新订阅动态，可以翻翻看、搜点感兴趣的东西、折腾手头的事，或者什么都不做继续歇着，全由你决定。", unread)
+				} else {
+					note += "可以随便逛逛网上的新东西、看看自己家目录里想折腾的事，或者直接歇着，全由你决定。"
+				}
+				b.Submit(Event{
+					ID:        fmt.Sprintf("wander:%d", nowUTC.Unix()),
+					Source:    "wake",
+					Channel:   "internal",
+					Actor:     Actor{ID: "self", Name: b.Config.Name},
+					Kind:      "wake_due",
+					Content:   note,
+					Timestamp: nowUTC,
+				})
+			}
+		}
+
 		wait := 30 * time.Second
-		if pending, err := b.Store.ListPendingWakes(); err == nil && len(pending) > 0 {
+		if len(pending) > 0 {
 			d := time.Until(pending[0].DueAt)
 			if d < 200*time.Millisecond {
 				d = 200 * time.Millisecond
@@ -246,6 +272,22 @@ func (b *Being) runWakeTicker(ctx context.Context) {
 		case <-timer.C:
 		}
 	}
+}
+
+func (b *Being) nextWanderDuration() time.Duration {
+	if b.Config.Loop.IdleWanderHours <= 0 {
+		return 0
+	}
+	// Apply +-25% jitter so idle curiosity never feels like a predictable alarm clock.
+	factor := 0.75 + rand.Float64()*0.5
+	return time.Duration(b.Config.Loop.IdleWanderHours * factor * float64(time.Hour))
+}
+
+func (b *Being) isAwakeLocalHour(nowUTC time.Time) bool {
+	local := nowUTC.In(b.Config.Location())
+	mins := local.Hour()*60 + local.Minute()
+	// Quiet deep-night window: 00:30 - 08:30 local time (explicit self-scheduled wakes still fire anytime).
+	return mins >= 8*60+30 || mins < 30
 }
 
 // ProcessBatch runs one complete Agent Turn for a coalesced batch of events.
@@ -482,6 +524,9 @@ func (b *Being) buildSystemPrompt(now time.Time, includeWorkContext bool) string
 	}
 
 	if includeWorkContext {
+		if unread, err := b.Store.CountUnreadFeed(); err == nil && unread > 0 {
+			sections = append(sections, fmt.Sprintf("# 世界动态桌面\n- 桌上多了 %d 条未读订阅内容（可用 browse_world_feed 翻翻看，有意思再细读或分享，没兴趣直接略过；也可用 manage_subscriptions 调整你关注的源）。", unread))
+		}
 		if notes := b.Workspace.ListNotes(); len(notes) > 0 {
 			sections = append(sections, "# 记忆与技能文件\n- "+strings.Join(notes, "\n- "))
 		}

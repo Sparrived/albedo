@@ -46,6 +46,18 @@ type BackgroundJob struct {
 	EndedAt   time.Time
 }
 
+// FeedItem is one entry fetched from the being's subscribed RSS/Atom feeds.
+type FeedItem struct {
+	ID          string
+	Source      string
+	Title       string
+	Link        string
+	Summary     string
+	PublishedAt time.Time
+	FetchedAt   time.Time
+	Seen        bool
+}
+
 // Store owns the single-file SQLite state database (history FTS5 + wakes + jobs).
 type Store struct {
 	db *sql.DB
@@ -112,6 +124,18 @@ CREATE TABLE IF NOT EXISTS jobs (
 	started_at TEXT NOT NULL,
 	ended_at   TEXT NOT NULL DEFAULT ''
 );
+
+CREATE TABLE IF NOT EXISTS feed_items (
+	id           TEXT PRIMARY KEY,
+	source       TEXT NOT NULL,
+	title        TEXT NOT NULL,
+	link         TEXT NOT NULL DEFAULT '',
+	summary      TEXT NOT NULL DEFAULT '',
+	published_at TEXT NOT NULL DEFAULT '',
+	fetched_at   TEXT NOT NULL,
+	seen         INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_feed_seen_fetched ON feed_items(seen, fetched_at DESC);
 `
 	if _, err := db.Exec(schema); err != nil {
 		_ = db.Close()
@@ -369,4 +393,104 @@ func EncodeMedia(v any) string {
 		return "[]"
 	}
 	return string(b)
+}
+
+// UpsertFeedItem inserts a feed item if unseen by ID. Returns true when newly inserted.
+func (s *Store) UpsertFeedItem(item FeedItem) (bool, error) {
+	if item.FetchedAt.IsZero() {
+		item.FetchedAt = time.Now().UTC()
+	}
+	pub := ""
+	if !item.PublishedAt.IsZero() {
+		pub = item.PublishedAt.UTC().Format(time.RFC3339)
+	}
+	seenInt := 0
+	if item.Seen {
+		seenInt = 1
+	}
+	res, err := s.db.Exec(
+		`INSERT OR IGNORE INTO feed_items (id, source, title, link, summary, published_at, fetched_at, seen)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		item.ID, item.Source, item.Title, item.Link, item.Summary, pub, item.FetchedAt.UTC().Format(time.RFC3339Nano), seenInt,
+	)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+// ListFeedItems returns unread or recent feed items ordered newest first.
+func (s *Store) ListFeedItems(onlyUnread bool, limit int) ([]FeedItem, error) {
+	if limit <= 0 || limit > 40 {
+		limit = 15
+	}
+	query := `SELECT id, source, title, link, summary, published_at, fetched_at, seen FROM feed_items`
+	if onlyUnread {
+		query += ` WHERE seen = 0`
+	}
+	query += ` ORDER BY fetched_at DESC LIMIT ?`
+	rows, err := s.db.Query(query, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []FeedItem
+	for rows.Next() {
+		var it FeedItem
+		var pubStr, fetchStr string
+		var seenInt int
+		if err := rows.Scan(&it.ID, &it.Source, &it.Title, &it.Link, &it.Summary, &pubStr, &fetchStr, &seenInt); err != nil {
+			return nil, err
+		}
+		if pubStr != "" {
+			it.PublishedAt, _ = time.Parse(time.RFC3339, pubStr)
+		}
+		it.FetchedAt, _ = time.Parse(time.RFC3339Nano, fetchStr)
+		it.Seen = seenInt != 0
+		out = append(out, it)
+	}
+	return out, rows.Err()
+}
+
+// MarkFeedRead marks the specified feed item IDs as read.
+func (s *Store) MarkFeedRead(ids []string) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, id := range ids {
+		if _, err := tx.Exec(`UPDATE feed_items SET seen = 1 WHERE id = ?`, id); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// CountUnreadFeed returns how many unread world feed items are waiting on the desk.
+func (s *Store) CountUnreadFeed() (int, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM feed_items WHERE seen = 0`).Scan(&n)
+	return n, err
+}
+
+// LastActivityTime returns the timestamp of the most recent recorded event (message, wake, or job).
+func (s *Store) LastActivityTime() (time.Time, error) {
+	var tsStr string
+	err := s.db.QueryRow(`SELECT ts FROM events ORDER BY seq DESC LIMIT 1`).Scan(&tsStr)
+	if err == sql.ErrNoRows {
+		return time.Time{}, nil
+	}
+	if err != nil {
+		return time.Time{}, err
+	}
+	t, err := time.Parse(time.RFC3339Nano, tsStr)
+	if err != nil {
+		t, err = time.Parse(time.RFC3339, tsStr)
+	}
+	return t, err
 }
