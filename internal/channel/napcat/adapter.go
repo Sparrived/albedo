@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math/rand"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -523,12 +524,19 @@ func (a *Adapter) Send(ctx context.Context, msg channel.OutgoingMessage) (string
 			lastMsgID = mid
 		}
 		if i < len(chunks)-1 {
-			time.Sleep(350 * time.Millisecond)
+			if err := sleepCtx(ctx, typingDelayFor(chunks[i+1])); err != nil {
+				return lastMsgID, err
+			}
 		}
 	}
 
 	// 3. Normal images via base64:// (works cleanly across Docker container boundaries).
 	for _, p := range msg.ImagePaths {
+		if len(chunks) > 0 {
+			if err := sleepCtx(ctx, 800*time.Millisecond); err != nil {
+				return lastMsgID, err
+			}
+		}
 		b64, rerr := fileToBase64URI(p)
 		if rerr != nil {
 			return lastMsgID, rerr
@@ -545,7 +553,13 @@ func (a *Adapter) Send(ctx context.Context, msg channel.OutgoingMessage) (string
 	}
 
 	// 3b. Stickers carry sub_type="1" so QQ renders them at sticker size instead of full image size.
-	for _, p := range msg.StickerPaths {
+	for i, p := range msg.StickerPaths {
+		if len(chunks) > 0 || len(msg.ImagePaths) > 0 || i > 0 {
+			jitter := time.Duration(rand.Intn(400)) * time.Millisecond
+			if err := sleepCtx(ctx, 750*time.Millisecond+jitter); err != nil {
+				return lastMsgID, err
+			}
+		}
 		b64, rerr := fileToBase64URI(p)
 		if rerr != nil {
 			return lastMsgID, rerr
@@ -741,25 +755,29 @@ func toIntOrString(s string) any {
 
 var sentenceSplitRe = regexp.MustCompile(`([^。！？!?～\n]+(?:[。！？!?～]+|$))`)
 
-// splitForDelivery splits casual chat prose into natural bubbles while keeping
-// code blocks and structured multi-line output intact.
+// splitForDelivery packs casual chat prose into at most 3 natural bubbles
+// (packing short sentences together so replies don't fragment into too many messages),
+// while keeping code blocks and long structured output as a single message.
 func splitForDelivery(text string) []string {
 	text = strings.TrimSpace(text)
 	if text == "" {
 		return nil
 	}
-	if strings.Contains(text, "```") || strings.Count(text, "\n") >= 4 || len([]rune(text)) > 260 {
+	runes := []rune(text)
+	if strings.Contains(text, "```") || strings.Count(text, "\n") >= 4 || len(runes) > 260 || len(runes) <= 36 {
 		return []string{text}
 	}
 	matches := sentenceSplitRe.FindAllString(text, -1)
 	var out []string
 	var cur strings.Builder
+	const minChunkRunes = 30
+	const maxBubbles = 3
 	for _, m := range matches {
 		part := strings.TrimSpace(m)
 		if part == "" {
 			continue
 		}
-		if cur.Len() > 0 && len([]rune(cur.String())) >= 18 {
+		if cur.Len() > 0 && len([]rune(cur.String())) >= minChunkRunes && len(out) < maxBubbles-1 {
 			out = append(out, cur.String())
 			cur.Reset()
 		}
@@ -775,4 +793,26 @@ func splitForDelivery(text string) []string {
 		return []string{text}
 	}
 	return out
+}
+
+// typingDelayFor returns a natural human-like pause (~1.1s–2.6s) proportional to the next bubble's length.
+func typingDelayFor(nextText string) time.Duration {
+	n := len([]rune(strings.TrimSpace(nextText)))
+	baseMs := 950 + n*45
+	if baseMs > 2400 {
+		baseMs = 2400
+	}
+	jitterMs := rand.Intn(350)
+	return time.Duration(baseMs+jitterMs) * time.Millisecond
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
 }
