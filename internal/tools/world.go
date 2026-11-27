@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -207,8 +208,10 @@ func (t *manageSubscriptionsTool) Execute(ctx context.Context, tc *core.TurnCont
 }
 
 // ---------------------------------------------------------------------------
-// web_search (SearXNG JSON when configured, or DuckDuckGo HTML fallback)
+// web_search (Tavily API primary -> SearXNG JSON -> DuckDuckGo HTML fallback)
 // ---------------------------------------------------------------------------
+
+var tavilySearchURL = "https://api.tavily.com/search"
 
 type webSearchTool struct{}
 
@@ -250,7 +253,9 @@ func (t *webSearchTool) Execute(ctx context.Context, tc *core.TurnContext, raw j
 
 	var hits []searchHit
 	var err error
-	if ep := strings.TrimSpace(tc.Being.Config.Sensors.SearchEndpoint); ep != "" {
+	if key := strings.TrimSpace(tc.Being.Config.Sensors.TavilyAPIKey); key != "" {
+		hits, err = searchTavily(reqCtx, key, args.Query, limit)
+	} else if ep := strings.TrimSpace(tc.Being.Config.Sensors.SearchEndpoint); ep != "" {
 		hits, err = searchSearXNG(reqCtx, ep, args.Query, limit)
 	} else {
 		hits, err = searchDuckDuckGoHTML(reqCtx, args.Query, limit)
@@ -270,6 +275,66 @@ func (t *webSearchTool) Execute(ctx context.Context, tc *core.TurnContext, raw j
 		lines = append(lines, entry)
 	}
 	return core.ToolResult{Output: strings.Join(lines, "\n")}
+}
+
+func searchTavily(ctx context.Context, apiKey, query string, limit int) ([]searchHit, error) {
+	if limit <= 0 {
+		limit = 5
+	}
+	if limit > 10 {
+		limit = 10
+	}
+	payload, err := json.Marshal(map[string]any{
+		"api_key":        apiKey,
+		"query":          query,
+		"topic":          "general",
+		"search_depth":   "basic",
+		"max_results":    limit,
+		"include_answer": false,
+	})
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, tavilySearchURL, bytes.NewReader(payload))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return nil, fmt.Errorf("tavily HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	var doc struct {
+		Results []struct {
+			Title   string `json:"title"`
+			URL     string `json:"url"`
+			Content string `json:"content"`
+		} `json:"results"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 512*1024)).Decode(&doc); err != nil {
+		return nil, err
+	}
+	hits := make([]searchHit, 0, len(doc.Results))
+	for _, r := range doc.Results {
+		if len(hits) >= limit {
+			break
+		}
+		snippet := strings.TrimSpace(multiSpaceRe.ReplaceAllString(r.Content, " "))
+		if runes := []rune(snippet); len(runes) > 600 {
+			snippet = string(runes[:600]) + "…"
+		}
+		hits = append(hits, searchHit{
+			Title:   strings.TrimSpace(r.Title),
+			URL:     strings.TrimSpace(r.URL),
+			Snippet: snippet,
+		})
+	}
+	return hits, nil
 }
 
 func searchSearXNG(ctx context.Context, endpoint, query string, limit int) ([]searchHit, error) {

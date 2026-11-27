@@ -1,6 +1,13 @@
 package tools
 
-import "testing"
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
 
 func TestParseDuckDuckGoHTML(t *testing.T) {
 	sample := `
@@ -14,5 +21,38 @@ func TestParseDuckDuckGoHTML(t *testing.T) {
 	}
 	if hits[0].URL != "https://go.dev/doc/" || hits[0].Title != "The Go Documentation" {
 		t.Fatalf("unexpected hit: %+v", hits[0])
+	}
+}
+
+func TestSearchTavily(t *testing.T) {
+	var gotBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			t.Errorf("expected POST, got %s", r.Method)
+		}
+		if err := json.NewDecoder(r.Body).Decode(&gotBody); err != nil {
+			t.Errorf("decode request: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"results":[{"title":"Go 1.24","url":"https://go.dev/","content":"  Hello   world  "}]}`))
+	}))
+	defer srv.Close()
+
+	prev := tavilySearchURL
+	tavilySearchURL = srv.URL
+	defer func() { tavilySearchURL = prev }()
+
+	hits, err := searchTavily(context.Background(), "tvly-test-key", "golang", 12)
+	if err != nil {
+		t.Fatalf("searchTavily error: %v", err)
+	}
+	if gotBody["api_key"] != "tvly-test-key" || gotBody["query"] != "golang" {
+		t.Fatalf("unexpected request payload: %+v", gotBody)
+	}
+	if gotBody["max_results"] != float64(10) || gotBody["search_depth"] != "basic" {
+		t.Fatalf("unexpected limit/depth: %+v", gotBody)
+	}
+	if len(hits) != 1 || hits[0].Title != "Go 1.24" || hits[0].URL != "https://go.dev/" || !strings.EqualFold(hits[0].Snippet, "Hello world") {
+		t.Fatalf("unexpected hits: %+v", hits)
 	}
 }

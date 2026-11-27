@@ -97,6 +97,7 @@ sensors:
   webhook_listen: ""
   webhook_secret: ""
   feed_poll_minutes: 120
+  tavily_api_key: "${ALBEDO_TAVILY_API_KEY}"
   search_endpoint: ""
   polls: []
 """

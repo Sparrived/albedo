@@ -95,7 +95,8 @@ type SensorsConfig struct {
 	WebhookListen   string       `yaml:"webhook_listen"`
 	WebhookSecret   string       `yaml:"webhook_secret"`
 	FeedPollMinutes int          `yaml:"feed_poll_minutes"`
-	SearchEndpoint  string       `yaml:"search_endpoint"` // optional SearXNG base URL; falls back to DuckDuckGo HTML
+	TavilyAPIKey    string       `yaml:"tavily_api_key"`  // primary web_search backend (Tavily API)
+	SearchEndpoint  string       `yaml:"search_endpoint"` // optional SearXNG fallback; otherwise DuckDuckGo HTML
 	Polls           []PollSensor `yaml:"polls"`
 }
 
