@@ -1,0 +1,12 @@
+services:
+  albedo:
+    build: .
+    container_name: albedo
+    restart: unless-stopped
+    network_mode: host
+    env_file:
+      - .env
+    volumes:
+      - ./data:/app/data
+      # 可选：直接挂载旧月白的持久化 home，免拷贝
+      # - /root/SiriusPulse/data/personas/sirius/home:/app/data/yuebai/home
