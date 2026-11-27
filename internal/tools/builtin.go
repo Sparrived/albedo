@@ -1,0 +1,771 @@
+package tools
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+
+	"github.com/Sparrived/albedo/internal/channel"
+	"github.com/Sparrived/albedo/internal/core"
+	"github.com/Sparrived/albedo/internal/llm"
+	"github.com/Sparrived/albedo/internal/memory"
+)
+
+// RegisterBuiltin installs all core Albedo affordances onto a Being.
+func RegisterBuiltin(b *core.Being) {
+	b.Tools.Register(&sendMessageTool{})
+	b.Tools.Register(&bashTool{})
+	b.Tools.Register(&backgroundExecTool{})
+	b.Tools.Register(&fileReadTool{})
+	b.Tools.Register(&fileWriteTool{})
+	b.Tools.Register(&fileListTool{})
+	b.Tools.Register(&memoryReadTool{})
+	b.Tools.Register(&memoryWriteTool{})
+	b.Tools.Register(&searchHistoryTool{})
+	b.Tools.Register(&scheduleWakeTool{})
+	b.Tools.Register(&cancelWakeTool{})
+	b.Tools.Register(&webFetchTool{})
+	b.Tools.Register(&readImageTool{})
+	b.Tools.Register(&generateImageTool{})
+}
+
+func schema(props map[string]any, required ...string) map[string]any {
+	s := map[string]any{
+		"type":       "object",
+		"properties": props,
+	}
+	if len(required) > 0 {
+		s["required"] = required
+	}
+	return s
+}
+
+func resolveHomePath(homeDir, raw string) (string, error) {
+	p := strings.TrimSpace(raw)
+	if p == "" {
+		return homeDir, nil
+	}
+	if p == "~" {
+		p = homeDir
+	} else if strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`) {
+		p = filepath.Join(homeDir, p[2:])
+	} else if !filepath.IsAbs(p) {
+		p = filepath.Join(homeDir, p)
+	}
+	absHome, _ := filepath.Abs(homeDir)
+	absTarget, err := filepath.Abs(p)
+	if err != nil {
+		return "", err
+	}
+	if absTarget != absHome && !strings.HasPrefix(absTarget, absHome+string(filepath.Separator)) {
+		return "", fmt.Errorf("path %q must stay inside your $HOME (%s)", raw, homeDir)
+	}
+	return absTarget, nil
+}
+
+// ---------------------------------------------------------------------------
+// 1. send_message
+// ---------------------------------------------------------------------------
+
+type sendMessageTool struct{}
+
+func (t *sendMessageTool) Definition() llm.ToolDefinition {
+	return llm.ToolDefinition{
+		Type: "function",
+		Function: llm.ToolFunction{
+			Name:        "send_message",
+			Description: "向指定通道发送消息（支持文字、本地图片、本地文件、表情包、引用回复、@某人、戳一戳）。不传 channel 时默认发回触发本轮的通道。",
+			Parameters: schema(map[string]any{
+				"channel":    map[string]any{"type": "string", "description": "目标通道 ID，如 qq:private:123456 或 qq:group:987654；留空则发回当前通道"},
+				"text":       map[string]any{"type": "string", "description": "消息正文（可为空，例如只发表情包或图片或戳一戳）"},
+				"images":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "要发送的本地图片路径列表（支持 ~/ 开头）"},
+				"files":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "要发送的本地文件路径列表（支持 ~/ 开头）"},
+				"stickers":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "要发送的表情包名称列表（来自可用表情包名）"},
+				"reply_to":   map[string]any{"type": "string", "description": "可选：引用的原消息 msg_id"},
+				"mentions":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：在群聊里 @ 的用户 ID 列表"},
+				"poke_user":  map[string]any{"type": "string", "description": "可选：戳一戳某个用户 ID"},
+			}),
+		},
+	}
+}
+
+func (t *sendMessageTool) Execute(ctx context.Context, tc *core.TurnContext, raw json.RawMessage) core.ToolResult {
+	var args struct {
+		Channel  string   `json:"channel"`
+		Text     string   `json:"text"`
+		Images   []string `json:"images"`
+		Files    []string `json:"files"`
+		Stickers []string `json:"stickers"`
+		ReplyTo  string   `json:"reply_to"`
+		Mentions []string `json:"mentions"`
+		PokeUser string   `json:"poke_user"`
+	}
+	if err := json.Unmarshal(raw, &args); err != nil {
+		return core.ToolResult{Output: "参数解析失败: " + err.Error(), IsError: true}
+	}
+	target := strings.TrimSpace(args.Channel)
+	if target == "" {
+		target = tc.TriggerChannel
+	}
+	if target == "" || target == "internal" {
+		return core.ToolResult{Output: "没有明确的目标 channel，请指定 channel（如主人私聊通道）", IsError: true}
+	}
+
+	now := time.Now().UTC()
+	sameDirect := tc.DirectTrigger && target == tc.TriggerChannel
+	if ok, reason := tc.Being.Guard.AllowSend(target, sameDirect, now); !ok {
+		return core.ToolResult{Output: "未发送：" + reason, IsError: true}
+	}
+
+	ch, ok := tc.Being.ChannelFor(target)
+	if !ok {
+		return core.ToolResult{Output: fmt.Sprintf("未找到通道适配器: %s", target), IsError: true}
+	}
+
+	var resolvedImages, resolvedFiles, resolvedStickers []string
+	for _, p := range args.Images {
+		rp, err := resolveReadableMediaPath(tc.Being, p)
+		if err != nil {
+			return core.ToolResult{Output: err.Error(), IsError: true}
+		}
+		resolvedImages = append(resolvedImages, rp)
+	}
+	for _, p := range args.Files {
+		rp, err := resolveHomePath(tc.Being.Config.HomeDir, p)
+		if err != nil {
+			return core.ToolResult{Output: err.Error(), IsError: true}
+		}
+		if _, err := os.Stat(rp); err != nil {
+			return core.ToolResult{Output: fmt.Sprintf("文件不存在: %s", p), IsError: true}
+		}
+		resolvedFiles = append(resolvedFiles, rp)
+	}
+	if len(args.Stickers) > 0 {
+		catalog := tc.Being.Workspace.ListStickers()
+		for _, name := range args.Stickers {
+			if sp, found := catalog[strings.TrimSpace(name)]; found {
+				resolvedStickers = append(resolvedStickers, sp)
+			}
+		}
+	}
+
+	if strings.TrimSpace(args.Text) == "" && len(resolvedImages) == 0 && len(resolvedFiles) == 0 && len(resolvedStickers) == 0 && strings.TrimSpace(args.PokeUser) == "" {
+		return core.ToolResult{Output: "消息内容为空，未发送", IsError: true}
+	}
+
+	msgID, err := ch.Send(ctx, channel.OutgoingMessage{
+		Channel:      target,
+		Text:         strings.TrimSpace(args.Text),
+		ImagePaths:   resolvedImages,
+		FilePaths:    resolvedFiles,
+		StickerPaths: resolvedStickers,
+		ReplyToID:    strings.TrimSpace(args.ReplyTo),
+		MentionIDs:   args.Mentions,
+		PokeUserID:   strings.TrimSpace(args.PokeUser),
+	})
+	if err != nil {
+		return core.ToolResult{Output: "发送失败（未确认送达，不要声称已发）: " + err.Error(), IsError: true}
+	}
+
+	tc.SentCount++
+	if strings.Contains(target, ":group:") {
+		if !sameDirect {
+			tc.Being.Guard.RecordProactiveGroupSend(target, now)
+		}
+		tc.Being.Guard.MarkSpoke(target, tc.BotOnlyTurn && target == tc.TriggerChannel, now)
+	}
+
+	// Record outgoing message in history.
+	summary := strings.TrimSpace(args.Text)
+	if len(resolvedImages) > 0 {
+		summary += fmt.Sprintf(" [发了 %d 张图]", len(resolvedImages))
+	}
+	if len(resolvedFiles) > 0 {
+		summary += fmt.Sprintf(" [发了 %d 个文件]", len(resolvedFiles))
+	}
+	if len(args.Stickers) > 0 {
+		summary += fmt.Sprintf(" [表情包: %s]", strings.Join(args.Stickers, ","))
+	}
+	if args.PokeUser != "" {
+		summary += fmt.Sprintf(" [戳了 %s]", args.PokeUser)
+	}
+	_ = tc.Being.Store.AppendEvent(memory.HistoryEntry{
+		ID:        fmt.Sprintf("out-%d", time.Now().UnixNano()),
+		Source:    ch.Name(),
+		Channel:   target,
+		Role:      "assistant",
+		ActorID:   "self",
+		ActorName: tc.Being.Config.Name,
+		Kind:      "message",
+		Content:   strings.TrimSpace(summary),
+		Timestamp: now,
+	})
+
+	if msgID != "" {
+		return core.ToolResult{Output: fmt.Sprintf("已发送到 %s (msg_id=%s)", target, msgID)}
+	}
+	return core.ToolResult{Output: fmt.Sprintf("已发送到 %s", target)}
+}
+
+// ---------------------------------------------------------------------------
+// 2. bash & background_exec
+// ---------------------------------------------------------------------------
+
+type bashTool struct{}
+
+func (t *bashTool) Definition() llm.ToolDefinition {
+	return llm.ToolDefinition{
+		Type: "function",
+		Function: llm.ToolFunction{
+			Name:        "bash",
+			Description: "在你的家目录（$HOME）下执行一条短耗时 shell 命令（用于跑 Python、画图、查文件、自动化脚本等）。耗时较长的任务请改用 background_exec。",
+			Parameters: schema(map[string]any{
+				"command":         map[string]any{"type": "string", "description": "要执行的命令"},
+				"timeout_seconds": map[string]any{"type": "integer", "description": "可选超时秒数（默认 60，最大 180）"},
+			}, "command"),
+		},
+	}
+}
+
+func (t *bashTool) Execute(ctx context.Context, tc *core.TurnContext, raw json.RawMessage) core.ToolResult {
+	var args struct {
+		Command        string `json:"command"`
+		TimeoutSeconds int    `json:"timeout_seconds"`
+	}
+	if err := json.Unmarshal(raw, &args); err != nil || strings.TrimSpace(args.Command) == "" {
+		return core.ToolResult{Output: "command 不能为空", IsError: true}
+	}
+	timeout := tc.Being.Config.Guard.BashTimeoutSeconds
+	if args.TimeoutSeconds > 0 {
+		timeout = args.TimeoutSeconds
+	}
+	if timeout > 180 {
+		timeout = 180
+	}
+	runCtx, cancel := context.WithTimeout(ctx, time.Duration(timeout)*time.Second)
+	defer cancel()
+
+	out, exitCode, err := runShellCommand(runCtx, tc.Being.Config.HomeDir, args.Command)
+	if len(out) > 12000 {
+		out = out[:12000] + "\n...(输出过长已截断)"
+	}
+	if err != nil {
+		return core.ToolResult{
+			Output:  fmt.Sprintf("exit_code=%d (%v)\n%s", exitCode, err, out),
+			IsError: true,
+		}
+	}
+	if strings.TrimSpace(out) == "" {
+		out = "(无输出)"
+	}
+	return core.ToolResult{Output: fmt.Sprintf("exit_code=%d\n%s", exitCode, out)}
+}
+
+type backgroundExecTool struct{}
+
+func (t *backgroundExecTool) Definition() llm.ToolDefinition {
+	return llm.ToolDefinition{
+		Type: "function",
+		Function: llm.ToolFunction{
+			Name:        "background_exec",
+			Description: "在后台异步运行耗时较长的命令（构建、训练、大下载、长时间脚本等）。命令结束后会自动产生事件叫醒你并带回输出。",
+			Parameters: schema(map[string]any{
+				"command":         map[string]any{"type": "string", "description": "要在后台执行的命令"},
+				"timeout_seconds": map[string]any{"type": "integer", "description": "可选超时秒数（默认 600，最大 3600）"},
+			}, "command"),
+		},
+	}
+}
+
+func (t *backgroundExecTool) Execute(_ context.Context, tc *core.TurnContext, raw json.RawMessage) core.ToolResult {
+	var args struct {
+		Command        string `json:"command"`
+		TimeoutSeconds int    `json:"timeout_seconds"`
+	}
+	if err := json.Unmarshal(raw, &args); err != nil || strings.TrimSpace(args.Command) == "" {
+		return core.ToolResult{Output: "command 不能为空", IsError: true}
+	}
+	if !tc.Being.AcquireBackgroundSlot() {
+		return core.ToolResult{Output: "后台并发任务已满，请等现有任务完成", IsError: true}
+	}
+	timeout := 600
+	if args.TimeoutSeconds > 0 {
+		timeout = args.TimeoutSeconds
+	}
+	if timeout > 3600 {
+		timeout = 3600
+	}
+
+	jobID := fmt.Sprintf("job-%d", time.Now().UnixNano())
+	started := time.Now().UTC()
+	channelID := tc.TriggerChannel
+	if channelID == "" {
+		channelID = "internal"
+	}
+	_ = tc.Being.Store.SaveJob(memory.BackgroundJob{
+		ID:        jobID,
+		Command:   args.Command,
+		Channel:   channelID,
+		Status:    "running",
+		StartedAt: started,
+	})
+
+	being := tc.Being
+	homeDir := being.Config.HomeDir
+	cmdStr := args.Command
+
+	go func() {
+		defer being.ReleaseBackgroundSlot()
+		runCtx, cancel := context.WithTimeout(context.Background(), time.Duration(timeout)*time.Second)
+		defer cancel()
+		out, exitCode, err := runShellCommand(runCtx, homeDir, cmdStr)
+		if len(out) > 8000 {
+			out = out[len(out)-8000:]
+		}
+		status := "done"
+		if err != nil {
+			status = "failed"
+		}
+		_ = being.Store.SaveJob(memory.BackgroundJob{
+			ID:        jobID,
+			Command:   cmdStr,
+			Channel:   channelID,
+			Status:    status,
+			Output:    out,
+			StartedAt: started,
+			EndedAt:   time.Now().UTC(),
+		})
+		summary := fmt.Sprintf("job_id=%s | status=%s | exit_code=%d\n命令：%s\n输出：\n%s", jobID, status, exitCode, cmdStr, out)
+		being.Submit(core.Event{
+			ID:        "jobdone:" + jobID,
+			Source:    "job",
+			Channel:   channelID,
+			Actor:     core.Actor{ID: "system", Name: "background_exec"},
+			Kind:      "job_done",
+			Content:   summary,
+			Timestamp: time.Now().UTC(),
+		})
+	}()
+
+	return core.ToolResult{Output: fmt.Sprintf("已提交后台任务 %s，完成后会自动唤醒你。", jobID)}
+}
+
+func runShellCommand(ctx context.Context, homeDir, command string) (string, int, error) {
+	var cmd *exec.Cmd
+	if runtime.GOOS == "windows" {
+		cmd = exec.CommandContext(ctx, "cmd", "/C", command)
+	} else {
+		cmd = exec.CommandContext(ctx, "bash", "-lc", command)
+	}
+	cmd.Dir = homeDir
+	env := os.Environ()
+	env = append(env, "HOME="+homeDir)
+	cmd.Env = env
+
+	var buf bytes.Buffer
+	cmd.Stdout = &buf
+	cmd.Stderr = &buf
+	err := cmd.Run()
+	exitCode := 0
+	if err != nil {
+		if ee, ok := err.(*exec.ExitError); ok {
+			exitCode = ee.ExitCode()
+		} else {
+			exitCode = -1
+		}
+	}
+	return buf.String(), exitCode, err
+}
+
+// ---------------------------------------------------------------------------
+// 3. file_read / file_write / file_list ($HOME)
+// ---------------------------------------------------------------------------
+
+type fileReadTool struct{}
+
+func (t *fileReadTool) Definition() llm.ToolDefinition {
+	return llm.ToolDefinition{
+		Type: "function",
+		Function: llm.ToolFunction{
+			Name:        "file_read",
+			Description: "读取你家目录（$HOME）里的文本文件。",
+			Parameters: schema(map[string]any{
+				"path":      map[string]any{"type": "string", "description": "相对 $HOME 或 ~/ 开头的路径"},
+				"max_chars": map[string]any{"type": "integer", "description": "最大读取字符数（默认 12000）"},
+			}, "path"),
+		},
+	}
+}
+
+func (t *fileReadTool) Execute(_ context.Context, tc *core.TurnContext, raw json.RawMessage) core.ToolResult {
+	var args struct {
+		Path     string `json:"path"`
+		MaxChars int    `json:"max_chars"`
+	}
+	if err := json.Unmarshal(raw, &args); err != nil {
+		return core.ToolResult{Output: err.Error(), IsError: true}
+	}
+	full, err := resolveHomePath(tc.Being.Config.HomeDir, args.Path)
+	if err != nil {
+		return core.ToolResult{Output: err.Error(), IsError: true}
+	}
+	b, err := os.ReadFile(full)
+	if err != nil {
+		return core.ToolResult{Output: err.Error(), IsError: true}
+	}
+	limit := args.MaxChars
+	if limit <= 0 || limit > 30000 {
+		limit = 12000
+	}
+	text := string(b)
+	if r := []rune(text); len(r) > limit {
+		text = string(r[:limit]) + "\n...(文件过长已截断)"
+	}
+	return core.ToolResult{Output: text}
+}
+
+type fileWriteTool struct{}
+
+func (t *fileWriteTool) Definition() llm.ToolDefinition {
+	return llm.ToolDefinition{
+		Type: "function",
+		Function: llm.ToolFunction{
+			Name:        "file_write",
+			Description: "写入或追加内容到你家目录（$HOME）里的文件。",
+			Parameters: schema(map[string]any{
+				"path":    map[string]any{"type": "string", "description": "相对 $HOME 或 ~/ 开头的路径"},
+				"content": map[string]any{"type": "string", "description": "要写入的文本内容"},
+				"append":  map[string]any{"type": "boolean", "description": "true 为追加，false 为覆盖（默认 false）"},
+			}, "path", "content"),
+		},
+	}
+}
+
+func (t *fileWriteTool) Execute(_ context.Context, tc *core.TurnContext, raw json.RawMessage) core.ToolResult {
+	var args struct {
+		Path    string `json:"path"`
+		Content string `json:"content"`
+		Append  bool   `json:"append"`
+	}
+	if err := json.Unmarshal(raw, &args); err != nil {
+		return core.ToolResult{Output: err.Error(), IsError: true}
+	}
+	full, err := resolveHomePath(tc.Being.Config.HomeDir, args.Path)
+	if err != nil {
+		return core.ToolResult{Output: err.Error(), IsError: true}
+	}
+	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		return core.ToolResult{Output: err.Error(), IsError: true}
+	}
+	if args.Append {
+		f, err := os.OpenFile(full, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+		if err != nil {
+			return core.ToolResult{Output: err.Error(), IsError: true}
+		}
+		_, err = f.WriteString(args.Content)
+		_ = f.Close()
+		if err != nil {
+			return core.ToolResult{Output: err.Error(), IsError: true}
+		}
+	} else {
+		if err := os.WriteFile(full, []byte(args.Content), 0o644); err != nil {
+			return core.ToolResult{Output: err.Error(), IsError: true}
+		}
+	}
+	return core.ToolResult{Output: fmt.Sprintf("已写入 %s (%d 字节)", args.Path, len(args.Content))}
+}
+
+type fileListTool struct{}
+
+func (t *fileListTool) Definition() llm.ToolDefinition {
+	return llm.ToolDefinition{
+		Type: "function",
+		Function: llm.ToolFunction{
+			Name:        "file_list",
+			Description: "列出你家目录（$HOME）中某个子目录的内容。",
+			Parameters: schema(map[string]any{
+				"path": map[string]any{"type": "string", "description": "子目录路径，留空列 $HOME 根目录"},
+			}),
+		},
+	}
+}
+
+func (t *fileListTool) Execute(_ context.Context, tc *core.TurnContext, raw json.RawMessage) core.ToolResult {
+	var args struct {
+		Path string `json:"path"`
+	}
+	_ = json.Unmarshal(raw, &args)
+	full, err := resolveHomePath(tc.Being.Config.HomeDir, args.Path)
+	if err != nil {
+		return core.ToolResult{Output: err.Error(), IsError: true}
+	}
+	entries, err := os.ReadDir(full)
+	if err != nil {
+		return core.ToolResult{Output: err.Error(), IsError: true}
+	}
+	var lines []string
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".") {
+			continue
+		}
+		if e.IsDir() {
+			lines = append(lines, e.Name()+"/")
+		} else if info, err := e.Info(); err == nil {
+			lines = append(lines, fmt.Sprintf("%s (%dB)", e.Name(), info.Size()))
+		}
+	}
+	if len(lines) == 0 {
+		return core.ToolResult{Output: "(空目录)"}
+	}
+	return core.ToolResult{Output: strings.Join(lines, "\n")}
+}
+
+// ---------------------------------------------------------------------------
+// 4. memory_read / memory_write / search_history
+// ---------------------------------------------------------------------------
+
+type memoryReadTool struct{}
+
+func (t *memoryReadTool) Definition() llm.ToolDefinition {
+	return llm.ToolDefinition{
+		Type: "function",
+		Function: llm.ToolFunction{
+			Name:        "memory_read",
+			Description: "读取你自己的记忆或技能文档（路径须为 MEMORY.md、memory/* 或 skills/*）。",
+			Parameters: schema(map[string]any{
+				"path": map[string]any{"type": "string", "description": "如 MEMORY.md、memory/people/linque.md、memory/ongoing.md、skills/xxx.md"},
+			}, "path"),
+		},
+	}
+}
+
+func (t *memoryReadTool) Execute(_ context.Context, tc *core.TurnContext, raw json.RawMessage) core.ToolResult {
+	var args struct {
+		Path string `json:"path"`
+	}
+	if err := json.Unmarshal(raw, &args); err != nil {
+		return core.ToolResult{Output: err.Error(), IsError: true}
+	}
+	content, err := tc.Being.Workspace.ReadNote(args.Path)
+	if err != nil {
+		return core.ToolResult{Output: err.Error(), IsError: true}
+	}
+	return core.ToolResult{Output: content}
+}
+
+type memoryWriteTool struct{}
+
+func (t *memoryWriteTool) Definition() llm.ToolDefinition {
+	return llm.ToolDefinition{
+		Type: "function",
+		Function: llm.ToolFunction{
+			Name:        "memory_write",
+			Description: "更新或追加你自己的记忆或技能文档（MEMORY.md、memory/* 或 skills/*）。只记真实发生的重要事实、默契、进行中的事或学到的技能。",
+			Parameters: schema(map[string]any{
+				"path":    map[string]any{"type": "string", "description": "如 MEMORY.md、memory/people/linque.md、memory/ongoing.md、skills/xxx.md"},
+				"content": map[string]any{"type": "string", "description": "Markdown 内容"},
+				"append":  map[string]any{"type": "boolean", "description": "true 追加，false 覆盖（默认 false）"},
+			}, "path", "content"),
+		},
+	}
+}
+
+func (t *memoryWriteTool) Execute(_ context.Context, tc *core.TurnContext, raw json.RawMessage) core.ToolResult {
+	var args struct {
+		Path    string `json:"path"`
+		Content string `json:"content"`
+		Append  bool   `json:"append"`
+	}
+	if err := json.Unmarshal(raw, &args); err != nil {
+		return core.ToolResult{Output: err.Error(), IsError: true}
+	}
+	if err := tc.Being.Workspace.WriteNote(args.Path, args.Content, args.Append); err != nil {
+		return core.ToolResult{Output: err.Error(), IsError: true}
+	}
+	return core.ToolResult{Output: "已保存记忆: " + args.Path}
+}
+
+type searchHistoryTool struct{}
+
+func (t *searchHistoryTool) Definition() llm.ToolDefinition {
+	return llm.ToolDefinition{
+		Type: "function",
+		Function: llm.ToolFunction{
+			Name:        "search_history",
+			Description: "按关键词全文检索过去的对话与事件归档（SQLite FTS5 + 中文子串回退）。",
+			Parameters: schema(map[string]any{
+				"query":   map[string]any{"type": "string", "description": "检索关键词"},
+				"channel": map[string]any{"type": "string", "description": "可选：限定某个通道"},
+				"limit":   map[string]any{"type": "integer", "description": "返回条数（默认 15，最大 40）"},
+			}, "query"),
+		},
+	}
+}
+
+func (t *searchHistoryTool) Execute(_ context.Context, tc *core.TurnContext, raw json.RawMessage) core.ToolResult {
+	var args struct {
+		Query   string `json:"query"`
+		Channel string `json:"channel"`
+		Limit   int    `json:"limit"`
+	}
+	if err := json.Unmarshal(raw, &args); err != nil {
+		return core.ToolResult{Output: err.Error(), IsError: true}
+	}
+	items, err := tc.Being.Store.SearchHistory(args.Query, args.Channel, args.Limit)
+	if err != nil {
+		return core.ToolResult{Output: err.Error(), IsError: true}
+	}
+	if len(items) == 0 {
+		return core.ToolResult{Output: "没有找到相关历史记录。"}
+	}
+	loc := tc.Being.Config.Location()
+	var lines []string
+	for _, h := range items {
+		who := h.ActorName
+		if who == "" {
+			who = h.ActorID
+		}
+		lines = append(lines, fmt.Sprintf("[%s | %s | %s] %s", h.Timestamp.In(loc).Format("2006-01-02 15:04"), h.Channel, who, h.Content))
+	}
+	return core.ToolResult{Output: strings.Join(lines, "\n")}
+}
+
+// ---------------------------------------------------------------------------
+// 5. schedule_wake / cancel_wake
+// ---------------------------------------------------------------------------
+
+type scheduleWakeTool struct{}
+
+func (t *scheduleWakeTool) Definition() llm.ToolDefinition {
+	return llm.ToolDefinition{
+		Type: "function",
+		Function: llm.ToolFunction{
+			Name:        "schedule_wake",
+			Description: "给自己定一个未来的唤醒时间和备忘（例如等一会儿回来继续某件事、提醒自己查某个结果、或者过几小时再看看）。这是你唯一的自主节律原语。",
+			Parameters: schema(map[string]any{
+				"in_minutes": map[string]any{"type": "integer", "description": "多少分钟后叫醒自己（1 到 10080），与 at 二选一"},
+				"at":         map[string]any{"type": "string", "description": "本地时间（如 2026-11-28 09:30 或 21:00），与 in_minutes 二选一"},
+				"note":       map[string]any{"type": "string", "description": "到点后你想看什么、做什么（写具体点，方便那时的自己接上）"},
+				"channel":    map[string]any{"type": "string", "description": "可选：关联通道 ID（留空则为当前通道或 internal）"},
+			}, "note"),
+		},
+	}
+}
+
+func (t *scheduleWakeTool) Execute(_ context.Context, tc *core.TurnContext, raw json.RawMessage) core.ToolResult {
+	var args struct {
+		InMinutes int    `json:"in_minutes"`
+		At        string `json:"at"`
+		Note      string `json:"note"`
+		Channel   string `json:"channel"`
+	}
+	if err := json.Unmarshal(raw, &args); err != nil {
+		return core.ToolResult{Output: err.Error(), IsError: true}
+	}
+	note := strings.TrimSpace(args.Note)
+	if note == "" {
+		return core.ToolResult{Output: "note 不能为空", IsError: true}
+	}
+
+	loc := tc.Being.Config.Location()
+	nowLocal := time.Now().In(loc)
+	var due time.Time
+	if args.InMinutes > 0 {
+		if args.InMinutes > 10080 {
+			args.InMinutes = 10080
+		}
+		due = nowLocal.Add(time.Duration(args.InMinutes) * time.Minute)
+	} else if strings.TrimSpace(args.At) != "" {
+		parsed, err := parseLocalTime(strings.TrimSpace(args.At), nowLocal)
+		if err != nil {
+			return core.ToolResult{Output: "无法解析时间: " + err.Error(), IsError: true}
+		}
+		due = parsed
+	} else {
+		return core.ToolResult{Output: "请提供 in_minutes 或 at", IsError: true}
+	}
+
+	if tc.Being.Config.Guard.MaxDailyWakes > 0 {
+		since := time.Now().UTC().Add(-24 * time.Hour)
+		if count, err := tc.Being.Store.CountWakesSince(since); err == nil && count >= tc.Being.Config.Guard.MaxDailyWakes {
+			return core.ToolResult{Output: "24 小时内自唤醒次数已达上限，请先完成现有计划再排新的", IsError: true}
+		}
+	}
+
+	ch := strings.TrimSpace(args.Channel)
+	if ch == "" {
+		ch = tc.TriggerChannel
+	}
+	if ch == "" {
+		ch = "internal"
+	}
+	id := fmt.Sprintf("wake-%d", time.Now().UnixNano()%1_000_000_000)
+	if err := tc.Being.Store.ScheduleWake(memory.Wake{
+		ID:        id,
+		DueAt:     due.UTC(),
+		Channel:   ch,
+		Note:      note,
+		Status:    "pending",
+		CreatedAt: time.Now().UTC(),
+	}); err != nil {
+		return core.ToolResult{Output: err.Error(), IsError: true}
+	}
+	tc.Being.NotifyWake()
+	return core.ToolResult{Output: fmt.Sprintf("已定好唤醒 %s，将在 %s 叫醒你。", id, due.In(loc).Format("2006-01-02 15:04"))}
+}
+
+type cancelWakeTool struct{}
+
+func (t *cancelWakeTool) Definition() llm.ToolDefinition {
+	return llm.ToolDefinition{
+		Type: "function",
+		Function: llm.ToolFunction{
+			Name:        "cancel_wake",
+			Description: "取消一个尚未触发的待唤醒备忘。",
+			Parameters: schema(map[string]any{
+				"id": map[string]any{"type": "string", "description": "要取消的 wake ID"},
+			}, "id"),
+		},
+	}
+}
+
+func (t *cancelWakeTool) Execute(_ context.Context, tc *core.TurnContext, raw json.RawMessage) core.ToolResult {
+	var args struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(raw, &args); err != nil {
+		return core.ToolResult{Output: err.Error(), IsError: true}
+	}
+	ok, err := tc.Being.Store.CancelWake(strings.TrimSpace(args.ID))
+	if err != nil {
+		return core.ToolResult{Output: err.Error(), IsError: true}
+	}
+	if !ok {
+		return core.ToolResult{Output: "未找到待触发的唤醒: " + args.ID, IsError: true}
+	}
+	return core.ToolResult{Output: "已取消唤醒: " + args.ID}
+}
+
+func parseLocalTime(s string, now time.Time) (time.Time, error) {
+	loc := now.Location()
+	for _, layout := range []string{"2006-01-02 15:04:05", "2006-01-02 15:04", time.RFC3339} {
+		if t, err := time.ParseInLocation(layout, s, loc); err == nil {
+			return t, nil
+		}
+	}
+	if t, err := time.ParseInLocation("15:04", s, loc); err == nil {
+		cand := time.Date(now.Year(), now.Month(), now.Day(), t.Hour(), t.Minute(), 0, 0, loc)
+		if !cand.After(now) {
+			cand = cand.Add(24 * time.Hour)
+		}
+		return cand, nil
+	}
+	return time.Time{}, fmt.Errorf("unsupported format %q (use YYYY-MM-DD HH:MM or HH:MM)", s)
+}

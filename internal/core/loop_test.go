@@ -1,0 +1,218 @@
+package core_test
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/Sparrived/albedo/internal/channel"
+	"github.com/Sparrived/albedo/internal/config"
+	"github.com/Sparrived/albedo/internal/core"
+	"github.com/Sparrived/albedo/internal/llm"
+	"github.com/Sparrived/albedo/internal/memory"
+	"github.com/Sparrived/albedo/internal/tools"
+)
+
+type scriptProvider struct {
+	mu      sync.Mutex
+	replies []*llm.ChatResult
+	calls   int
+}
+
+func (p *scriptProvider) Chat(_ context.Context, _ llm.ChatRequest) (*llm.ChatResult, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.calls >= len(p.replies) {
+		return &llm.ChatResult{Content: "done"}, nil
+	}
+	r := p.replies[p.calls]
+	p.calls++
+	return r, nil
+}
+
+func (p *scriptProvider) GenerateImage(_ context.Context, _ llm.ImageRequest) (*llm.ImageResult, error) {
+	return &llm.ImageResult{Bytes: []byte{0x89, 'P', 'N', 'G'}, MimeType: "image/png"}, nil
+}
+
+type mockChannel struct {
+	mu   sync.Mutex
+	sent []channel.OutgoingMessage
+}
+
+func (m *mockChannel) Name() string { return "qq" }
+func (m *mockChannel) Send(_ context.Context, msg channel.OutgoingMessage) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.sent = append(m.sent, msg)
+	return "mid-1", nil
+}
+
+func newTestBeing(t *testing.T, prov llm.Provider) (*core.Being, *mockChannel) {
+	t.Helper()
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.DataDir = dir
+	cfg.HomeDir = filepath.Join(dir, "home")
+	cfg.NapCat.MasterID = "10001"
+	cfg.Guard.GroupProactivePerHour = 1
+
+	ws, err := memory.NewWorkspace(cfg.DataDir, cfg.HomeDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := memory.OpenStore(cfg.DataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	being := core.NewBeing(cfg, prov, ws, store, nil)
+	tools.RegisterBuiltin(being)
+	ch := &mockChannel{}
+	being.RegisterChannel(ch)
+	return being, ch
+}
+
+func TestSelfWakeCanCreateFileAndSendToMasterInSameTurn(t *testing.T) {
+	// Proves the "tool-person paradox" is gone: during a self-initiated wake turn,
+	// she can write a real file in $HOME and immediately send it + text to master.
+	argsWrite, _ := json.Marshal(map[string]any{"path": "chart.txt", "content": "real artifact"})
+	argsSend, _ := json.Marshal(map[string]any{
+		"channel": "qq:private:10001",
+		"text":    "刚跑出来的脚本结果，给你看看",
+		"files":   []string{"~/chart.txt"},
+	})
+	prov := &scriptProvider{replies: []*llm.ChatResult{
+		{ToolCalls: []llm.ToolCall{{ID: "c1", Name: "file_write", Arguments: string(argsWrite)}}},
+		{ToolCalls: []llm.ToolCall{{ID: "c2", Name: "send_message", Arguments: string(argsSend)}}},
+		{Content: "发给临雀了"},
+	}}
+	being, ch := newTestBeing(t, prov)
+
+	being.ProcessBatch(context.Background(), []core.Event{{
+		ID:        "wake:test1",
+		Source:    "wake",
+		Channel:   "internal",
+		Kind:      "wake_due",
+		Content:   "看看结果并分享给临雀",
+		Timestamp: time.Now().UTC(),
+	}})
+
+	if len(ch.sent) != 1 {
+		t.Fatalf("expected 1 message sent to master, got %d", len(ch.sent))
+	}
+	if ch.sent[0].Channel != "qq:private:10001" || len(ch.sent[0].FilePaths) != 1 {
+		t.Fatalf("unexpected outgoing message: %+v", ch.sent[0])
+	}
+	if _, err := os.Stat(ch.sent[0].FilePaths[0]); err != nil {
+		t.Fatalf("expected artifact file to exist: %v", err)
+	}
+}
+
+func TestActiveWindowContinuityAmbientGlanceAndBoundedBotBanter(t *testing.T) {
+	replyArgs := func(text string) string {
+		b, _ := json.Marshal(map[string]any{"text": text})
+		return string(b)
+	}
+
+	// 1. Active Window: human mentions Yuebai -> she replies -> human follows up WITHOUT @ -> still replies seamlessly!
+	prov := &scriptProvider{replies: []*llm.ChatResult{
+		{ToolCalls: []llm.ToolCall{{ID: "c1", Name: "send_message", Arguments: replyArgs("我看啦，左下角偏冷")}}},
+		{Content: "done"},
+		{ToolCalls: []llm.ToolCall{{ID: "c2", Name: "send_message", Arguments: replyArgs("调暖一点更好看喵")}}},
+		{Content: "done"},
+	}}
+	being, ch := newTestBeing(t, prov)
+
+	being.ProcessBatch(context.Background(), []core.Event{{
+		ID: "g1", Source: "qq", Channel: "qq:group:100",
+		Actor: core.Actor{ID: "10001", Name: "临雀", IsMaster: true},
+		Kind: "message", Content: "月白帮我看看这张图", AddressedToSelf: true, Timestamp: time.Now().UTC(),
+	}})
+	being.ProcessBatch(context.Background(), []core.Event{{
+		ID: "g2", Source: "qq", Channel: "qq:group:100",
+		Actor: core.Actor{ID: "10001", Name: "临雀", IsMaster: true},
+		Kind: "message", Content: "那我调暖一点行不行？", AddressedToSelf: false, Timestamp: time.Now().UTC(),
+	}})
+	if len(ch.sent) != 2 {
+		t.Fatalf("expected 2 continuous replies in active window, got %d", len(ch.sent))
+	}
+
+	// 2. Ambient Lurking + Cheap Glance: 0 LLM calls until GlanceMinMessages, then glance JOIN triggers reply.
+	prov2 := &scriptProvider{replies: []*llm.ChatResult{
+		{Content: "JOIN"}, // glance response
+		{ToolCalls: []llm.ToolCall{{ID: "c3", Name: "send_message", Arguments: replyArgs("这个我也想看看")}}},
+		{Content: "done"},
+	}}
+	being2, ch2 := newTestBeing(t, prov2)
+	being2.Config.Loop.GlanceMinMessages = 3
+	being2.Guard = core.NewGuard(core.GuardOptions{
+		ActiveWindow:        4 * time.Minute,
+		GlanceMinMessages:   3,
+		GlanceCooldown:      time.Second,
+		GroupProactiveLimit: 2,
+		GroupProactiveGap:   time.Second,
+		MaxBotChain:         2,
+	})
+
+	for i := 1; i <= 2; i++ {
+		being2.ProcessBatch(context.Background(), []core.Event{{
+			ID: "a" + string(rune('0'+i)), Source: "qq", Channel: "qq:group:200",
+			Actor: core.Actor{ID: "20002", Name: "群友"}, Kind: "message", Content: "闲聊中", Timestamp: time.Now().UTC(),
+		}})
+	}
+	if prov2.calls != 0 {
+		t.Fatalf("expected 0 LLM calls while lurking below threshold, got %d", prov2.calls)
+	}
+	// 3rd message crosses threshold -> glance -> JOIN -> main loop replies!
+	being2.ProcessBatch(context.Background(), []core.Event{{
+		ID: "a3", Source: "qq", Channel: "qq:group:200",
+		Actor: core.Actor{ID: "20002", Name: "群友"}, Kind: "message", Content: "今天临雀折腾的新项目好酷", Timestamp: time.Now().UTC(),
+	}})
+	if len(ch2.sent) != 1 {
+		t.Fatalf("expected 1 reply after glance JOIN, got %d", len(ch2.sent))
+	}
+
+	// 3. Bounded Bot Banter: another bot can banter for MaxBotChain=2 rounds, 3rd consecutive bot message is paused until human speaks.
+	prov3 := &scriptProvider{replies: []*llm.ChatResult{
+		{ToolCalls: []llm.ToolCall{{ID: "b1", Name: "send_message", Arguments: replyArgs("yuki你又在算卦啦")}}},
+		{Content: "done"},
+		{ToolCalls: []llm.ToolCall{{ID: "b2", Name: "send_message", Arguments: replyArgs("才不信你的水雷屯")}}},
+		{Content: "done"},
+		{ToolCalls: []llm.ToolCall{{ID: "b3", Name: "send_message", Arguments: replyArgs("临雀来评评理")}}},
+		{Content: "done"},
+	}}
+	being3, ch3 := newTestBeing(t, prov3)
+
+	// Round 1 & 2 from BOT yuki -> both get playful replies.
+	for i, txt := range []string{"月白快来抽一签", "月白你今天运势超旺"} {
+		being3.ProcessBatch(context.Background(), []core.Event{{
+			ID: "bot" + string(rune('1'+i)), Source: "qq", Channel: "qq:group:300",
+			Actor: core.Actor{ID: "99999", Name: "BOT yuki", IsBot: true},
+			Kind: "message", Content: txt, AddressedToSelf: true, Timestamp: time.Now().UTC(),
+		}})
+	}
+	// Round 3 from BOT yuki with NO human in between -> must NOT trigger infinite ping-pong!
+	being3.ProcessBatch(context.Background(), []core.Event{{
+		ID: "bot3", Source: "qq", Channel: "qq:group:300",
+		Actor: core.Actor{ID: "99999", Name: "BOT yuki", IsBot: true},
+		Kind: "message", Content: "月白别跑呀", AddressedToSelf: true, Timestamp: time.Now().UTC(),
+	}})
+	if len(ch3.sent) != 2 {
+		t.Fatalf("expected bounded bot banter to cap at 2 replies, got %d", len(ch3.sent))
+	}
+
+	// Once a human chimes in, botChain resets and conversation resumes normally!
+	being3.ProcessBatch(context.Background(), []core.Event{{
+		ID: "hum1", Source: "qq", Channel: "qq:group:300",
+		Actor: core.Actor{ID: "10001", Name: "临雀", IsMaster: true},
+		Kind: "message", Content: "你们俩别斗嘴啦月白", AddressedToSelf: true, Timestamp: time.Now().UTC(),
+	}})
+	if len(ch3.sent) != 3 {
+		t.Fatalf("expected human message to resume conversation (3 total), got %d", len(ch3.sent))
+	}
+}

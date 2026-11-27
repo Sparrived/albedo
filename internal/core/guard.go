@@ -1,0 +1,272 @@
+package core
+
+import (
+	"strings"
+	"sync"
+	"time"
+)
+
+var hushPhrases = []string{
+	"别吵", "安静点", "安静一点", "安静会", "闭嘴", "别说话", "少说两句", "别插话", "别刷屏", "shut up",
+}
+
+// GroupDecision is the lightweight attention decision for an incoming group batch.
+type GroupDecision int
+
+const (
+	// DecisionStoreOnly persists messages to history without waking any LLM.
+	DecisionStoreOnly GroupDecision = iota
+	// DecisionGlance triggers a tiny cheap glance check ("JOIN" vs "SKIP").
+	DecisionGlance
+	// DecisionRunMain wakes the main Agent Loop directly.
+	DecisionRunMain
+)
+
+// GuardConfigInput supplies the minimal physical tuning parameters to Guard.
+type GuardOptions struct {
+	ActiveWindow        time.Duration
+	GlanceMinMessages   int
+	GlanceCooldown      time.Duration
+	GroupProactiveLimit int
+	GroupProactiveGap   time.Duration
+	HushDuration        time.Duration
+	MaxBotChain         int
+	BotChainCooldown    time.Duration
+}
+
+type groupState struct {
+	activeUntil      time.Time
+	silentStreak     int
+	ambientCount     int
+	lastGlanceAt     time.Time
+	proactiveTimes   []time.Time
+	lastProactiveAt  time.Time
+	hushUntil        time.Time
+	botChain         int
+	botCooldownUntil time.Time
+}
+
+// Guard implements human-like two-state group attention (Active Window + Ambient Glance),
+// bounded bot-to-bot banter, and gentle public-group anti-spam limits.
+// Private master chat and local $HOME work are never restricted.
+type Guard struct {
+	mu   sync.Mutex
+	opts GuardOptions
+	grp  map[string]*groupState
+}
+
+// NewGuard creates a Guard with sane defaults.
+func NewGuard(opts GuardOptions) *Guard {
+	if opts.ActiveWindow <= 0 {
+		opts.ActiveWindow = 240 * time.Second
+	}
+	if opts.GlanceMinMessages <= 0 {
+		opts.GlanceMinMessages = 12
+	}
+	if opts.GroupProactiveLimit <= 0 {
+		opts.GroupProactiveLimit = 2
+	}
+	if opts.GroupProactiveGap <= 0 {
+		opts.GroupProactiveGap = 15 * time.Minute
+	}
+	if opts.HushDuration <= 0 {
+		opts.HushDuration = 120 * time.Minute
+	}
+	if opts.MaxBotChain <= 0 {
+		opts.MaxBotChain = 2
+	}
+	if opts.BotChainCooldown <= 0 {
+		opts.BotChainCooldown = 10 * time.Minute
+	}
+	return &Guard{
+		opts: opts,
+		grp:  make(map[string]*groupState),
+	}
+}
+
+func (g *Guard) stateLocked(ch string) *groupState {
+	st := g.grp[ch]
+	if st == nil {
+		st = &groupState{}
+		g.grp[ch] = st
+	}
+	return st
+}
+
+// NoteIncoming checks whether an addressed group message asks the agent to quiet down.
+func (g *Guard) NoteIncoming(ev Event) {
+	if !strings.Contains(ev.Channel, ":group:") || !ev.AddressedToSelf {
+		return
+	}
+	lower := strings.ToLower(ev.Content)
+	for _, phrase := range hushPhrases {
+		if strings.Contains(lower, phrase) {
+			g.mu.Lock()
+			st := g.stateLocked(ev.Channel)
+			st.hushUntil = time.Now().Add(g.opts.HushDuration)
+			st.activeUntil = time.Time{}
+			g.mu.Unlock()
+			return
+		}
+	}
+}
+
+// DecideGroupBatch decides whether a coalesced group message batch should:
+// - wake the main loop (directly addressed or continuing an active conversation window),
+// - run a cheap ambient glance, or
+// - just stay stored in history with 0 LLM calls.
+//
+// Also returns botOnly=true when every event in the batch came from another bot,
+// and inConversation=true when the wake is part of a direct/active conversation.
+func (g *Guard) DecideGroupBatch(ch string, batch []Event, now time.Time) (decision GroupDecision, botOnly bool, inConversation bool) {
+	if !strings.Contains(ch, ":group:") {
+		return DecisionRunMain, false, true
+	}
+
+	hasHuman := false
+	addressed := false
+	for _, ev := range batch {
+		if !ev.Actor.IsBot {
+			hasHuman = true
+		}
+		if ev.AddressedToSelf {
+			addressed = true
+		}
+	}
+	botOnly = !hasHuman
+
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	st := g.stateLocked(ch)
+
+	// Any human speaking naturally resets the consecutive bot-to-bot chain.
+	if hasHuman {
+		st.botChain = 0
+		st.botCooldownUntil = time.Time{}
+	}
+
+	// If this batch is purely from other bots, enforce bounded banter to prevent ping-pong loops.
+	if botOnly {
+		if now.Before(st.botCooldownUntil) || st.botChain >= g.opts.MaxBotChain {
+			return DecisionStoreOnly, true, false
+		}
+	}
+
+	// 1. Directly addressed (mention, name, reply to self, poke).
+	if addressed {
+		st.ambientCount = 0
+		st.silentStreak = 0
+		st.activeUntil = now.Add(g.opts.ActiveWindow)
+		return DecisionRunMain, botOnly, true
+	}
+
+	// 2. Currently in the sliding Active Window (conversation continuity without needing @ every line).
+	if now.Before(st.activeUntil) {
+		st.ambientCount = 0
+		return DecisionRunMain, botOnly, true
+	}
+
+	// 3. Ambient / lurking mode: accumulate messages with zero LLM calls; glance occasionally.
+	if hasHuman {
+		st.ambientCount += len(batch)
+	}
+	if g.opts.GlanceCooldown <= 0 {
+		return DecisionStoreOnly, botOnly, false
+	}
+	if !g.proactiveAllowedLocked(st, now) {
+		return DecisionStoreOnly, botOnly, false
+	}
+	if st.ambientCount >= g.opts.GlanceMinMessages && (st.lastGlanceAt.IsZero() || now.Sub(st.lastGlanceAt) >= g.opts.GlanceCooldown) {
+		st.ambientCount = 0
+		st.lastGlanceAt = now
+		return DecisionGlance, botOnly, false
+	}
+	return DecisionStoreOnly, botOnly, false
+}
+
+// MarkSpoke refreshes the Active Window after the agent sends a message in a group,
+// and updates botChain when replying to a bot-only turn.
+func (g *Guard) MarkSpoke(ch string, botOnlyTurn bool, now time.Time) {
+	if !strings.Contains(ch, ":group:") {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	st := g.stateLocked(ch)
+	st.silentStreak = 0
+	st.ambientCount = 0
+	st.activeUntil = now.Add(g.opts.ActiveWindow)
+	if botOnlyTurn {
+		st.botChain++
+		if st.botChain >= g.opts.MaxBotChain {
+			st.botCooldownUntil = now.Add(g.opts.BotChainCooldown)
+			st.activeUntil = time.Time{} // exit active window so bot-only replies pause cleanly
+		}
+	}
+}
+
+// MarkSilent records that the agent chose not to speak during a group turn.
+// After two consecutive silent turns, exit the Active Window early and return to lurking.
+func (g *Guard) MarkSilent(ch string) {
+	if !strings.Contains(ch, ":group:") {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	st := g.stateLocked(ch)
+	st.silentStreak++
+	if st.silentStreak >= 2 {
+		st.activeUntil = time.Time{}
+	}
+}
+
+// AllowSend checks whether sending to targetChannel is allowed.
+// inConversation is true when replying inside a direct or active conversation on that channel.
+func (g *Guard) AllowSend(targetChannel string, inConversation bool, now time.Time) (bool, string) {
+	if !strings.Contains(targetChannel, ":group:") {
+		return true, ""
+	}
+	if inConversation {
+		return true, ""
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	st := g.stateLocked(targetChannel)
+	if !g.proactiveAllowedLocked(st, now) {
+		if now.Before(st.hushUntil) {
+			return false, "该群近期要求安静一会儿，先不主动发言"
+		}
+		return false, "该群主动插话处于冷却或本小时额度已满，先不打扰大家"
+	}
+	return true, ""
+}
+
+// RecordProactiveGroupSend logs an unprompted group send in the sliding hourly window.
+func (g *Guard) RecordProactiveGroupSend(targetChannel string, now time.Time) {
+	if !strings.Contains(targetChannel, ":group:") {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	st := g.stateLocked(targetChannel)
+	st.proactiveTimes = append(st.proactiveTimes, now)
+	st.lastProactiveAt = now
+}
+
+func (g *Guard) proactiveAllowedLocked(st *groupState, now time.Time) bool {
+	if now.Before(st.hushUntil) {
+		return false
+	}
+	if !st.lastProactiveAt.IsZero() && now.Sub(st.lastProactiveAt) < g.opts.GroupProactiveGap {
+		return false
+	}
+	cutoff := now.Add(-time.Hour)
+	kept := st.proactiveTimes[:0]
+	for _, t := range st.proactiveTimes {
+		if t.After(cutoff) {
+			kept = append(kept, t)
+		}
+	}
+	st.proactiveTimes = kept
+	return len(kept) < g.opts.GroupProactiveLimit
+}

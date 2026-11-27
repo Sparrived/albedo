@@ -1,0 +1,82 @@
+package core
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"sync"
+
+	"github.com/Sparrived/albedo/internal/llm"
+)
+
+// ToolResult is returned by a Tool execution.
+type ToolResult struct {
+	Output     string
+	ImagePaths []string // optional local image paths to attach into the next vision round
+	IsError    bool
+}
+
+// TurnContext gives a Tool access to the current turn's trigger context.
+type TurnContext struct {
+	Being          *Being
+	TriggerChannel string
+	DirectTrigger  bool // true when replying inside a direct or active conversation on TriggerChannel
+	BotOnlyTurn    bool // true when the turn was triggered exclusively by another bot
+	TriggerEventID string
+	SentCount      int
+}
+
+// Tool is a single callable capability exposed to the LLM.
+type Tool interface {
+	Definition() llm.ToolDefinition
+	Execute(ctx context.Context, tc *TurnContext, rawArgs json.RawMessage) ToolResult
+}
+
+// ToolRegistry holds registered tools by name.
+type ToolRegistry struct {
+	mu    sync.RWMutex
+	order []string
+	tools map[string]Tool
+}
+
+// NewToolRegistry creates an empty ToolRegistry.
+func NewToolRegistry() *ToolRegistry {
+	return &ToolRegistry{tools: make(map[string]Tool)}
+}
+
+// Register adds or replaces a tool by its function name.
+func (r *ToolRegistry) Register(t Tool) {
+	name := t.Definition().Function.Name
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, exists := r.tools[name]; !exists {
+		r.order = append(r.order, name)
+	}
+	r.tools[name] = t
+}
+
+// Definitions returns OpenAI tool definitions in registration order.
+func (r *ToolRegistry) Definitions() []llm.ToolDefinition {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	defs := make([]llm.ToolDefinition, 0, len(r.order))
+	for _, name := range r.order {
+		defs = append(defs, r.tools[name].Definition())
+	}
+	return defs
+}
+
+// Execute invokes a registered tool by name.
+func (r *ToolRegistry) Execute(ctx context.Context, tc *TurnContext, name string, rawArgs string) ToolResult {
+	r.mu.RLock()
+	t, ok := r.tools[name]
+	r.mu.RUnlock()
+	if !ok {
+		return ToolResult{Output: fmt.Sprintf("error: unknown tool %q", name), IsError: true}
+	}
+	args := json.RawMessage(rawArgs)
+	if len(args) == 0 {
+		args = json.RawMessage("{}")
+	}
+	return t.Execute(ctx, tc, args)
+}
