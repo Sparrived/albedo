@@ -1,0 +1,372 @@
+package memory
+
+import (
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"time"
+
+	_ "modernc.org/sqlite"
+)
+
+// HistoryEntry is one persisted message or event in state.db.
+type HistoryEntry struct {
+	ID        string
+	Source    string
+	Channel   string
+	Role      string // "user" | "assistant" | "system" | "event"
+	ActorID   string
+	ActorName string
+	Kind      string
+	Content   string
+	MediaJSON string
+	Timestamp time.Time
+}
+
+// Wake represents a self-scheduled future wake-up stored in SQLite.
+type Wake struct {
+	ID        string
+	DueAt     time.Time
+	Channel   string
+	Note      string
+	Status    string // "pending" | "fired" | "cancelled"
+	CreatedAt time.Time
+}
+
+// BackgroundJob tracks an async shell command or generation job.
+type BackgroundJob struct {
+	ID        string
+	Command   string
+	Channel   string
+	Status    string // "running" | "done" | "failed"
+	Output    string
+	StartedAt time.Time
+	EndedAt   time.Time
+}
+
+// Store owns the single-file SQLite state database (history FTS5 + wakes + jobs).
+type Store struct {
+	db *sql.DB
+}
+
+// OpenStore opens or creates state.db under dataDir and initializes the schema.
+func OpenStore(dataDir string) (*Store, error) {
+	dbPath := filepath.Join(dataDir, "state.db")
+	db, err := sql.Open("sqlite", dbPath+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)")
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite %s: %w", dbPath, err)
+	}
+	// Single connection keeps SQLite writes strictly serialized without lock contention.
+	db.SetMaxOpenConns(1)
+
+	schema := `
+CREATE TABLE IF NOT EXISTS events (
+	seq        INTEGER PRIMARY KEY AUTOINCREMENT,
+	id         TEXT UNIQUE NOT NULL,
+	source     TEXT NOT NULL,
+	channel    TEXT NOT NULL,
+	role       TEXT NOT NULL,
+	actor_id   TEXT NOT NULL DEFAULT '',
+	actor_name TEXT NOT NULL DEFAULT '',
+	kind       TEXT NOT NULL DEFAULT 'message',
+	content    TEXT NOT NULL DEFAULT '',
+	media_json TEXT NOT NULL DEFAULT '[]',
+	ts         TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_events_channel_seq ON events(channel, seq DESC);
+CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts DESC);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS events_fts USING fts5(
+	content,
+	actor_name,
+	channel,
+	content='events',
+	content_rowid='seq',
+	tokenize='unicode61'
+);
+
+CREATE TRIGGER IF NOT EXISTS events_ai AFTER INSERT ON events BEGIN
+	INSERT INTO events_fts(rowid, content, actor_name, channel)
+	VALUES (new.seq, new.content, new.actor_name, new.channel);
+END;
+
+CREATE TABLE IF NOT EXISTS wakes (
+	id         TEXT PRIMARY KEY,
+	due_at     TEXT NOT NULL,
+	channel    TEXT NOT NULL DEFAULT '',
+	note       TEXT NOT NULL,
+	status     TEXT NOT NULL DEFAULT 'pending',
+	created_at TEXT NOT NULL,
+	fired_at   TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_wakes_pending_due ON wakes(status, due_at);
+
+CREATE TABLE IF NOT EXISTS jobs (
+	id         TEXT PRIMARY KEY,
+	command    TEXT NOT NULL,
+	channel    TEXT NOT NULL DEFAULT '',
+	status     TEXT NOT NULL,
+	output     TEXT NOT NULL DEFAULT '',
+	started_at TEXT NOT NULL,
+	ended_at   TEXT NOT NULL DEFAULT ''
+);
+`
+	if _, err := db.Exec(schema); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("init schema: %w", err)
+	}
+	return &Store{db: db}, nil
+}
+
+// Close closes the SQLite handle.
+func (s *Store) Close() error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	return s.db.Close()
+}
+
+// AppendEvent inserts an event idempotently (duplicates by id are ignored).
+func (s *Store) AppendEvent(e HistoryEntry) error {
+	media := e.MediaJSON
+	if strings.TrimSpace(media) == "" {
+		media = "[]"
+	}
+	ts := e.Timestamp.UTC().Format(time.RFC3339Nano)
+	_, err := s.db.Exec(
+		`INSERT OR IGNORE INTO events (id, source, channel, role, actor_id, actor_name, kind, content, media_json, ts)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		e.ID, e.Source, e.Channel, e.Role, e.ActorID, e.ActorName, e.Kind, e.Content, media, ts,
+	)
+	return err
+}
+
+// RecentChannelEvents returns the latest N events in chronological order for one channel.
+func (s *Store) RecentChannelEvents(channel string, limit int) ([]HistoryEntry, error) {
+	if limit <= 0 {
+		limit = 30
+	}
+	rows, err := s.db.Query(
+		`SELECT id, source, channel, role, actor_id, actor_name, kind, content, media_json, ts
+		 FROM events WHERE channel = ? ORDER BY seq DESC LIMIT ?`,
+		channel, limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items, err := scanHistory(rows)
+	if err != nil {
+		return nil, err
+	}
+	// Reverse to chronological order.
+	for i, j := 0, len(items)-1; i < j; i, j = i+1, j-1 {
+		items[i], items[j] = items[j], items[i]
+	}
+	return items, nil
+}
+
+// SearchHistory searches events using FTS5 first, falling back to LIKE for CJK substrings.
+func (s *Store) SearchHistory(query, channel string, limit int) ([]HistoryEntry, error) {
+	query = strings.TrimSpace(query)
+	if query == "" {
+		return nil, nil
+	}
+	if limit <= 0 || limit > 50 {
+		limit = 20
+	}
+
+	// Try FTS5 match first with quoted phrase so punctuation does not break syntax.
+	ftsQuery := `"` + strings.ReplaceAll(query, `"`, `""`) + `"`
+	var rows *sql.Rows
+	var err error
+	if channel != "" {
+		rows, err = s.db.Query(
+			`SELECT e.id, e.source, e.channel, e.role, e.actor_id, e.actor_name, e.kind, e.content, e.media_json, e.ts
+			 FROM events_fts f JOIN events e ON e.seq = f.rowid
+			 WHERE events_fts MATCH ? AND e.channel = ?
+			 ORDER BY e.seq DESC LIMIT ?`,
+			ftsQuery, channel, limit,
+		)
+	} else {
+		rows, err = s.db.Query(
+			`SELECT e.id, e.source, e.channel, e.role, e.actor_id, e.actor_name, e.kind, e.content, e.media_json, e.ts
+			 FROM events_fts f JOIN events e ON e.seq = f.rowid
+			 WHERE events_fts MATCH ?
+			 ORDER BY e.seq DESC LIMIT ?`,
+			ftsQuery, limit,
+		)
+	}
+	if err == nil {
+		items, serr := scanHistory(rows)
+		rows.Close()
+		if serr == nil && len(items) > 0 {
+			return items, nil
+		}
+	}
+
+	// Fallback LIKE search (essential for unsegmented CJK substrings).
+	like := "%" + query + "%"
+	if channel != "" {
+		rows, err = s.db.Query(
+			`SELECT id, source, channel, role, actor_id, actor_name, kind, content, media_json, ts
+			 FROM events WHERE channel = ? AND (content LIKE ? OR actor_name LIKE ?)
+			 ORDER BY seq DESC LIMIT ?`,
+			channel, like, like, limit,
+		)
+	} else {
+		rows, err = s.db.Query(
+			`SELECT id, source, channel, role, actor_id, actor_name, kind, content, media_json, ts
+			 FROM events WHERE content LIKE ? OR actor_name LIKE ?
+			 ORDER BY seq DESC LIMIT ?`,
+			like, like, limit,
+		)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanHistory(rows)
+}
+
+func scanHistory(rows *sql.Rows) ([]HistoryEntry, error) {
+	var out []HistoryEntry
+	for rows.Next() {
+		var h HistoryEntry
+		var tsStr string
+		if err := rows.Scan(&h.ID, &h.Source, &h.Channel, &h.Role, &h.ActorID, &h.ActorName, &h.Kind, &h.Content, &h.MediaJSON, &tsStr); err != nil {
+			return nil, err
+		}
+		h.Timestamp, _ = time.Parse(time.RFC3339Nano, tsStr)
+		out = append(out, h)
+	}
+	return out, rows.Err()
+}
+
+// ScheduleWake stores a new pending wake-up.
+func (s *Store) ScheduleWake(w Wake) error {
+	if w.Status == "" {
+		w.Status = "pending"
+	}
+	if w.CreatedAt.IsZero() {
+		w.CreatedAt = time.Now().UTC()
+	}
+	_, err := s.db.Exec(
+		`INSERT INTO wakes (id, due_at, channel, note, status, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
+		w.ID, w.DueAt.UTC().Format(time.RFC3339Nano), w.Channel, w.Note, w.Status, w.CreatedAt.UTC().Format(time.RFC3339Nano),
+	)
+	return err
+}
+
+// CancelWake marks a pending wake as cancelled.
+func (s *Store) CancelWake(id string) (bool, error) {
+	res, err := s.db.Exec(`UPDATE wakes SET status = 'cancelled' WHERE id = ? AND status = 'pending'`, id)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+// ListPendingWakes returns all pending wakes ordered by due_at ascending.
+func (s *Store) ListPendingWakes() ([]Wake, error) {
+	rows, err := s.db.Query(
+		`SELECT id, due_at, channel, note, status, created_at FROM wakes WHERE status = 'pending' ORDER BY due_at ASC`,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Wake
+	for rows.Next() {
+		var w Wake
+		var dueStr, createdStr string
+		if err := rows.Scan(&w.ID, &dueStr, &w.Channel, &w.Note, &w.Status, &createdStr); err != nil {
+			return nil, err
+		}
+		w.DueAt, _ = time.Parse(time.RFC3339Nano, dueStr)
+		w.CreatedAt, _ = time.Parse(time.RFC3339Nano, createdStr)
+		out = append(out, w)
+	}
+	return out, rows.Err()
+}
+
+// ClaimDueWakes atomically finds all pending wakes due at or before now and marks them fired.
+func (s *Store) ClaimDueWakes(now time.Time) ([]Wake, error) {
+	nowStr := now.UTC().Format(time.RFC3339Nano)
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	rows, err := tx.Query(
+		`SELECT id, due_at, channel, note, status, created_at FROM wakes WHERE status = 'pending' AND due_at <= ? ORDER BY due_at ASC`,
+		nowStr,
+	)
+	if err != nil {
+		return nil, err
+	}
+	var due []Wake
+	for rows.Next() {
+		var w Wake
+		var dueStr, createdStr string
+		if err := rows.Scan(&w.ID, &dueStr, &w.Channel, &w.Note, &w.Status, &createdStr); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		w.DueAt, _ = time.Parse(time.RFC3339Nano, dueStr)
+		w.CreatedAt, _ = time.Parse(time.RFC3339Nano, createdStr)
+		due = append(due, w)
+	}
+	rows.Close()
+
+	for _, w := range due {
+		if _, err := tx.Exec(`UPDATE wakes SET status = 'fired', fired_at = ? WHERE id = ?`, nowStr, w.ID); err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return due, nil
+}
+
+// CountWakesSince counts wakes created since the given timestamp (for daily budget guard).
+func (s *Store) CountWakesSince(since time.Time) (int, error) {
+	var n int
+	err := s.db.QueryRow(
+		`SELECT COUNT(*) FROM wakes WHERE created_at >= ? AND status != 'cancelled'`,
+		since.UTC().Format(time.RFC3339Nano),
+	).Scan(&n)
+	return n, err
+}
+
+// SaveJob upserts a background job record.
+func (s *Store) SaveJob(j BackgroundJob) error {
+	ended := ""
+	if !j.EndedAt.IsZero() {
+		ended = j.EndedAt.UTC().Format(time.RFC3339Nano)
+	}
+	_, err := s.db.Exec(
+		`INSERT INTO jobs (id, command, channel, status, output, started_at, ended_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(id) DO UPDATE SET status=excluded.status, output=excluded.output, ended_at=excluded.ended_at`,
+		j.ID, j.Command, j.Channel, j.Status, j.Output, j.StartedAt.UTC().Format(time.RFC3339Nano), ended,
+	)
+	return err
+}
+
+// EncodeMedia serializes media attachment descriptors to compact JSON.
+func EncodeMedia(v any) string {
+	if v == nil {
+		return "[]"
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return "[]"
+	}
+	return string(b)
+}
