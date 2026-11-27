@@ -357,9 +357,13 @@ func (b *Being) ProcessBatch(ctx context.Context, batch []Event) {
 		})
 
 		var visionPaths []string
+		allEndTurn := true
 		for _, call := range res.ToolCalls {
 			calledTools = append(calledTools, call.Name)
 			result := b.Tools.Execute(ctx, tc, call.Name, call.Arguments)
+			if result.IsError || !result.EndTurn {
+				allEndTurn = false
+			}
 			out := result.Output
 			if len(out) > 16000 {
 				out = out[:16000] + "\n...(工具输出已截断)"
@@ -373,11 +377,15 @@ func (b *Being) ProcessBatch(ctx context.Context, batch []Event) {
 			visionPaths = append(visionPaths, result.ImagePaths...)
 		}
 		if len(visionPaths) > 0 {
+			allEndTurn = false
 			parts := []llm.ContentPart{{Type: "text", Text: "（以下是工具返回的图片内容，请直接查看）"}}
 			for _, p := range visionPaths {
 				parts = append(parts, llm.ContentPart{Type: "image_url", ImageURL: &llm.ImageURL{URL: p}})
 			}
 			messages = append(messages, llm.Message{Role: "user", Content: parts})
+		}
+		if allEndTurn {
+			break
 		}
 	}
 
@@ -502,30 +510,32 @@ func (b *Being) buildTurnMessages(batch []Event, now time.Time) []llm.Message {
 
 	var msgs []llm.Message
 
-	// Load recent conversation history for this channel (excluding the current triggering batch).
+	// Render recent channel history as a single timestamped transcript block rather than
+	// alternating user/assistant turns, preventing in-context few-shot cloning of prior replies.
 	if primary.Channel != "" && primary.Channel != "internal" {
 		if hist, err := b.Store.RecentChannelEvents(primary.Channel, b.Config.Loop.HistoryMessages+len(batch)); err == nil {
+			var histBuf strings.Builder
 			for _, h := range hist {
 				if batchIDs[h.ID] {
 					continue
 				}
 				ts := h.Timestamp.In(now.Location()).Format("01-02 15:04")
-				switch h.Role {
-				case "assistant":
-					msgs = append(msgs, llm.Message{
-						Role:    "assistant",
-						Content: h.Content,
-					})
-				default:
+				body := truncate(strings.ReplaceAll(strings.TrimSpace(h.Content), "\n", " "), 240)
+				if h.Role == "assistant" {
+					histBuf.WriteString(fmt.Sprintf("[%s] %s(你): %s\n", ts, b.Config.Name, body))
+				} else {
 					who := h.ActorName
 					if who == "" {
 						who = h.ActorID
 					}
-					msgs = append(msgs, llm.Message{
-						Role:    "user",
-						Content: fmt.Sprintf("[%s | %s (%s)] %s", ts, who, h.ActorID, h.Content),
-					})
+					histBuf.WriteString(fmt.Sprintf("[%s] %s (id=%s): %s\n", ts, who, h.ActorID, body))
 				}
+			}
+			if histBuf.Len() > 0 {
+				msgs = append(msgs, llm.Message{
+					Role:    "user",
+					Content: fmt.Sprintf("[该通道最近记录 | %s]\n%s", primary.Channel, strings.TrimSpace(histBuf.String())),
+				})
 			}
 		}
 	}

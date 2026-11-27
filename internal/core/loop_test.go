@@ -119,12 +119,11 @@ func TestActiveWindowContinuityAmbientGlanceAndBoundedBotBanter(t *testing.T) {
 		return string(b)
 	}
 
-	// 1. Active Window: human mentions Yuebai -> she replies -> human follows up WITHOUT @ -> still replies seamlessly!
+	// 1. Active Window: human mentions Yuebai -> she replies in 1 LLM call (fast exit) ->
+	// human follows up WITHOUT @ -> still replies seamlessly in 1 LLM call!
 	prov := &scriptProvider{replies: []*llm.ChatResult{
 		{ToolCalls: []llm.ToolCall{{ID: "c1", Name: "send_message", Arguments: replyArgs("我看啦，左下角偏冷")}}},
-		{Content: "done"},
 		{ToolCalls: []llm.ToolCall{{ID: "c2", Name: "send_message", Arguments: replyArgs("调暖一点更好看喵")}}},
-		{Content: "done"},
 	}}
 	being, ch := newTestBeing(t, prov)
 
@@ -138,15 +137,14 @@ func TestActiveWindowContinuityAmbientGlanceAndBoundedBotBanter(t *testing.T) {
 		Actor: core.Actor{ID: "10001", Name: "临雀", IsMaster: true},
 		Kind: "message", Content: "那我调暖一点行不行？", AddressedToSelf: false, Timestamp: time.Now().UTC(),
 	}})
-	if len(ch.sent) != 2 {
-		t.Fatalf("expected 2 continuous replies in active window, got %d", len(ch.sent))
+	if len(ch.sent) != 2 || prov.calls != 2 {
+		t.Fatalf("expected 2 continuous 1-round replies, got sent=%d calls=%d", len(ch.sent), prov.calls)
 	}
 
 	// 2. Ambient Lurking + Cheap Glance: 0 LLM calls until GlanceMinMessages, then glance JOIN triggers reply.
 	prov2 := &scriptProvider{replies: []*llm.ChatResult{
 		{Content: "JOIN"}, // glance response
 		{ToolCalls: []llm.ToolCall{{ID: "c3", Name: "send_message", Arguments: replyArgs("这个我也想看看")}}},
-		{Content: "done"},
 	}}
 	being2, ch2 := newTestBeing(t, prov2)
 	being2.Config.Loop.GlanceMinMessages = 3
@@ -180,11 +178,8 @@ func TestActiveWindowContinuityAmbientGlanceAndBoundedBotBanter(t *testing.T) {
 	// 3. Bounded Bot Banter: another bot can banter for MaxBotChain=2 rounds, 3rd consecutive bot message is paused until human speaks.
 	prov3 := &scriptProvider{replies: []*llm.ChatResult{
 		{ToolCalls: []llm.ToolCall{{ID: "b1", Name: "send_message", Arguments: replyArgs("yuki你又在算卦啦")}}},
-		{Content: "done"},
 		{ToolCalls: []llm.ToolCall{{ID: "b2", Name: "send_message", Arguments: replyArgs("才不信你的水雷屯")}}},
-		{Content: "done"},
 		{ToolCalls: []llm.ToolCall{{ID: "b3", Name: "send_message", Arguments: replyArgs("临雀来评评理")}}},
-		{Content: "done"},
 	}}
 	being3, ch3 := newTestBeing(t, prov3)
 

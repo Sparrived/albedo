@@ -14,6 +14,7 @@ type ToolResult struct {
 	Output     string
 	ImagePaths []string // optional local image paths to attach into the next vision round
 	IsError    bool
+	EndTurn    bool // true when this tool cleanly concludes the turn if no other work remains in the round
 }
 
 // TurnContext gives a Tool access to the current turn's trigger context.

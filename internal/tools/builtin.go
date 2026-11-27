@@ -88,9 +88,10 @@ func (t *sendMessageTool) Definition() llm.ToolDefinition {
 				"images":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "要发送的本地图片路径列表（支持 ~/ 开头）"},
 				"files":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "要发送的本地文件路径列表（支持 ~/ 开头）"},
 				"stickers":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "要发送的表情包名称列表（来自可用表情包名）"},
-				"reply_to":   map[string]any{"type": "string", "description": "可选：引用的原消息 msg_id"},
-				"mentions":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：在群聊里 @ 的用户 ID 列表"},
-				"poke_user":  map[string]any{"type": "string", "description": "可选：戳一戳某个用户 ID"},
+				"reply_to":      map[string]any{"type": "string", "description": "可选：引用的原消息 msg_id"},
+				"mentions":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：在群聊里 @ 的用户 ID 列表"},
+				"poke_user":     map[string]any{"type": "string", "description": "可选：戳一戳某个用户 ID"},
+				"continue_turn": map[string]any{"type": "boolean", "description": "发完这条消息后是否还要继续在本轮调用其他工具（默认 false，发完即结束本轮）"},
 			}),
 		},
 	}
@@ -98,14 +99,15 @@ func (t *sendMessageTool) Definition() llm.ToolDefinition {
 
 func (t *sendMessageTool) Execute(ctx context.Context, tc *core.TurnContext, raw json.RawMessage) core.ToolResult {
 	var args struct {
-		Channel  string   `json:"channel"`
-		Text     string   `json:"text"`
-		Images   []string `json:"images"`
-		Files    []string `json:"files"`
-		Stickers []string `json:"stickers"`
-		ReplyTo  string   `json:"reply_to"`
-		Mentions []string `json:"mentions"`
-		PokeUser string   `json:"poke_user"`
+		Channel      string   `json:"channel"`
+		Text         string   `json:"text"`
+		Images       []string `json:"images"`
+		Files        []string `json:"files"`
+		Stickers     []string `json:"stickers"`
+		ReplyTo      string   `json:"reply_to"`
+		Mentions     []string `json:"mentions"`
+		PokeUser     string   `json:"poke_user"`
+		ContinueTurn bool     `json:"continue_turn"`
 	}
 	if err := json.Unmarshal(raw, &args); err != nil {
 		return core.ToolResult{Output: "参数解析失败: " + err.Error(), IsError: true}
@@ -208,10 +210,11 @@ func (t *sendMessageTool) Execute(ctx context.Context, tc *core.TurnContext, raw
 		Timestamp: now,
 	})
 
+	endTurn := !args.ContinueTurn
 	if msgID != "" {
-		return core.ToolResult{Output: fmt.Sprintf("已发送到 %s (msg_id=%s)", target, msgID)}
+		return core.ToolResult{Output: fmt.Sprintf("已发送到 %s (msg_id=%s)", target, msgID), EndTurn: endTurn}
 	}
-	return core.ToolResult{Output: fmt.Sprintf("已发送到 %s", target)}
+	return core.ToolResult{Output: fmt.Sprintf("已发送到 %s", target), EndTurn: endTurn}
 }
 
 // ---------------------------------------------------------------------------
