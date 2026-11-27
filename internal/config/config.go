@@ -1,0 +1,228 @@
+package config
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+
+	"gopkg.in/yaml.v3"
+)
+
+// Config defines a single Being's runtime configuration.
+type Config struct {
+	Name     string `yaml:"name"`
+	DataDir  string `yaml:"data_dir"`
+	HomeDir  string `yaml:"home_dir"`
+	Timezone string `yaml:"timezone"`
+
+	LLM      LLMConfig      `yaml:"llm"`
+	Loop     LoopConfig     `yaml:"loop"`
+	Guard    GuardConfig    `yaml:"guard"`
+	NapCat   NapCatConfig   `yaml:"napcat"`
+	MCP      []MCPServer    `yaml:"mcp"`
+	Sensors  SensorsConfig  `yaml:"sensors"`
+}
+
+// LLMConfig holds AMKR connection settings.
+// Sampling parameters are deliberately absent: AMKR task definitions own them.
+type LLMConfig struct {
+	BaseURL             string  `yaml:"base_url"`
+	APIKey              string  `yaml:"api_key"`
+	Workspace           string  `yaml:"workspace"`
+	ChatTask            string  `yaml:"chat_task"`
+	GlanceTask          string  `yaml:"glance_task"` // optional fast/cheap task for ambient group glance; falls back to ChatTask
+	ImageTask           string  `yaml:"image_task"`
+	ChunkTimeoutSeconds float64 `yaml:"chunk_timeout_seconds"`
+	ImageTimeoutSeconds float64 `yaml:"image_timeout_seconds"`
+	MaxRetries          int     `yaml:"max_retries"`
+}
+
+// LoopConfig controls event debouncing, attention windows, and turn execution.
+type LoopConfig struct {
+	GroupDebounceMs       int `yaml:"group_debounce_ms"`
+	PrivateDebounceMs     int `yaml:"private_debounce_ms"`
+	HistoryMessages       int `yaml:"history_messages"`
+	MaxMemoryChars        int `yaml:"max_memory_chars"`
+	ActiveWindowSeconds   int `yaml:"active_window_seconds"`   // sliding window after addressed/speaking where follow-ups need no @
+	GlanceMinMessages     int `yaml:"glance_min_messages"`     // ambient group messages accumulated before a cheap glance
+	GlanceCooldownSeconds int `yaml:"glance_cooldown_seconds"` // min gap between ambient glances; 0 disables ambient glance
+}
+
+// GuardConfig enforces minimal physical guardrails without scripting personality.
+type GuardConfig struct {
+	MaxToolSteps                int `yaml:"max_tool_steps"`
+	MaxDailyWakes               int `yaml:"max_daily_wakes"`
+	GroupProactivePerHour       int `yaml:"group_proactive_per_hour"`
+	GroupProactiveMinGapSeconds int `yaml:"group_proactive_min_gap_seconds"`
+	GroupHushMinutes            int `yaml:"group_hush_minutes"`
+	MaxBotChain                 int `yaml:"max_bot_chain"`              // max consecutive bot-only exchanges before pausing for a human
+	BotChainCooldownSeconds     int `yaml:"bot_chain_cooldown_seconds"` // cooldown after hitting MaxBotChain without human input
+	BashTimeoutSeconds          int `yaml:"bash_timeout_seconds"`
+	MaxConcurrentBackground     int `yaml:"max_concurrent_background"`
+}
+
+// NapCatConfig configures the OneBot v11 / NapCat adapter.
+type NapCatConfig struct {
+	Enabled         bool     `yaml:"enabled"`
+	WSURL           string   `yaml:"ws_url"`
+	AccessToken     string   `yaml:"access_token"`
+	SelfID          string   `yaml:"self_id"`
+	MasterID        string   `yaml:"master_id"`
+	KnownBotIDs     []string `yaml:"known_bot_ids"`
+	AllowedGroups   []string `yaml:"allowed_groups"`
+	AllowedPrivate  []string `yaml:"allowed_private"`
+	AllowAllPrivate bool     `yaml:"allow_all_private"`
+}
+
+// MCPServer configures an external Model Context Protocol server.
+type MCPServer struct {
+	Name    string            `yaml:"name"`
+	Command string            `yaml:"command"`
+	Args    []string          `yaml:"args"`
+	Env     map[string]string `yaml:"env"`
+	URL     string            `yaml:"url"`
+	Headers map[string]string `yaml:"headers"`
+	Allow   []string          `yaml:"allow"`
+	Deny    []string          `yaml:"deny"`
+}
+
+// SensorsConfig configures lightweight external world event inputs.
+type SensorsConfig struct {
+	WebhookListen string       `yaml:"webhook_listen"`
+	WebhookSecret string       `yaml:"webhook_secret"`
+	Polls         []PollSensor `yaml:"polls"`
+}
+
+// PollSensor periodically checks an HTTP URL and emits a world_change Event on diff.
+type PollSensor struct {
+	Name            string            `yaml:"name"`
+	URL             string            `yaml:"url"`
+	Headers         map[string]string `yaml:"headers"`
+	IntervalSeconds int               `yaml:"interval_seconds"`
+	Description     string            `yaml:"description"`
+}
+
+var envVarPattern = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
+
+// Load reads and validates a YAML configuration file, expanding ${ENV_VAR} placeholders.
+func Load(path string) (*Config, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read config %s: %w", path, err)
+	}
+	expanded := envVarPattern.ReplaceAllStringFunc(string(raw), func(match string) string {
+		key := match[2 : len(match)-1]
+		return os.Getenv(key)
+	})
+
+	cfg := Default()
+	if err := yaml.Unmarshal([]byte(expanded), cfg); err != nil {
+		return nil, fmt.Errorf("parse config %s: %w", path, err)
+	}
+
+	baseDir := filepath.Dir(path)
+	if cfg.DataDir == "" {
+		cfg.DataDir = baseDir
+	} else if !filepath.IsAbs(cfg.DataDir) {
+		cfg.DataDir = filepath.Join(baseDir, cfg.DataDir)
+	}
+	if cfg.HomeDir == "" {
+		cfg.HomeDir = filepath.Join(cfg.DataDir, "home")
+	} else if !filepath.IsAbs(cfg.HomeDir) {
+		cfg.HomeDir = filepath.Join(cfg.DataDir, cfg.HomeDir)
+	}
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	return cfg, nil
+}
+
+// Default returns a minimal, sane default configuration.
+func Default() *Config {
+	return &Config{
+		Name:     "月白",
+		Timezone: "Asia/Shanghai",
+		LLM: LLMConfig{
+			BaseURL:             "http://127.0.0.1:8000",
+			ChatTask:            "response_generate",
+			ImageTask:           "image_generate",
+			ChunkTimeoutSeconds: 60,
+			ImageTimeoutSeconds: 120,
+			MaxRetries:          2,
+		},
+		Loop: LoopConfig{
+			GroupDebounceMs:       2500,
+			PrivateDebounceMs:     1200,
+			HistoryMessages:       30,
+			MaxMemoryChars:        12000,
+			ActiveWindowSeconds:   240,
+			GlanceMinMessages:     12,
+			GlanceCooldownSeconds: 600,
+		},
+		Guard: GuardConfig{
+			MaxToolSteps:                15,
+			MaxDailyWakes:               36,
+			GroupProactivePerHour:       2,
+			GroupProactiveMinGapSeconds: 900,
+			GroupHushMinutes:            120,
+			MaxBotChain:                 2,
+			BotChainCooldownSeconds:     600,
+			BashTimeoutSeconds:          60,
+			MaxConcurrentBackground:     4,
+		},
+	}
+}
+
+// Validate checks minimal invariants and fills missing defaults.
+func (c *Config) Validate() error {
+	if strings.TrimSpace(c.Name) == "" {
+		return fmt.Errorf("config: name is required")
+	}
+	if strings.TrimSpace(c.LLM.BaseURL) == "" {
+		return fmt.Errorf("config: llm.base_url is required")
+	}
+	if strings.TrimSpace(c.LLM.ChatTask) == "" {
+		c.LLM.ChatTask = "response_generate"
+	}
+	if c.LLM.ChunkTimeoutSeconds <= 0 {
+		c.LLM.ChunkTimeoutSeconds = 60
+	}
+	if c.LLM.ImageTimeoutSeconds <= 0 {
+		c.LLM.ImageTimeoutSeconds = 120
+	}
+	if c.Loop.HistoryMessages <= 0 {
+		c.Loop.HistoryMessages = 30
+	}
+	if c.Guard.MaxToolSteps <= 0 {
+		c.Guard.MaxToolSteps = 15
+	}
+	if c.Guard.BashTimeoutSeconds <= 0 {
+		c.Guard.BashTimeoutSeconds = 60
+	}
+	if c.Guard.MaxConcurrentBackground <= 0 {
+		c.Guard.MaxConcurrentBackground = 4
+	}
+	return nil
+}
+
+// Location resolves the configured timezone, falling back to UTC+8.
+func (c *Config) Location() *time.Location {
+	if c.Timezone != "" {
+		if loc, err := time.LoadLocation(c.Timezone); err == nil {
+			return loc
+		}
+	}
+	return time.FixedZone("CST", 8*3600)
+}
+
+// MasterChannel returns the canonical private channel ID for the configured master, if any.
+func (c *Config) MasterChannel() string {
+	id := strings.TrimSpace(c.NapCat.MasterID)
+	if id == "" {
+		return ""
+	}
+	return "qq:private:" + id
+}
