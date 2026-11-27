@@ -3,8 +3,10 @@ package memory
 import (
 	"fmt"
 	"io/fs"
+	"math/rand"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -148,14 +150,16 @@ func (w *Workspace) ListNotes() []string {
 	return items
 }
 
-// ListStickers returns available sticker names (stem of image files in assets/stickers).
-func (w *Workspace) ListStickers() map[string]string {
+var stickerVariantSuffixRe = regexp.MustCompile(`__\d+$`)
+
+// ListStickers groups sticker image files by emotion name (e.g. 开心__1.png & 开心__2.png -> "开心").
+func (w *Workspace) ListStickers() map[string][]string {
 	dir := filepath.Join(w.DataDir, "assets", "stickers")
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil
 	}
-	out := make(map[string]string)
+	out := make(map[string][]string)
 	for _, e := range entries {
 		if e.IsDir() {
 			continue
@@ -164,10 +168,42 @@ func (w *Workspace) ListStickers() map[string]string {
 		switch ext {
 		case ".png", ".jpg", ".jpeg", ".gif", ".webp":
 			stem := strings.TrimSuffix(e.Name(), filepath.Ext(e.Name()))
-			out[stem] = filepath.Join(dir, e.Name())
+			group := stickerVariantSuffixRe.ReplaceAllString(stem, "")
+			if group == "" {
+				group = stem
+			}
+			out[group] = append(out[group], filepath.Join(dir, e.Name()))
 		}
 	}
+	for k := range out {
+		sort.Strings(out[k])
+	}
 	return out
+}
+
+// PickSticker resolves a sticker name (grouped emotion name or exact variant stem) to one local path,
+// picking randomly among variants when multiple exist.
+func (w *Workspace) PickSticker(name string) (string, bool) {
+	key := strings.TrimSpace(name)
+	if key == "" {
+		return "", false
+	}
+	catalog := w.ListStickers()
+	if paths := catalog[key]; len(paths) > 0 {
+		return paths[rand.Intn(len(paths))], true
+	}
+	// Fallback: exact stem or stripping variant suffix.
+	normalized := stickerVariantSuffixRe.ReplaceAllString(key, "")
+	if paths := catalog[normalized]; len(paths) > 0 {
+		for _, p := range paths {
+			stem := strings.TrimSuffix(filepath.Base(p), filepath.Ext(p))
+			if stem == key {
+				return p, true
+			}
+		}
+		return paths[rand.Intn(len(paths))], true
+	}
+	return "", false
 }
 
 var skippedHomeDirs = map[string]bool{

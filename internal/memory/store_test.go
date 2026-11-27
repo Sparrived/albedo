@@ -1,6 +1,7 @@
 package memory
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -34,6 +35,18 @@ func TestWorkspaceConfinementAndNotes(t *testing.T) {
 		if err := ws.WriteNote(bad, "hack", false); err == nil {
 			t.Fatalf("expected error writing forbidden path %q", bad)
 		}
+	}
+
+	// Sticker variant grouping (开心__1.png + 开心__2.png -> "开心").
+	sdir := filepath.Join(dir, "assets", "stickers")
+	_ = os.WriteFile(filepath.Join(sdir, "开心__1.png"), []byte("x"), 0o644)
+	_ = os.WriteFile(filepath.Join(sdir, "开心__2.png"), []byte("x"), 0o644)
+	groups := ws.ListStickers()
+	if len(groups) != 1 || len(groups["开心"]) != 2 {
+		t.Fatalf("expected 1 sticker group '开心' with 2 variants, got %+v", groups)
+	}
+	if picked, ok := ws.PickSticker("开心"); !ok || !strings.Contains(picked, "开心__") {
+		t.Fatalf("expected PickSticker('开心') to pick a variant, got %q ok=%v", picked, ok)
 	}
 }
 

@@ -84,10 +84,10 @@ func (t *sendMessageTool) Definition() llm.ToolDefinition {
 			Description: "向指定通道发送消息（支持文字、本地图片、本地文件、表情包、引用回复、@某人、戳一戳）。不传 channel 时默认发回触发本轮的通道。",
 			Parameters: schema(map[string]any{
 				"channel":    map[string]any{"type": "string", "description": "目标通道 ID，如 qq:private:123456 或 qq:group:987654；留空则发回当前通道"},
-				"text":          map[string]any{"type": "string", "description": "要发出去的口语聊天正文，只写说出口的话（表情与互动通过 stickers 或 poke_user 表达；可为空）"},
-				"images":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "要发送的本地图片路径列表（支持 ~/ 开头）"},
-				"files":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "要发送的本地文件路径列表（支持 ~/ 开头）"},
-				"stickers":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "要发送的表情包名称列表（来自可用表情包名）"},
+				"text":          map[string]any{"type": "string", "description": "要发出去的口语聊天正文，只写说出口的话（可为空）"},
+				"images":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "要发送的本地图片路径列表（支持 ~/ 开头）"},
+				"files":         map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "要发送的本地文件路径列表（支持 ~/ 开头）"},
+				"stickers":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：情绪到位、想皮一下时偶尔附带的表情包名；平时正常文字聊天留空即可"},
 				"reply_to":      map[string]any{"type": "string", "description": "可选：引用的原消息 msg_id"},
 				"mentions":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：在群聊里 @ 的用户 ID 列表"},
 				"poke_user":     map[string]any{"type": "string", "description": "可选：戳一戳某个用户 ID"},
@@ -150,9 +150,8 @@ func (t *sendMessageTool) Execute(ctx context.Context, tc *core.TurnContext, raw
 		resolvedFiles = append(resolvedFiles, rp)
 	}
 	if len(args.Stickers) > 0 {
-		catalog := tc.Being.Workspace.ListStickers()
 		for _, name := range args.Stickers {
-			if sp, found := catalog[strings.TrimSpace(name)]; found {
+			if sp, found := tc.Being.Workspace.PickSticker(name); found {
 				resolvedStickers = append(resolvedStickers, sp)
 			}
 		}
@@ -192,8 +191,9 @@ func (t *sendMessageTool) Execute(ctx context.Context, tc *core.TurnContext, raw
 	if len(resolvedFiles) > 0 {
 		summary += fmt.Sprintf(" [发了 %d 个文件]", len(resolvedFiles))
 	}
-	if len(args.Stickers) > 0 {
-		summary += fmt.Sprintf(" [表情包: %s]", strings.Join(args.Stickers, ","))
+	// Only note stickers in transcript when sent without text, avoiding self-reinforcing sticker-every-turn bias.
+	if summary == "" && len(args.Stickers) > 0 {
+		summary = fmt.Sprintf("[表情包: %s]", strings.Join(args.Stickers, ","))
 	}
 	if args.PokeUser != "" {
 		summary += fmt.Sprintf(" [戳了 %s]", args.PokeUser)
