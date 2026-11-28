@@ -490,7 +490,7 @@ func (b *Being) ProcessBatch(ctx context.Context, batch []Event) {
 		maxSteps = 50
 	}
 
-	inbox := b.attachActiveTurn(primary.Channel, strings.Contains(primary.Channel, ":group:"), humanActors)
+	inbox := b.attachActiveTurn(primary.Channel, strings.Contains(primary.Channel, ":group:"), humanActors, allMaster)
 	defer func() {
 		if unflushed := b.detachActiveTurn(inbox); len(unflushed) > 0 {
 			b.enqueueBatch(unflushed)

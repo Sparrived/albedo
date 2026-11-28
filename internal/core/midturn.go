@@ -15,12 +15,13 @@ import (
 type activeTurnInbox struct {
 	channel         string
 	isGroup         bool
+	masterOnly      bool
 	requesterActors map[string]bool
 	stash           []Event
 	flushPending    bool
 }
 
-func (b *Being) attachActiveTurn(channel string, isGroup bool, requesterActors []string) *activeTurnInbox {
+func (b *Being) attachActiveTurn(channel string, isGroup bool, requesterActors []string, masterOnly bool) *activeTurnInbox {
 	if channel == "" || channel == "internal" {
 		return nil
 	}
@@ -33,6 +34,7 @@ func (b *Being) attachActiveTurn(channel string, isGroup bool, requesterActors [
 	inbox := &activeTurnInbox{
 		channel:         channel,
 		isGroup:         isGroup,
+		masterOnly:      masterOnly,
 		requesterActors: req,
 	}
 	b.activeMu.Lock()
@@ -87,6 +89,16 @@ func (b *Being) tryInterceptActiveTurn(batch []Event) bool {
 		return true
 	}
 	for _, ev := range batch {
+		// In a master-started group turn, only Master's own steering messages inject mid-turn.
+		// Non-master messages (even @mentions) stay stashed for replay after the turn finishes,
+		// so they neither escalate privileges nor strip Master's ongoing Phone/Hermes permissions.
+		if inbox.masterOnly {
+			if ev.Actor.IsMaster && !ev.AddressedToOther {
+				inbox.flushPending = true
+				break
+			}
+			continue
+		}
 		if ev.AddressedToSelf {
 			inbox.flushPending = true
 			break
@@ -108,9 +120,21 @@ func (b *Being) takeFlushedActiveTurn(inbox *activeTurnInbox) []Event {
 	if !inbox.flushPending || len(inbox.stash) == 0 {
 		return nil
 	}
+	inbox.flushPending = false
+	if inbox.masterOnly && inbox.isGroup {
+		var flushed, kept []Event
+		for _, ev := range inbox.stash {
+			if ev.Actor.IsMaster {
+				flushed = append(flushed, ev)
+			} else {
+				kept = append(kept, ev)
+			}
+		}
+		inbox.stash = kept
+		return flushed
+	}
 	flushed := inbox.stash
 	inbox.stash = nil
-	inbox.flushPending = false
 	return flushed
 }
 

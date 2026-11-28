@@ -186,7 +186,7 @@ func TestMidTurnPrivateChatInjectionAndEndTurnContinue(t *testing.T) {
 	}
 }
 
-func TestMidTurnGroupStashReplayAndMasterDowngrade(t *testing.T) {
+func TestMidTurnGroupStashReplayAndMasterIsolation(t *testing.T) {
 	var b *Being
 	var masterFlags []bool
 
@@ -198,20 +198,24 @@ func TestMidTurnGroupStashReplayAndMasterDowngrade(t *testing.T) {
 				ToolCalls: []llm.ToolCall{{ID: "g1", Name: "step_bystander", Arguments: "{}"}},
 			}, nil
 		case 1:
-			// Casual bystander message MUST NOT have been injected yet.
+			// Neither casual chatter nor non-master @mention should inject into Master's privileged turn.
 			for _, m := range req.Messages {
-				if strings.Contains(messageText(m), "今天晚饭吃啥") {
-					t.Fatalf("casual bystander chatter should remain stashed, not injected early")
+				txt := messageText(m)
+				if strings.Contains(txt, "今天晚饭吃啥") || strings.Contains(txt, "月白2136mb是多少") {
+					t.Fatalf("non-master messages must not inject into master-started group turn, got: %s", txt)
 				}
 			}
 			return &llm.ChatResult{
-				ToolCalls: []llm.ToolCall{{ID: "g2", Name: "step_mention", Arguments: "{}"}},
+				ToolCalls: []llm.ToolCall{{ID: "g2", Name: "step_master_followup", Arguments: "{}"}},
 			}, nil
 		case 2:
-			// Now BOTH the earlier stashed chatter AND the @mention should be flushed together.
+			// Master's own follow-up MUST flush immediately, WITHOUT pulling in stashed non-master messages.
 			last := messageText(req.Messages[len(req.Messages)-1])
-			if !strings.Contains(last, "今天晚饭吃啥") || !strings.Contains(last, "月白顺便看看这个") {
-				t.Fatalf("expected stashed + mentioned messages flushed together, got: %s", last)
+			if !strings.Contains(last, "装完顺便打开看看") {
+				t.Fatalf("expected master follow-up to inject immediately, got: %s", last)
+			}
+			if strings.Contains(last, "今天晚饭吃啥") || strings.Contains(last, "月白2136mb是多少") {
+				t.Fatalf("non-master stashed messages must stay out of master turn, got: %s", last)
 			}
 			return &llm.ChatResult{
 				ToolCalls: []llm.ToolCall{{ID: "g3", Name: "step_check_perm", Arguments: "{}"}},
@@ -226,7 +230,7 @@ func TestMidTurnGroupStashReplayAndMasterDowngrade(t *testing.T) {
 		name: "step_bystander",
 		onExec: func(tc *TurnContext, _ string) ToolResult {
 			masterFlags = append(masterFlags, tc.TriggerIsMaster)
-			// Bystander casual chat + Master addressing someone else -> neither should flush.
+			// Bystander casual chat + non-master @mention + Master addressing someone else -> none should interrupt Master's turn.
 			b.Submit(Event{
 				ID:        "grp-casual",
 				Source:    "qq",
@@ -235,6 +239,16 @@ func TestMidTurnGroupStashReplayAndMasterDowngrade(t *testing.T) {
 				Kind:      "message",
 				Content:   "今天晚饭吃啥",
 				Timestamp: time.Now().UTC(),
+			})
+			b.Submit(Event{
+				ID:              "grp-nonmaster-mention",
+				Source:          "qq",
+				Channel:         "qq:group:900",
+				Actor:           Actor{ID: "30003", Name: "群友乙"},
+				Kind:            "message",
+				Content:         "月白2136mb是多少",
+				AddressedToSelf: true,
+				Timestamp:       time.Now().UTC(),
 			})
 			b.Submit(Event{
 				ID:               "grp-master-other",
@@ -250,19 +264,17 @@ func TestMidTurnGroupStashReplayAndMasterDowngrade(t *testing.T) {
 		},
 	})
 	b.Tools.Register(&stubTool{
-		name: "step_mention",
+		name: "step_master_followup",
 		onExec: func(tc *TurnContext, _ string) ToolResult {
 			masterFlags = append(masterFlags, tc.TriggerIsMaster)
-			// Non-master explicitly @mentions Yuebai -> flushes stash and downgrades TriggerIsMaster!
 			b.Submit(Event{
-				ID:              "grp-mention",
-				Source:          "qq",
-				Channel:         "qq:group:900",
-				Actor:           Actor{ID: "30003", Name: "群友乙"},
-				Kind:            "message",
-				Content:         "月白顺便看看这个",
-				AddressedToSelf: true,
-				Timestamp:       time.Now().UTC(),
+				ID:        "grp-master-steer",
+				Source:    "qq",
+				Channel:   "qq:group:900",
+				Actor:     Actor{ID: "10001", Name: "临雀", IsMaster: true},
+				Kind:      "message",
+				Content:   "装完顺便打开看看",
+				Timestamp: time.Now().UTC(),
 			})
 			return ToolResult{Output: "ok"}
 		},
@@ -271,16 +283,6 @@ func TestMidTurnGroupStashReplayAndMasterDowngrade(t *testing.T) {
 		name: "step_check_perm",
 		onExec: func(tc *TurnContext, _ string) ToolResult {
 			masterFlags = append(masterFlags, tc.TriggerIsMaster)
-			// Another bystander message arrives right before turn finishes -> must replay to b.batches!
-			b.Submit(Event{
-				ID:        "grp-unflushed",
-				Source:    "qq",
-				Channel:   "qq:group:900",
-				Actor:     Actor{ID: "20002", Name: "路人甲"},
-				Kind:      "message",
-				Content:   "哈哈真香",
-				Timestamp: time.Now().UTC(),
-			})
 			return ToolResult{Output: "ok", EndTurn: true}
 		},
 	})
@@ -291,23 +293,23 @@ func TestMidTurnGroupStashReplayAndMasterDowngrade(t *testing.T) {
 		Channel:         "qq:group:900",
 		Actor:           Actor{ID: "10001", Name: "临雀", IsMaster: true},
 		Kind:            "message",
-		Content:         "月白帮我跑下检查",
+		Content:         "月白去手机装个 B 站",
 		AddressedToSelf: true,
 		Timestamp:       time.Now().UTC(),
 	}})
 
-	if len(masterFlags) != 3 || !masterFlags[0] || !masterFlags[1] || masterFlags[2] {
-		t.Fatalf("expected TriggerIsMaster [true, true, false] after non-master mid-turn injection, got %v", masterFlags)
+	if len(masterFlags) != 3 || !masterFlags[0] || !masterFlags[1] || !masterFlags[2] {
+		t.Fatalf("expected TriggerIsMaster to remain [true, true, true] throughout master turn, got %v", masterFlags)
 	}
 
-	// Unflushed casual message must have been replayed back into b.batches on turn exit.
+	// Non-master messages must replay back into b.batches right after Master's turn exits.
 	select {
 	case replayed := <-b.batches:
-		if len(replayed) != 1 || replayed[0].ID != "grp-unflushed" {
+		if len(replayed) != 2 || replayed[0].ID != "grp-casual" || replayed[1].ID != "grp-nonmaster-mention" {
 			t.Fatalf("unexpected replayed batch: %+v", replayed)
 		}
 	default:
-		t.Fatalf("expected unflushed group message to be replayed into b.batches")
+		t.Fatalf("expected deferred non-master group messages to replay into b.batches")
 	}
 }
 
