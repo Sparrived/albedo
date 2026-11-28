@@ -31,6 +31,7 @@ type Config struct {
 type LLMConfig struct {
 	BaseURL             string  `yaml:"base_url"`
 	APIKey              string  `yaml:"api_key"`
+	AdminAPIKey         string  `yaml:"admin_api_key"` // optional AMKR workspace panel/admin key for create-only task auto-sync
 	Workspace           string  `yaml:"workspace"`
 	ChatTask            string  `yaml:"chat_task"`
 	GlanceTask          string  `yaml:"glance_task"`  // optional fast/cheap task for ambient group glance; falls back to ChatTask
@@ -39,6 +40,20 @@ type LLMConfig struct {
 	ChunkTimeoutSeconds float64 `yaml:"chunk_timeout_seconds"`
 	ImageTimeoutSeconds float64 `yaml:"image_timeout_seconds"`
 	MaxRetries          int     `yaml:"max_retries"`
+}
+
+// TaskNames returns the deduplicated non-empty AMKR task names used by this being.
+func (c LLMConfig) TaskNames() []string {
+	seen := make(map[string]bool)
+	var out []string
+	for _, name := range []string{c.ChatTask, c.GlanceTask, c.CaptionTask, c.ImageTask} {
+		name = strings.TrimSpace(name)
+		if name != "" && !seen[name] {
+			seen[name] = true
+			out = append(out, name)
+		}
+	}
+	return out
 }
 
 // LoopConfig controls event debouncing, attention windows, and turn execution.
@@ -154,6 +169,7 @@ func Default() *Config {
 		LLM: LLMConfig{
 			BaseURL:             "http://127.0.0.1:8000",
 			ChatTask:            "response_generate",
+			GlanceTask:          "group_glance",
 			CaptionTask:         "image_caption",
 			ImageTask:           "image_generate",
 			ChunkTimeoutSeconds: 60,

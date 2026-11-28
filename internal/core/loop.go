@@ -512,6 +512,14 @@ func (b *Being) shouldJoinFromGlance(ctx context.Context, channelID string, now 
 		SystemPrompt: prompt,
 		Messages:     []llm.Message{{Role: "user", Content: lines.String()}},
 	})
+	if err != nil && task != b.Config.LLM.ChatTask && isUnconfiguredTaskErr(err) {
+		b.Logger.Info("glance_task not bound in AMKR yet, falling back to chat_task", "task", task, "fallback", b.Config.LLM.ChatTask)
+		res, err = b.LLM.Chat(ctx, llm.ChatRequest{
+			Model:        b.Config.LLM.ChatTask,
+			SystemPrompt: prompt,
+			Messages:     []llm.Message{{Role: "user", Content: lines.String()}},
+		})
+	}
 	if err != nil {
 		b.Logger.Debug("group glance call failed", "err", err)
 		return false
@@ -742,8 +750,7 @@ func (b *Being) ensureStickerCaptions(ctx context.Context, batch []Event) {
 			if captionTask == "" {
 				captionTask = b.Config.LLM.ChatTask
 			}
-			capCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-			res, cerr := b.LLM.Chat(capCtx, llm.ChatRequest{
+			capReq := llm.ChatRequest{
 				Model:        captionTask,
 				SystemPrompt: "你是聊天机器人里的图像理解模块，只输出简短客观的中文描述。",
 				Messages: []llm.Message{{
@@ -753,7 +760,14 @@ func (b *Being) ensureStickerCaptions(ctx context.Context, batch []Event) {
 						{Type: "image_url", ImageURL: &llm.ImageURL{URL: m.Path}},
 					},
 				}},
-			})
+			}
+			capCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+			res, cerr := b.LLM.Chat(capCtx, capReq)
+			if cerr != nil && captionTask != b.Config.LLM.ChatTask && isUnconfiguredTaskErr(cerr) {
+				b.Logger.Info("caption_task not bound in AMKR yet, falling back to chat_task", "task", captionTask, "fallback", b.Config.LLM.ChatTask)
+				capReq.Model = b.Config.LLM.ChatTask
+				res, cerr = b.LLM.Chat(capCtx, capReq)
+			}
 			cancel()
 			if cerr != nil {
 				b.Logger.Warn("sticker caption failed", "path", m.Path, "err", cerr)
@@ -806,6 +820,14 @@ func formatHistoryMedia(mediaJSON string) string {
 		}
 	}
 	return strings.Join(notes, " ")
+}
+
+func isUnconfiguredTaskErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "HTTP 404") || strings.Contains(msg, "HTTP 400") || strings.Contains(msg, "未配置")
 }
 
 func prefixAll(prefix string, items []string) []string {

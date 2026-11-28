@@ -50,10 +50,11 @@ llm:
   # 复用你现有的 AMKR 实例与工作空间推理 key（推荐用环境变量注入）
   base_url: "${ALBEDO_AMKR_BASE_URL}"
   api_key: "${ALBEDO_AMKR_API_KEY}"
+  admin_api_key: "${ALBEDO_AMKR_ADMIN_KEY}"  # 可选：工作空间面板 key，启动时自动只增不改地把下方任务名同步注册到 AMKR
   workspace: "sirius-pulse/sirius"
   chat_task: "response_generate"
-  glance_task: ""  # 可选：在 AMKR 里绑一个便宜极速小模型做群聊余光过滤；留空则复用 chat_task
-  caption_task: "image_caption"  # 表情包首次解析描述任务，命中缓存后零视觉 token
+  glance_task: "group_glance"  # 群聊潜水余光过滤；可在 AMKR 绑定极速小模型，未绑定前自动用 chat_task 兜底
+  caption_task: "image_caption"  # 表情包首次解析描述；可在 AMKR 绑定轻量读图模型，未绑定前自动用 chat_task 兜底
   image_task: "image_generate"
   chunk_timeout_seconds: 60
   image_timeout_seconds: 120

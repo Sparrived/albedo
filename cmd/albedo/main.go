@@ -65,6 +65,17 @@ func bootBeing(ctx context.Context, cfgPath string, logger *slog.Logger) (*core.
 		cfg.LLM.MaxRetries,
 	)
 
+	if strings.TrimSpace(cfg.LLM.AdminAPIKey) != "" {
+		syncCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		syncRes, serr := llm.SyncAMKRTasks(syncCtx, cfg.LLM.BaseURL, cfg.LLM.AdminAPIKey, cfg.LLM.Workspace, cfg.LLM.TaskNames())
+		cancel()
+		if serr != nil {
+			logger.Warn("amkr task sync failed, continuing startup", "workspace", cfg.LLM.Workspace, "err", serr)
+		} else {
+			logger.Info("amkr tasks synced", "workspace", cfg.LLM.Workspace, "created", syncRes.Created, "existing", syncRes.Existing, "failed", len(syncRes.Failed))
+		}
+	}
+
 	being := core.NewBeing(cfg, client, ws, store, logger)
 	tools.RegisterBuiltin(being)
 
