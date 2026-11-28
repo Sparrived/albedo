@@ -1,6 +1,8 @@
 package napcat
 
 import (
+	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -62,5 +64,19 @@ func TestAlbedoMarkdownCardDetectionAndHTML(t *testing.T) {
 		if len([]rune(n)) > 200 {
 			t.Fatalf("node exceeded max runes: %d", len([]rune(n)))
 		}
+	}
+}
+
+func TestNestedForwardInlineExpansion(t *testing.T) {
+	a := &Adapter{}
+	nested := []forwardMsgNode{
+		{
+			Message: json.RawMessage(`[{"type":"forward","data":{"id":"lvl2","content":[{"sender":{"nickname":"临雀"},"message":[{"type":"text","data":{"text":"第二层里的真正内容！"}}]}]}}]`),
+		},
+	}
+	nested[0].Sender.Nickname = "群友A"
+	out := a.formatForwardNodes(context.Background(), "lvl1", nested, 0, 4)
+	if !strings.Contains(out, "第二层里的真正内容！") || !strings.Contains(out, "临雀") {
+		t.Fatalf("expected level-2 nested forward to expand, got:\n%s", out)
 	}
 }

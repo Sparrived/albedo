@@ -440,35 +440,51 @@ func (a *Adapter) parseSegments(ctx context.Context, raw json.RawMessage, fallba
 	return text.String(), media, addressed, mentionedOther, replyID
 }
 
+type forwardMsgNode struct {
+	Sender struct {
+		Nickname string `json:"nickname"`
+		Card     string `json:"card"`
+		UserID   any    `json:"user_id"`
+	} `json:"sender"`
+	RawMessage string          `json:"raw_message"`
+	Message    json.RawMessage `json:"message"`
+	Content    json.RawMessage `json:"content"`
+}
+
 func (a *Adapter) fetchForwardSummary(ctx context.Context, forwardID string) string {
-	reqCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	return a.fetchForwardSummaryDepth(ctx, forwardID, 0, 4)
+}
+
+func (a *Adapter) fetchForwardSummaryDepth(ctx context.Context, forwardID string, depth, maxDepth int) string {
+	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	resp, err := a.callAPI(reqCtx, "get_forward_msg", map[string]any{"message_id": forwardID, "id": forwardID})
 	if err != nil || len(resp.Data) == 0 {
 		return ""
 	}
 	var payload struct {
-		Messages []struct {
-			Sender struct {
-				Nickname string `json:"nickname"`
-				Card     string `json:"card"`
-				UserID   any    `json:"user_id"`
-			} `json:"sender"`
-			RawMessage string          `json:"raw_message"`
-			Message    json.RawMessage `json:"message"`
-		} `json:"messages"`
+		Messages []forwardMsgNode `json:"messages"`
 	}
 	if err := json.Unmarshal(resp.Data, &payload); err != nil || len(payload.Messages) == 0 {
 		return ""
 	}
+	return a.formatForwardNodes(ctx, forwardID, payload.Messages, depth, maxDepth)
+}
+
+func (a *Adapter) formatForwardNodes(ctx context.Context, forwardID string, nodes []forwardMsgNode, depth, maxDepth int) string {
+	indent := strings.Repeat("  ", depth+1)
 	var b strings.Builder
-	b.WriteString(fmt.Sprintf("[合并转发消息 id=%s，共%d条]", forwardID, len(payload.Messages)))
-	limit := len(payload.Messages)
+	if forwardID != "" {
+		b.WriteString(fmt.Sprintf("[合并转发消息 id=%s，共%d条]", forwardID, len(nodes)))
+	} else {
+		b.WriteString(fmt.Sprintf("[合并转发消息，共%d条]", len(nodes)))
+	}
+	limit := len(nodes)
 	if limit > 15 {
 		limit = 15
 	}
 	for i := 0; i < limit; i++ {
-		m := payload.Messages[i]
+		m := nodes[i]
 		who := strings.TrimSpace(m.Sender.Card)
 		if who == "" {
 			who = strings.TrimSpace(m.Sender.Nickname)
@@ -476,16 +492,81 @@ func (a *Adapter) fetchForwardSummary(ctx context.Context, forwardID string) str
 		if who == "" {
 			who = idString(m.Sender.UserID)
 		}
-		line := extractPlainMessageText(m.Message, m.RawMessage)
-		if len([]rune(line)) > 160 {
-			line = string([]rune(line)[:160]) + "..."
+		rawMsg := m.Message
+		if len(rawMsg) == 0 || string(rawMsg) == "null" {
+			rawMsg = m.Content
 		}
-		b.WriteString(fmt.Sprintf("\n  - %s: %s", who, line))
+		line, hasNested := a.extractForwardNodeText(ctx, rawMsg, m.RawMessage, depth, maxDepth)
+		if !hasNested && len([]rune(line)) > 200 {
+			line = string([]rune(line)[:200]) + "..."
+		}
+		b.WriteString(fmt.Sprintf("\n%s- %s: %s", indent, who, line))
 	}
-	if len(payload.Messages) > limit {
-		b.WriteString(fmt.Sprintf("\n  ...(其余 %d 条略)", len(payload.Messages)-limit))
+	if len(nodes) > limit {
+		b.WriteString(fmt.Sprintf("\n%s...(其余 %d 条略)", indent, len(nodes)-limit))
 	}
 	return b.String()
+}
+
+func (a *Adapter) extractForwardNodeText(ctx context.Context, raw json.RawMessage, fallback string, depth, maxDepth int) (string, bool) {
+	var segs []struct {
+		Type string         `json:"type"`
+		Data map[string]any `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &segs); err != nil || len(segs) == 0 {
+		return strings.TrimSpace(fallback), false
+	}
+	var out strings.Builder
+	hasNested := false
+	for _, s := range segs {
+		switch s.Type {
+		case "text":
+			out.WriteString(fmt.Sprint(s.Data["text"]))
+		case "image":
+			if strVal(s.Data["sub_type"]) == "1" || strVal(s.Data["subType"]) == "1" {
+				out.WriteString("[表情包]")
+			} else {
+				out.WriteString("[图片]")
+			}
+		case "at":
+			out.WriteString("@" + idString(s.Data["qq"]) + " ")
+		case "file":
+			out.WriteString("[文件:" + strVal(s.Data["file"]) + "]")
+		case "forward":
+			innerID := strVal(s.Data["id"])
+			if depth < maxDepth {
+				// 1. Prefer inline nested content array if NapCat already included it.
+				if rawInline, ok := s.Data["content"]; ok && rawInline != nil {
+					if b, err := json.Marshal(rawInline); err == nil {
+						var inlineNodes []forwardMsgNode
+						if err := json.Unmarshal(b, &inlineNodes); err == nil && len(inlineNodes) > 0 {
+							out.WriteString(a.formatForwardNodes(ctx, innerID, inlineNodes, depth+1, maxDepth))
+							hasNested = true
+							continue
+						}
+					}
+				}
+				// 2. Otherwise fetch nested forward recursively via get_forward_msg.
+				if innerID != "" {
+					if nested := a.fetchForwardSummaryDepth(ctx, innerID, depth+1, maxDepth); nested != "" {
+						out.WriteString(nested)
+						hasNested = true
+						continue
+					}
+				}
+			}
+			if innerID != "" {
+				out.WriteString(fmt.Sprintf("[嵌套转发 id=%s]", innerID))
+			} else {
+				out.WriteString("[嵌套转发]")
+			}
+		}
+	}
+	res := strings.TrimSpace(out.String())
+	if res == "" {
+		return strings.TrimSpace(fallback), hasNested
+	}
+	return res, hasNested
 }
 
 func extractPlainMessageText(raw json.RawMessage, fallback string) string {
@@ -502,7 +583,7 @@ func extractPlainMessageText(raw json.RawMessage, fallback string) string {
 		case "text":
 			out.WriteString(fmt.Sprint(s.Data["text"]))
 		case "image":
-			if strVal(s.Data["sub_type"]) == "1" {
+			if strVal(s.Data["sub_type"]) == "1" || strVal(s.Data["subType"]) == "1" {
 				out.WriteString("[表情包]")
 			} else {
 				out.WriteString("[图片]")
@@ -512,7 +593,11 @@ func extractPlainMessageText(raw json.RawMessage, fallback string) string {
 		case "file":
 			out.WriteString("[文件:" + strVal(s.Data["file"]) + "]")
 		case "forward":
-			out.WriteString("[嵌套转发]")
+			if fid := strVal(s.Data["id"]); fid != "" {
+				out.WriteString(fmt.Sprintf("[合并转发 id=%s]", fid))
+			} else {
+				out.WriteString("[合并转发]")
+			}
 		}
 	}
 	res := strings.TrimSpace(out.String())
