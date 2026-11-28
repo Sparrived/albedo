@@ -15,6 +15,22 @@ services:
     volumes:
       - ./data/browser_profile:/data/browser_profile
 
+  phone-mcp:
+    build:
+      context: .
+      dockerfile: Dockerfile.phone
+    container_name: albedo-phone
+    restart: unless-stopped
+    network_mode: host
+    env_file:
+      - .env
+    environment:
+      - PHONE_MCP_HOST=127.0.0.1
+      - PHONE_MCP_PORT=8933
+      - PHONE_IDLE_SLEEP_SECONDS=300
+    volumes:
+      - ./data/adb_keys:/root/.android
+
   albedo:
     build: .
     container_name: albedo
@@ -22,6 +38,7 @@ services:
     network_mode: host
     depends_on:
       - browser-mcp
+      - phone-mcp
     env_file:
       - .env
     volumes:
