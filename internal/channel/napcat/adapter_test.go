@@ -19,6 +19,17 @@ func TestSplitForDeliveryAndTypingDelay(t *testing.T) {
 		t.Fatalf("expected 2..3 bubbles for medium text, got %d: %v", len(med), med)
 	}
 
+	// Trailing kaomoji after `～` / `！` / `？` must stay glued to the preceding sentence.
+	kaomojiSingle := splitForDelivery("人家 Yuki 都替你开好买一送一的打包价了，你这属于连人带机一块清仓甩卖嘛喵～(￣∀￣)")
+	if len(kaomojiSingle) != 1 || !strings.HasSuffix(kaomojiSingle[0], "喵～(￣∀￣)") {
+		t.Fatalf("expected kaomoji to stay attached in 1 bubble, got %d: %v", len(kaomojiSingle), kaomojiSingle)
+	}
+
+	kaomojiMulti := splitForDelivery("哟哟哟，刚才不是还自己认领了七千四嘛，这么快就涨成无价宝啦？再说了，一万只本猫早就把屋顶都掀翻啦，哪有半个 Yuki 什么事喵～(๑•̀ㅂ•́)و✧")
+	if len(kaomojiMulti) != 2 || !strings.HasSuffix(kaomojiMulti[1], "喵～(๑•̀ㅂ•́)و✧") {
+		t.Fatalf("expected 2 bubbles with trailing kaomoji glued to bubble 2, got %d: %v", len(kaomojiMulti), kaomojiMulti)
+	}
+
 	d := typingDelayFor("这句话大概十几个字吧")
 	if d < 950*time.Millisecond || d > 2800*time.Millisecond {
 		t.Fatalf("unexpected typing delay: %v", d)

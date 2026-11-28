@@ -19,6 +19,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/gorilla/websocket"
 
@@ -1304,9 +1305,41 @@ func toIntOrString(s string) any {
 
 var sentenceSplitRe = regexp.MustCompile(`([^。！？!?～\n]+(?:[。！？!?～]+|$))`)
 
+// isStandaloneEmoticonFragment reports whether s is a pure kaomoji / emoji /
+// short symbolic tail (no CJK prose and no multi-word text) that should stay
+// glued to the preceding sentence instead of becoming a lonely bubble.
+func isStandaloneEmoticonFragment(s string) bool {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return false
+	}
+	runes := []rune(s)
+	if len(runes) > 20 {
+		return false
+	}
+	hasSymbolOrBracket := false
+	hasSpace := false
+	for _, r := range runes {
+		if unicode.Is(unicode.Han, r) {
+			return false
+		}
+		if unicode.IsSpace(r) {
+			hasSpace = true
+		}
+		if unicode.IsSymbol(r) || unicode.IsPunct(r) || r > 0x7f {
+			hasSymbolOrBracket = true
+		}
+	}
+	if hasSymbolOrBracket {
+		return !hasSpace
+	}
+	// Short single-token ASCII emoticon/interjection like QAQ, OwO, hhh, www.
+	return !hasSpace && len(runes) <= 8
+}
+
 // splitForDelivery packs casual chat prose into at most 3 natural bubbles
 // (packing short sentences together so replies don't fragment into too many messages),
-// while keeping code blocks and structured Markdown lists/tables as a single message.
+// while keeping code blocks, structured Markdown lists/tables, and trailing kaomoji intact.
 func splitForDelivery(text string) []string {
 	text = strings.TrimSpace(text)
 	if text == "" {
@@ -1317,15 +1350,23 @@ func splitForDelivery(text string) []string {
 		return []string{text}
 	}
 	matches := sentenceSplitRe.FindAllString(text, -1)
-	var out []string
-	var cur strings.Builder
-	const minChunkRunes = 20
-	const maxBubbles = 3
+	var parts []string
 	for _, m := range matches {
 		part := strings.TrimSpace(m)
 		if part == "" {
 			continue
 		}
+		if len(parts) > 0 && isStandaloneEmoticonFragment(part) {
+			parts[len(parts)-1] += part
+			continue
+		}
+		parts = append(parts, part)
+	}
+	var out []string
+	var cur strings.Builder
+	const minChunkRunes = 20
+	const maxBubbles = 3
+	for _, part := range parts {
 		if cur.Len() > 0 && len([]rune(cur.String())) >= minChunkRunes && len(out) < maxBubbles-1 {
 			out = append(out, cur.String())
 			cur.Reset()
@@ -1337,6 +1378,16 @@ func splitForDelivery(text string) []string {
 	}
 	if cur.Len() > 0 {
 		out = append(out, cur.String())
+	}
+	// Avoid sending a tiny orphan tail bubble (e.g. a 3-8 char exclamation or leftover emoticon).
+	if len(out) >= 2 && len([]rune(out[len(out)-1])) <= 8 {
+		last := out[len(out)-1]
+		out = out[:len(out)-1]
+		if isStandaloneEmoticonFragment(last) {
+			out[len(out)-1] += last
+		} else {
+			out[len(out)-1] += " " + last
+		}
 	}
 	if len(out) == 0 {
 		return []string{text}
