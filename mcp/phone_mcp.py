@@ -1017,6 +1017,23 @@ class PhoneSession:
                 timeout=6,
             )
 
+    def _ensure_adb_keyboard_sync(self) -> None:
+        """Ensure ADBKeyboard is the active IME so manual keyboard switches never silently drop text."""
+        now = time.monotonic()
+        if (now - getattr(self, "_ime_verified_at", 0.0)) < 60.0:
+            return
+        d = self._ensure_connected_sync()
+        try:
+            cur = (d.shell("settings get secure default_input_method").output or "").strip()
+        except Exception:
+            cur = ""
+        if cur != "com.android.adbkeyboard/.AdbIME":
+            log.info("switching active IME from %r to ADBKeyboard", cur)
+            self._run_adb(["shell", "ime", "enable", "com.android.adbkeyboard/.AdbIME"], timeout=5)
+            self._run_adb(["shell", "ime", "set", "com.android.adbkeyboard/.AdbIME"], timeout=5)
+            time.sleep(0.25)
+        self._ime_verified_at = time.monotonic()
+
     def _do_type_sync(self, args: dict[str, Any]) -> None:
         self._ensure_connected_sync()
         self._ensure_awake_sync()
@@ -1024,6 +1041,7 @@ class PhoneSession:
         text = str(args.get("text") or "")
         if not text:
             raise RuntimeError("text 不能为空。")
+        self._ensure_adb_keyboard_sync()
         if args.get("ref"):
             self._do_tap_sync({"ref": args["ref"]})
             time.sleep(0.35)
@@ -1380,7 +1398,7 @@ class PhoneSession:
                     [
                         ffmpeg_bin, "-y", "-v", "error",
                         "-i", str(rec_path),
-                        "-vn", "-ac", "1", "-ar", "16000", "-b:a", "32k",
+                        "-vn", "-ac", "1", "-ar", "16000", "-b:a", "16k",
                         str(mp3_path),
                     ],
                     capture_output=True, timeout=20,
