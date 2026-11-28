@@ -301,7 +301,7 @@ func (a *Adapter) handleMessageEvent(ctx context.Context, raw []byte) {
 	}
 
 	content, media, segAddressed, mentionedOther, replyID := a.parseSegments(ctx, ev.Message, ev.RawMessage, self)
-	if segAddressed || (a.being.Config.Name != "" && strings.Contains(content, a.being.Config.Name)) {
+	if segAddressed || a.mentionsSelfName(content) {
 		addressed = true
 	}
 
@@ -332,6 +332,19 @@ func (a *Adapter) handleMessageEvent(ctx context.Context, raw []byte) {
 		AddressedToOther: mentionedOther && !addressed,
 		Timestamp:        time.Now().UTC(),
 	})
+}
+
+func (a *Adapter) mentionsSelfName(content string) bool {
+	lower := strings.ToLower(content)
+	if name := strings.TrimSpace(a.being.Config.Name); name != "" && strings.Contains(lower, strings.ToLower(name)) {
+		return true
+	}
+	for _, alias := range a.being.Config.Aliases {
+		if al := strings.TrimSpace(alias); al != "" && strings.Contains(lower, strings.ToLower(al)) {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *Adapter) parseSegments(ctx context.Context, raw json.RawMessage, fallback string, selfID string) (string, []core.MediaAttachment, bool, bool, string) {

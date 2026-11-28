@@ -64,13 +64,13 @@ func NewGuard(opts GuardOptions) *Guard {
 		opts.ActiveWindow = 90 * time.Second
 	}
 	if opts.GlanceMinMessages <= 0 {
-		opts.GlanceMinMessages = 12
+		opts.GlanceMinMessages = 5
 	}
 	if opts.GroupProactiveLimit <= 0 {
-		opts.GroupProactiveLimit = 2
+		opts.GroupProactiveLimit = 4
 	}
 	if opts.GroupProactiveGap <= 0 {
-		opts.GroupProactiveGap = 15 * time.Minute
+		opts.GroupProactiveGap = 5 * time.Minute
 	}
 	if opts.HushDuration <= 0 {
 		opts.HushDuration = 120 * time.Minute

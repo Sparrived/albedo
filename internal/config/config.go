@@ -13,10 +13,11 @@ import (
 
 // Config defines a single Being's runtime configuration.
 type Config struct {
-	Name     string `yaml:"name"`
-	DataDir  string `yaml:"data_dir"`
-	HomeDir  string `yaml:"home_dir"`
-	Timezone string `yaml:"timezone"`
+	Name     string   `yaml:"name"`
+	Aliases  []string `yaml:"aliases"` // optional nicknames (e.g. 月宝, Sirius) that also count as addressing this being
+	DataDir  string   `yaml:"data_dir"`
+	HomeDir  string   `yaml:"home_dir"`
+	Timezone string   `yaml:"timezone"`
 
 	LLM      LLMConfig      `yaml:"llm"`
 	Loop     LoopConfig     `yaml:"loop"`
@@ -182,8 +183,8 @@ func Default() *Config {
 			HistoryMessages:       30,
 			MaxMemoryChars:        12000,
 			ActiveWindowSeconds:   90,
-			GlanceMinMessages:     12,
-			GlanceCooldownSeconds: 600,
+			GlanceMinMessages:     5,
+			GlanceCooldownSeconds: 180,
 			IdleWanderHours:       6,
 		},
 		Sensors: SensorsConfig{
@@ -192,8 +193,8 @@ func Default() *Config {
 		Guard: GuardConfig{
 			MaxToolSteps:                50,
 			MaxDailyWakes:               36,
-			GroupProactivePerHour:       2,
-			GroupProactiveMinGapSeconds: 900,
+			GroupProactivePerHour:       4,
+			GroupProactiveMinGapSeconds: 300,
 			GroupHushMinutes:            120,
 			MaxUnaddressedReplies:       2,
 			MaxBotChain:                 2,

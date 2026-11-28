@@ -42,6 +42,7 @@ NEW_SOUL_MD = """# 你是月白（Sirius / 月宝）
 """
 
 CONFIG_TEMPLATE = """name: "月白"
+aliases: ["月宝", "Sirius"]
 data_dir: "."
 home_dir: "./home"
 timezone: "Asia/Shanghai"
@@ -66,15 +67,15 @@ loop:
   history_messages: 30
   max_memory_chars: 12000
   active_window_seconds: 90
-  glance_min_messages: 12
-  glance_cooldown_seconds: 600
+  glance_min_messages: 5
+  glance_cooldown_seconds: 180
   idle_wander_hours: 6
 
 guard:
   max_tool_steps: 50
   max_daily_wakes: 36
-  group_proactive_per_hour: 2
-  group_proactive_min_gap_seconds: 900
+  group_proactive_per_hour: 4
+  group_proactive_min_gap_seconds: 300
   group_hush_minutes: 120
   max_unaddressed_replies: 2
   max_bot_chain: 2
