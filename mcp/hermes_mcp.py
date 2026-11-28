@@ -39,9 +39,9 @@ TOKEN = os.environ.get("HERMES_MCP_TOKEN", "").strip()
 HERMES_BIN = os.environ.get("HERMES_BIN", "/root/.local/bin/hermes")
 ALBEDO_WEBHOOK_URL = os.environ.get("ALBEDO_WEBHOOK_URL", "http://127.0.0.1:8930/event").strip()
 ALBEDO_WEBHOOK_SECRET = os.environ.get("ALBEDO_WEBHOOK_SECRET", "").strip()
-PEER_BURST_MAX = int(os.environ.get("HERMES_PEER_BURST_MAX", "3"))
+PEER_BURST_MAX = int(os.environ.get("HERMES_PEER_BURST_MAX", "8"))
 PEER_BURST_WINDOW_SEC = int(os.environ.get("HERMES_PEER_BURST_WINDOW_SEC", "900"))
-PEER_DAILY_MAX = int(os.environ.get("HERMES_PEER_DAILY_MAX", "10"))
+PEER_DAILY_MAX = int(os.environ.get("HERMES_PEER_DAILY_MAX", "30"))
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 SESSION_RE = re.compile(r"[^A-Za-z0-9_-]")
@@ -215,7 +215,7 @@ def post_albedo_webhook(channel: str, content: str) -> None:
 TOOLS = [
     {
         "name": "ask",
-        "description": "向宿主机上的邻居兼运维伙伴「小墨（Hermes）」发消息并等待回复（保持连续会话）。既可以帮临雀查宿主机负载、看其他容器日志或协作运维，平时空闲或刷到好玩的新闻时也可以去找小墨串门聊两句；串门闲聊一般聊 1~3 个来回、聊尽兴了就自己自然道别收尾，把话头留到下次。",
+        "description": "向宿主机上的邻居兼运维伙伴「小墨（Hermes）」发消息并等待回复（保持连续会话）。既可以帮临雀查宿主机负载、看其他容器日志或协作运维，平时空闲或刷到好玩的新闻时也可以去找小墨串门聊天；聊尽兴了由你自己自然道别收尾即可。",
         "inputSchema": {
             "type": "object",
             "properties": {
