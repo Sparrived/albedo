@@ -195,17 +195,62 @@ func (b *Being) enqueueBatch(batch []Event) {
 func (b *Being) Run(ctx context.Context) error {
 	go b.runWakeTicker(ctx)
 	b.Logger.Info("albedo being started", "name", b.Config.Name, "home", b.Config.HomeDir)
+	var backlog [][]Event
 	for {
-		select {
-		case <-ctx.Done():
+		if ctx.Err() != nil {
 			return ctx.Err()
-		case batch := <-b.batches:
-			if len(batch) == 0 {
-				continue
+		}
+		var batch []Event
+		if len(backlog) > 0 {
+			batch = backlog[0]
+			backlog = backlog[1:]
+		} else {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case batch = <-b.batches:
 			}
-			b.ProcessBatch(ctx, batch)
+		}
+		// Drain any bursts that queued up while a long multi-step turn was running,
+		// merging same-channel chat batches into one catch-up turn instead of bursting replies.
+		for {
+			select {
+			case queued := <-b.batches:
+				if len(queued) > 0 {
+					backlog = append(backlog, queued)
+				}
+			default:
+				goto drained
+			}
+		}
+	drained:
+		if len(batch) == 0 {
+			continue
+		}
+		batch, backlog = coalesceSameChannelMessages(batch, backlog)
+		b.ProcessBatch(ctx, batch)
+	}
+}
+
+// coalesceSameChannelMessages merges any queued chat message batches for the same channel
+// into the current batch, preserving FIFO order for all other channels and internal events.
+func coalesceSameChannelMessages(current []Event, backlog [][]Event) ([]Event, [][]Event) {
+	if len(current) == 0 || len(backlog) == 0 {
+		return current, backlog
+	}
+	ch := current[0].Channel
+	if ch == "" || ch == "internal" || current[0].Kind != "message" {
+		return current, backlog
+	}
+	var kept [][]Event
+	for _, next := range backlog {
+		if len(next) > 0 && next[0].Channel == ch && next[0].Kind == "message" {
+			current = append(current, next...)
+		} else {
+			kept = append(kept, next)
 		}
 	}
+	return current, kept
 }
 
 func (b *Being) runWakeTicker(ctx context.Context) {
