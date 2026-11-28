@@ -1,9 +1,27 @@
 services:
+  browser-mcp:
+    build:
+      context: .
+      dockerfile: Dockerfile.browser
+    container_name: albedo-browser
+    restart: unless-stopped
+    network_mode: host
+    shm_size: "1gb"
+    environment:
+      - BROWSER_MCP_HOST=127.0.0.1
+      - BROWSER_MCP_PORT=8931
+      - BROWSER_PROFILE_DIR=/data/browser_profile
+      - BROWSER_IDLE_CLOSE_SECONDS=900
+    volumes:
+      - ./data/browser_profile:/data/browser_profile
+
   albedo:
     build: .
     container_name: albedo
     restart: unless-stopped
     network_mode: host
+    depends_on:
+      - browser-mcp
     env_file:
       - .env
     volumes:

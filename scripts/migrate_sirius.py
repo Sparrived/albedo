@@ -89,8 +89,10 @@ napcat:
   allowed_groups: []
   allow_all_private: false
 
-# 后续可直接挂接你服务器上的现成 MCP（例如 minecraft-rcon-mcp）
-mcp: []
+# 独立 MCP 能力挂接（Browser Use 独立容器；后续可按需追加 Computer Use 或 RCON 等）
+mcp:
+  - name: "browser"
+    url: "http://127.0.0.1:8931/mcp"
 
 # 世界感知配置（RSS/Atom 订阅源放在 memory/subscriptions.yaml，可由月白自主增删）
 sensors:

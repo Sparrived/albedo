@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -11,6 +12,8 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -39,7 +42,25 @@ func NewManager(logger *slog.Logger) *Manager {
 // ConnectAll initializes every configured MCP server and registers its allowed tools.
 func (m *Manager) ConnectAll(ctx context.Context, servers []config.MCPServer, being *core.Being) {
 	for _, srv := range servers {
-		client, err := Dial(ctx, srv)
+		var client *Client
+		var err error
+		attempts := 1
+		if strings.TrimSpace(srv.URL) != "" {
+			attempts = 5
+		}
+		for i := 0; i < attempts; i++ {
+			client, err = Dial(ctx, srv)
+			if err == nil {
+				break
+			}
+			if i+1 < attempts {
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(1500 * time.Millisecond):
+				}
+			}
+		}
 		if err != nil {
 			m.logger.Warn("mcp connect failed, skipping server", "server", srv.Name, "err", err)
 			continue
@@ -100,7 +121,7 @@ type Client struct {
 
 // Dial connects to one MCP server and completes the initialize handshake.
 func Dial(ctx context.Context, cfg config.MCPServer) (*Client, error) {
-	c := &Client{cfg: cfg, httpCli: &http.Client{Timeout: 30 * time.Second}}
+	c := &Client{cfg: cfg, httpCli: &http.Client{Timeout: 65 * time.Second}}
 	if strings.TrimSpace(cfg.URL) == "" {
 		if strings.TrimSpace(cfg.Command) == "" {
 			return nil, fmt.Errorf("mcp %q requires either command or url", cfg.Name)
@@ -154,35 +175,73 @@ func (c *Client) ListTools(ctx context.Context) ([]ToolDesc, error) {
 	return out.Tools, nil
 }
 
-// CallTool invokes a single MCP tool and flattens its text content blocks.
-func (c *Client) CallTool(ctx context.Context, name string, args map[string]any) (string, bool, error) {
+// MCPImage holds a base64-encoded image returned in an MCP tool result.
+type MCPImage struct {
+	Data     string
+	MIMEType string
+}
+
+// CallResult holds structured text and image blocks returned by MCP tools/call.
+type CallResult struct {
+	Text    string
+	Images  []MCPImage
+	IsError bool
+}
+
+// CallTool invokes a single MCP tool and extracts its text and image content blocks.
+func (c *Client) CallTool(ctx context.Context, name string, args map[string]any) (CallResult, error) {
 	raw, err := c.call(ctx, "tools/call", map[string]any{
 		"name":      name,
 		"arguments": args,
 	})
 	if err != nil {
-		return "", true, err
+		return CallResult{IsError: true}, err
 	}
 	var out struct {
 		IsError bool `json:"isError"`
 		Content []struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
+			Type     string `json:"type"`
+			Text     string `json:"text"`
+			Data     string `json:"data"`
+			MIMEType string `json:"mimeType"`
+			Resource *struct {
+				Text string `json:"text"`
+			} `json:"resource"`
 		} `json:"content"`
 	}
 	if err := json.Unmarshal(raw, &out); err != nil {
-		return string(raw), false, nil
+		return CallResult{Text: string(raw)}, nil
 	}
 	var parts []string
+	var images []MCPImage
 	for _, block := range out.Content {
-		if block.Text != "" {
-			parts = append(parts, block.Text)
+		switch strings.ToLower(strings.TrimSpace(block.Type)) {
+		case "image":
+			if strings.TrimSpace(block.Data) != "" {
+				images = append(images, MCPImage{
+					Data:     strings.TrimSpace(block.Data),
+					MIMEType: strings.TrimSpace(block.MIMEType),
+				})
+			}
+		case "resource":
+			if block.Resource != nil && strings.TrimSpace(block.Resource.Text) != "" {
+				parts = append(parts, block.Resource.Text)
+			}
+		default:
+			if block.Text != "" {
+				parts = append(parts, block.Text)
+			}
 		}
 	}
-	if len(parts) == 0 {
-		return string(raw), out.IsError, nil
+	text := strings.Join(parts, "\n")
+	if text == "" && len(images) == 0 {
+		text = string(raw)
 	}
-	return strings.Join(parts, "\n"), out.IsError, nil
+	return CallResult{
+		Text:    text,
+		Images:  images,
+		IsError: out.IsError,
+	}, nil
 }
 
 // Close terminates the underlying stdio process if any.
@@ -335,16 +394,111 @@ func (a *mcpToolAdapter) Definition() llm.ToolDefinition {
 	}
 }
 
-func (a *mcpToolAdapter) Execute(ctx context.Context, _ *core.TurnContext, raw json.RawMessage) core.ToolResult {
+func (a *mcpToolAdapter) Execute(ctx context.Context, tc *core.TurnContext, raw json.RawMessage) core.ToolResult {
 	var args map[string]any
 	if err := json.Unmarshal(raw, &args); err != nil {
 		args = map[string]any{}
 	}
-	out, isErr, err := a.client.CallTool(ctx, a.tool.Name, args)
+	res, err := a.client.CallTool(ctx, a.tool.Name, args)
 	if err != nil {
 		return core.ToolResult{Output: err.Error(), IsError: true}
 	}
-	return core.ToolResult{Output: out, IsError: isErr}
+
+	var imagePaths []string
+	var savedNotes []string
+	if len(res.Images) > 0 {
+		baseDir := os.TempDir()
+		inHome := false
+		if tc != nil && tc.Being != nil && tc.Being.Workspace != nil && tc.Being.Workspace.HomeDir != "" {
+			baseDir = filepath.Join(tc.Being.Workspace.HomeDir, "mcp_media")
+			inHome = true
+		}
+		_ = os.MkdirAll(baseDir, 0o755)
+		ts := time.Now().UnixMilli()
+		for i, img := range res.Images {
+			rawB64 := img.Data
+			if idx := strings.Index(rawB64, ","); strings.HasPrefix(rawB64, "data:") && idx >= 0 {
+				rawB64 = rawB64[idx+1:]
+			}
+			decoded, derr := base64.StdEncoding.DecodeString(rawB64)
+			if derr != nil {
+				decoded, derr = base64.RawStdEncoding.DecodeString(rawB64)
+			}
+			if derr != nil || len(decoded) == 0 {
+				continue
+			}
+			ext := extFromMIME(img.MIMEType)
+			filename := fmt.Sprintf("%s_%d_%d.%s", sanitizeName(a.serverName), ts, i, ext)
+			fullPath := filepath.Join(baseDir, filename)
+			if werr := os.WriteFile(fullPath, decoded, 0o644); werr != nil {
+				continue
+			}
+			imagePaths = append(imagePaths, fullPath)
+			if inHome {
+				savedNotes = append(savedNotes, fmt.Sprintf("[已保存图片: ~/mcp_media/%s]", filename))
+			} else {
+				savedNotes = append(savedNotes, fmt.Sprintf("[已保存图片: %s]", fullPath))
+			}
+		}
+		if inHome {
+			pruneOldFiles(baseDir, 40)
+		}
+	}
+
+	out := res.Text
+	if len(savedNotes) > 0 {
+		if out != "" {
+			out += "\n"
+		}
+		out += strings.Join(savedNotes, "\n")
+	}
+	return core.ToolResult{
+		Output:     out,
+		ImagePaths: imagePaths,
+		IsError:    res.IsError,
+	}
+}
+
+func extFromMIME(mime string) string {
+	switch strings.ToLower(strings.TrimSpace(mime)) {
+	case "image/jpeg", "image/jpg":
+		return "jpg"
+	case "image/webp":
+		return "webp"
+	case "image/gif":
+		return "gif"
+	default:
+		return "png"
+	}
+}
+
+func pruneOldFiles(dir string, keep int) {
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) <= keep {
+		return
+	}
+	type fileItem struct {
+		path string
+		mod  time.Time
+	}
+	files := make([]fileItem, 0, len(entries))
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		files = append(files, fileItem{path: filepath.Join(dir, e.Name()), mod: info.ModTime()})
+	}
+	if len(files) <= keep {
+		return
+	}
+	sort.Slice(files, func(i, j int) bool { return files[i].mod.After(files[j].mod) })
+	for _, f := range files[keep:] {
+		_ = os.Remove(f.path)
+	}
 }
 
 func toSet(items []string) map[string]bool {

@@ -1,11 +1,15 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/Sparrived/albedo/internal/config"
@@ -36,11 +40,25 @@ func TestMCPHTTPClientDiscoveryAndToolCall(t *testing.T) {
 				"result": map[string]any{
 					"tools": []map[string]any{
 						{"name": "echo", "description": "Echo input", "inputSchema": map[string]any{"type": "object"}},
+						{"name": "snap", "description": "Take screenshot", "inputSchema": map[string]any{"type": "object"}},
 						{"name": "secret_op", "description": "Denied op"},
 					},
 				},
 			})
 		case "tools/call":
+			if req.Params["name"] == "snap" {
+				imgBytes := []byte("\x89PNG\r\n\x1a\nfake-png-bytes")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"jsonrpc": "2.0", "id": req.ID,
+					"result": map[string]any{
+						"content": []map[string]any{
+							{"type": "text", "text": "page: example"},
+							{"type": "image", "mimeType": "image/png", "data": base64.StdEncoding.EncodeToString(imgBytes)},
+						},
+					},
+				})
+				return
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"jsonrpc": "2.0", "id": req.ID,
 				"result": map[string]any{
@@ -69,11 +87,23 @@ func TestMCPHTTPClientDiscoveryAndToolCall(t *testing.T) {
 	}}, being)
 
 	defs := being.Tools.Definitions()
-	if len(defs) != 1 || defs[0].Function.Name != "mcp_demo_echo" {
-		t.Fatalf("expected 1 filtered MCP tool mcp_demo_echo, got %+v", defs)
+	if len(defs) != 2 || defs[0].Function.Name != "mcp_demo_echo" || defs[1].Function.Name != "mcp_demo_snap" {
+		t.Fatalf("expected 2 filtered MCP tools, got %+v", defs)
 	}
 	res := being.Tools.Execute(context.Background(), &core.TurnContext{Being: being}, "mcp_demo_echo", `{"msg":"hello"}`)
 	if res.IsError || res.Output != "echoed: hello" {
 		t.Fatalf("unexpected MCP call result: %+v", res)
+	}
+
+	snapRes := being.Tools.Execute(context.Background(), &core.TurnContext{Being: being}, "mcp_demo_snap", `{}`)
+	if snapRes.IsError || len(snapRes.ImagePaths) != 1 {
+		t.Fatalf("expected 1 saved image from MCP snap, got %+v", snapRes)
+	}
+	if !strings.Contains(snapRes.Output, "page: example") || !strings.Contains(snapRes.Output, "~/mcp_media/") {
+		t.Fatalf("expected output to include text and ~/mcp_media/ hint, got %q", snapRes.Output)
+	}
+	saved, err := os.ReadFile(snapRes.ImagePaths[0])
+	if err != nil || !bytes.Equal(saved, []byte("\x89PNG\r\n\x1a\nfake-png-bytes")) {
+		t.Fatalf("saved image mismatch: err=%v len=%d", err, len(saved))
 	}
 }
