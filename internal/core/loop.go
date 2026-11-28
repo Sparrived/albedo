@@ -183,7 +183,9 @@ func (b *Being) flushChannel(chID string) {
 	delete(b.pending, chID)
 	b.debMu.Unlock()
 	if bucket != nil && len(bucket.events) > 0 {
-		b.enqueueBatch(bucket.events)
+		for _, sub := range splitBatchByMaster(bucket.events) {
+			b.enqueueBatch(sub)
+		}
 	}
 }
 
@@ -239,8 +241,41 @@ func (b *Being) Run(ctx context.Context) error {
 	}
 }
 
+// splitBatchByMaster splits a mixed group debounce batch containing both Master
+// and non-master events into contiguous homogeneous runs so unrelated group
+// chatter/stickers in the same 2.5s window never strip Master's TriggerIsMaster
+// privilege or mix untrusted input into a privileged turn.
+func splitBatchByMaster(batch []Event) [][]Event {
+	if len(batch) <= 1 || !strings.Contains(batch[0].Channel, ":group:") {
+		return [][]Event{batch}
+	}
+	var groups [][]Event
+	for _, ev := range batch {
+		if len(groups) == 0 || groups[len(groups)-1][0].Actor.IsMaster != ev.Actor.IsMaster {
+			groups = append(groups, []Event{ev})
+		} else {
+			last := len(groups) - 1
+			groups[last] = append(groups[last], ev)
+		}
+	}
+	return groups
+}
+
+func batchAllMaster(batch []Event) bool {
+	if len(batch) == 0 {
+		return false
+	}
+	for _, ev := range batch {
+		if !ev.Actor.IsMaster {
+			return false
+		}
+	}
+	return true
+}
+
 // coalesceSameChannelMessages merges any queued chat message batches for the same channel
-// into the current batch, preserving FIFO order for all other channels and internal events.
+// and same master-trust tier into the current batch, preserving FIFO order for all other
+// channels, trust tiers, and internal events.
 func coalesceSameChannelMessages(current []Event, backlog [][]Event) ([]Event, [][]Event) {
 	if len(current) == 0 || len(backlog) == 0 {
 		return current, backlog
@@ -249,9 +284,10 @@ func coalesceSameChannelMessages(current []Event, backlog [][]Event) ([]Event, [
 	if ch == "" || ch == "internal" || current[0].Kind != "message" {
 		return current, backlog
 	}
+	curMaster := batchAllMaster(current)
 	var kept [][]Event
 	for _, next := range backlog {
-		if len(next) > 0 && next[0].Channel == ch && next[0].Kind == "message" {
+		if len(next) > 0 && next[0].Channel == ch && next[0].Kind == "message" && batchAllMaster(next) == curMaster {
 			current = append(current, next...)
 		} else {
 			kept = append(kept, next)
