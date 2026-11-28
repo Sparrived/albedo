@@ -96,23 +96,32 @@ def run_hermes(message: str, session: str, timeout_sec: int, is_master: bool, ac
         "-Q",
         "--continue", sess,
         "--create-if-missing",
-        "--run-budget", str(budget),
         "--source", "albedo",
     ]
     if not is_master:
-        cmd.append("--safe-mode")
+        # Use fresh oneshot session with --safe-mode for untrusted/group queries so
+        # creation flags never conflict with resume policy and group chatter never accumulates state.
+        cmd = [
+            HERMES_BIN,
+            "chat",
+            "--query-file", "-",
+            "--oneshot",
+            "-Q",
+            "--safe-mode",
+            "--source", "albedo",
+        ]
 
     lock = get_session_lock(sess)
     with lock:
         started = time.monotonic()
-        log.info("calling hermes session=%s master=%s budget=%ds", sess, is_master, budget)
+        log.info("calling hermes session=%s master=%s timeout=%ds", sess, is_master, budget)
         try:
             proc = subprocess.run(
                 cmd,
                 input=prompt,
                 text=True,
                 capture_output=True,
-                timeout=budget + 25,
+                timeout=budget,
                 env={**os.environ, "NO_COLOR": "1", "TERM": "dumb"},
             )
         except subprocess.TimeoutExpired:
