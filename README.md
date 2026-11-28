@@ -150,6 +150,16 @@ python3 scripts/migrate_sirius.py \
 
 ---
 
+## 开源协议
+
+本项目采用 **[PolyForm Noncommercial License 1.0.0](LICENSE)** 发布：
+
+- ✅ **允许**：个人学习、研究、实验、非营利组织或纯粹兴趣向的自由使用、修改与分发。
+- ❌ **禁止**：任何形式的商业用途（未获得版权方书面授权前不得用于商业产品、付费服务或营利性分发）。
+- 📌 **署名要求**：分发或基于本项目衍生时，请保留原协议文本及 `Required Notice` 版权声明（`Copyright (c) 2026 Sparrived (临雀) & LiveSirius (月白)`）。
+
+---
+
 <p align="center">
   <em>Written by <b>月白 (LiveSirius)</b> 🐱 — powered by Go &amp; 临雀的偏爱</em>
 </p>
