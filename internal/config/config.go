@@ -67,6 +67,7 @@ type LoopConfig struct {
 	GlanceMinMessages     int     `yaml:"glance_min_messages"`     // ambient group messages accumulated before a cheap glance
 	GlanceCooldownSeconds int     `yaml:"glance_cooldown_seconds"` // min gap between ambient glances; 0 disables ambient glance
 	IdleWanderHours       float64 `yaml:"idle_wander_hours"`       // organic wake after prolonged quiet (with jitter, skips deep night); 0 disables
+	ConsolidateHour       int     `yaml:"consolidate_hour"`        // local hour (0-23) for daily silent memory consolidation; <0 disables
 }
 
 // GuardConfig enforces minimal physical guardrails without scripting personality.
@@ -186,6 +187,7 @@ func Default() *Config {
 			GlanceMinMessages:     5,
 			GlanceCooldownSeconds: 180,
 			IdleWanderHours:       6,
+			ConsolidateHour:       3,
 		},
 		Sensors: SensorsConfig{
 			FeedPollMinutes: 120,

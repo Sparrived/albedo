@@ -136,6 +136,11 @@ CREATE TABLE IF NOT EXISTS feed_items (
 	seen         INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_feed_seen_fetched ON feed_items(seen, fetched_at DESC);
+
+CREATE TABLE IF NOT EXISTS kv (
+	k TEXT PRIMARY KEY,
+	v TEXT NOT NULL
+);
 `
 	if _, err := db.Exec(schema); err != nil {
 		_ = db.Close()
@@ -194,65 +199,129 @@ func (s *Store) RecentChannelEvents(channel string, limit int) ([]HistoryEntry, 
 
 // SearchHistory searches events using FTS5 first, falling back to LIKE for CJK substrings.
 func (s *Store) SearchHistory(query, channel string, limit int) ([]HistoryEntry, error) {
+	return s.SearchHistoryFiltered(query, channel, "", time.Time{}, limit)
+}
+
+// SearchHistoryFiltered searches archived events with optional keyword(s), channel, actor, and start time filters.
+func (s *Store) SearchHistoryFiltered(query, channel, actor string, since time.Time, limit int) ([]HistoryEntry, error) {
 	query = strings.TrimSpace(query)
-	if query == "" {
+	channel = strings.TrimSpace(channel)
+	actor = strings.TrimSpace(actor)
+	if query == "" && channel == "" && actor == "" && since.IsZero() {
 		return nil, nil
 	}
 	if limit <= 0 || limit > 50 {
 		limit = 20
 	}
 
-	// Try FTS5 match first with quoted phrase so punctuation does not break syntax.
-	ftsQuery := `"` + strings.ReplaceAll(query, `"`, `""`) + `"`
-	var rows *sql.Rows
-	var err error
-	if channel != "" {
-		rows, err = s.db.Query(
-			`SELECT e.id, e.source, e.channel, e.role, e.actor_id, e.actor_name, e.kind, e.content, e.media_json, e.ts
-			 FROM events_fts f JOIN events e ON e.seq = f.rowid
-			 WHERE events_fts MATCH ? AND e.channel = ?
-			 ORDER BY e.seq DESC LIMIT ?`,
-			ftsQuery, channel, limit,
-		)
-	} else {
-		rows, err = s.db.Query(
-			`SELECT e.id, e.source, e.channel, e.role, e.actor_id, e.actor_name, e.kind, e.content, e.media_json, e.ts
-			 FROM events_fts f JOIN events e ON e.seq = f.rowid
-			 WHERE events_fts MATCH ?
-			 ORDER BY e.seq DESC LIMIT ?`,
-			ftsQuery, limit,
-		)
-	}
-	if err == nil {
-		items, serr := scanHistory(rows)
-		rows.Close()
-		if serr == nil && len(items) > 0 {
-			return items, nil
+	// Try FTS5 first when there is a plain query without extra actor/time filters.
+	if query != "" && actor == "" && since.IsZero() && !strings.Contains(query, " ") {
+		ftsQuery := `"` + strings.ReplaceAll(query, `"`, `""`) + `"`
+		var rows *sql.Rows
+		var err error
+		if channel != "" {
+			rows, err = s.db.Query(
+				`SELECT e.id, e.source, e.channel, e.role, e.actor_id, e.actor_name, e.kind, e.content, e.media_json, e.ts
+				 FROM events_fts f JOIN events e ON e.seq = f.rowid
+				 WHERE events_fts MATCH ? AND e.channel = ?
+				 ORDER BY e.seq DESC LIMIT ?`,
+				ftsQuery, channel, limit,
+			)
+		} else {
+			rows, err = s.db.Query(
+				`SELECT e.id, e.source, e.channel, e.role, e.actor_id, e.actor_name, e.kind, e.content, e.media_json, e.ts
+				 FROM events_fts f JOIN events e ON e.seq = f.rowid
+				 WHERE events_fts MATCH ?
+				 ORDER BY e.seq DESC LIMIT ?`,
+				ftsQuery, limit,
+			)
+		}
+		if err == nil {
+			items, serr := scanHistory(rows)
+			rows.Close()
+			if serr == nil && len(items) > 0 {
+				return items, nil
+			}
 		}
 	}
 
-	// Fallback LIKE search (essential for unsegmented CJK substrings).
-	like := "%" + query + "%"
+	// Flexible SQL fallback supporting multi-term CJK substrings + actor/channel/since filters.
+	var conds []string
+	var args []any
 	if channel != "" {
-		rows, err = s.db.Query(
-			`SELECT id, source, channel, role, actor_id, actor_name, kind, content, media_json, ts
-			 FROM events WHERE channel = ? AND (content LIKE ? OR actor_name LIKE ?)
-			 ORDER BY seq DESC LIMIT ?`,
-			channel, like, like, limit,
-		)
-	} else {
-		rows, err = s.db.Query(
-			`SELECT id, source, channel, role, actor_id, actor_name, kind, content, media_json, ts
-			 FROM events WHERE content LIKE ? OR actor_name LIKE ?
-			 ORDER BY seq DESC LIMIT ?`,
-			like, like, limit,
-		)
+		conds = append(conds, "channel = ?")
+		args = append(args, channel)
 	}
+	if actor != "" {
+		likeActor := "%" + actor + "%"
+		conds = append(conds, "(actor_name LIKE ? OR actor_id = ?)")
+		args = append(args, likeActor, actor)
+	}
+	if !since.IsZero() {
+		conds = append(conds, "ts >= ?")
+		args = append(args, since.UTC().Format(time.RFC3339Nano))
+	}
+	for _, tok := range strings.Fields(query) {
+		like := "%" + tok + "%"
+		conds = append(conds, "(content LIKE ? OR actor_name LIKE ?)")
+		args = append(args, like, like)
+	}
+	sqlStr := `SELECT id, source, channel, role, actor_id, actor_name, kind, content, media_json, ts FROM events`
+	if len(conds) > 0 {
+		sqlStr += " WHERE " + strings.Join(conds, " AND ")
+	}
+	sqlStr += " ORDER BY seq DESC LIMIT ?"
+	args = append(args, limit)
+
+	rows, err := s.db.Query(sqlStr, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	return scanHistory(rows)
+}
+
+// RecentChatSince returns up to limit real user/assistant chat events since the given time,
+// ordered chronologically for daily silent memory consolidation.
+func (s *Store) RecentChatSince(since time.Time, limit int) ([]HistoryEntry, error) {
+	if limit <= 0 || limit > 300 {
+		limit = 120
+	}
+	rows, err := s.db.Query(
+		`SELECT id, source, channel, role, actor_id, actor_name, kind, content, media_json, ts
+		 FROM events
+		 WHERE role IN ('user', 'assistant') AND ts >= ?
+		 ORDER BY seq DESC LIMIT ?`,
+		since.UTC().Format(time.RFC3339Nano), limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items, err := scanHistory(rows)
+	if err != nil {
+		return nil, err
+	}
+	for i, j := 0, len(items)-1; i < j; i, j = i+1, j-1 {
+		items[i], items[j] = items[j], items[i]
+	}
+	return items, nil
+}
+
+// GetMeta reads a small persistent state value from the kv table.
+func (s *Store) GetMeta(key string) (string, error) {
+	var v string
+	err := s.db.QueryRow(`SELECT v FROM kv WHERE k = ?`, key).Scan(&v)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	return v, err
+}
+
+// SetMeta writes a persistent state value into the kv table.
+func (s *Store) SetMeta(key, val string) error {
+	_, err := s.db.Exec(`INSERT INTO kv (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v`, key, val)
+	return err
 }
 
 func scanHistory(rows *sql.Rows) ([]HistoryEntry, error) {

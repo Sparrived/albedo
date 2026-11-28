@@ -65,6 +65,7 @@ func NewWorkspace(dataDir, homeDir string) (*Workspace, error) {
 		filepath.Join(dataDir, "memory", "people"),
 		filepath.Join(dataDir, "skills"),
 		filepath.Join(dataDir, "assets", "stickers"),
+		filepath.Join(dataDir, "assets", "portraits"),
 		filepath.Join(dataDir, "media_cache"),
 		homeDir,
 	} {
@@ -243,6 +244,89 @@ func (w *Workspace) PickSticker(name string) (string, bool) {
 		return paths[rand.Intn(len(paths))], true
 	}
 	return "", false
+}
+
+// ListPortraits returns character_name -> sorted local portrait reference paths.
+// Scans assets/portraits/<character>/*, assets/portraits/<name>.<ext>, and
+// legacy top-level assets/yuebai_*.<ext> (grouped under "月白").
+func (w *Workspace) ListPortraits() map[string][]string {
+	out := make(map[string][]string)
+	isImg := func(name string) bool {
+		switch strings.ToLower(filepath.Ext(name)) {
+		case ".png", ".jpg", ".jpeg", ".webp":
+			return true
+		default:
+			return false
+		}
+	}
+
+	// 1. Structured portraits directory: assets/portraits/<character>/* or assets/portraits/<name>.png
+	pDir := filepath.Join(w.DataDir, "assets", "portraits")
+	if entries, err := os.ReadDir(pDir); err == nil {
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), ".") {
+				continue
+			}
+			full := filepath.Join(pDir, e.Name())
+			if e.IsDir() {
+				if sub, serr := os.ReadDir(full); serr == nil {
+					for _, f := range sub {
+						if !f.IsDir() && isImg(f.Name()) {
+							out[e.Name()] = append(out[e.Name()], filepath.Join(full, f.Name()))
+						}
+					}
+				}
+			} else if isImg(e.Name()) {
+				stem := strings.TrimSuffix(e.Name(), filepath.Ext(e.Name()))
+				out[stem] = append(out[stem], full)
+			}
+		}
+	}
+
+	// 2. Legacy top-level yuebai turnaround sheets under assets/
+	aDir := filepath.Join(w.DataDir, "assets")
+	if entries, err := os.ReadDir(aDir); err == nil {
+		for _, e := range entries {
+			if e.IsDir() || !isImg(e.Name()) {
+				continue
+			}
+			lower := strings.ToLower(e.Name())
+			if strings.HasPrefix(lower, "yuebai_") || strings.HasPrefix(lower, "sirius_") {
+				out["月白"] = append(out["月白"], filepath.Join(aDir, e.Name()))
+			}
+		}
+	}
+
+	for k := range out {
+		sort.Strings(out[k])
+	}
+	return out
+}
+
+// SavePortrait copies an existing local image into assets/portraits/<character>/ for future generation consistency.
+func (w *Workspace) SavePortrait(character, srcPath string) (string, error) {
+	char := strings.TrimSpace(character)
+	if char == "" || strings.ContainsAny(char, `/\..`) {
+		return "", fmt.Errorf("无效的人物名: %q", character)
+	}
+	raw, err := os.ReadFile(srcPath)
+	if err != nil {
+		return "", err
+	}
+	ext := strings.ToLower(filepath.Ext(srcPath))
+	if ext == "" {
+		ext = ".png"
+	}
+	dir := filepath.Join(w.DataDir, "assets", "portraits", char)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+	name := fmt.Sprintf("ref_%s%s", time.Now().Format("20060102_150405"), ext)
+	dst := filepath.Join(dir, name)
+	if err := os.WriteFile(dst, raw, 0o644); err != nil {
+		return "", err
+	}
+	return dst, nil
 }
 
 var skippedHomeDirs = map[string]bool{

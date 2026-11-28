@@ -36,7 +36,10 @@ func RegisterBuiltin(b *core.Being) {
 	b.Tools.Register(&browseWorldFeedTool{})
 	b.Tools.Register(&manageSubscriptionsTool{})
 	b.Tools.Register(&readImageTool{})
+	b.Tools.Register(&readDocumentTool{})
 	b.Tools.Register(&generateImageTool{})
+	b.Tools.Register(&managePortraitsTool{})
+	b.Tools.Register(&qqActionTool{})
 }
 
 func schema(props map[string]any, required ...string) map[string]any {
@@ -611,26 +614,34 @@ func (t *searchHistoryTool) Definition() llm.ToolDefinition {
 		Type: "function",
 		Function: llm.ToolFunction{
 			Name:        "search_history",
-			Description: "按关键词全文检索过去的对话与事件归档（SQLite FTS5 + 中文子串回退）。",
+			Description: "全文检索过去的对话与事件归档（支持多关键词、按发言人、按通道、按最近天数筛选，SQLite FTS5 + 中文子串回退）。",
 			Parameters: schema(map[string]any{
-				"query":   map[string]any{"type": "string", "description": "检索关键词"},
-				"channel": map[string]any{"type": "string", "description": "可选：限定某个通道"},
-				"limit":   map[string]any{"type": "integer", "description": "返回条数（默认 15，最大 40）"},
-			}, "query"),
+				"query":      map[string]any{"type": "string", "description": "检索关键词（多个词可用空格分隔；若按人/时间筛选可留空）"},
+				"actor":      map[string]any{"type": "string", "description": "可选：按发言人昵称或 QQ 号筛选"},
+				"channel":    map[string]any{"type": "string", "description": "可选：限定某个通道"},
+				"since_days": map[string]any{"type": "integer", "description": "可选：仅查最近 N 天内的记录（如 7 / 30）"},
+				"limit":      map[string]any{"type": "integer", "description": "返回条数（默认 15，最大 40）"},
+			}),
 		},
 	}
 }
 
 func (t *searchHistoryTool) Execute(_ context.Context, tc *core.TurnContext, raw json.RawMessage) core.ToolResult {
 	var args struct {
-		Query   string `json:"query"`
-		Channel string `json:"channel"`
-		Limit   int    `json:"limit"`
+		Query     string `json:"query"`
+		Actor     string `json:"actor"`
+		Channel   string `json:"channel"`
+		SinceDays int    `json:"since_days"`
+		Limit     int    `json:"limit"`
 	}
 	if err := json.Unmarshal(raw, &args); err != nil {
 		return core.ToolResult{Output: err.Error(), IsError: true}
 	}
-	items, err := tc.Being.Store.SearchHistory(args.Query, args.Channel, args.Limit)
+	var since time.Time
+	if args.SinceDays > 0 {
+		since = time.Now().UTC().Add(-time.Duration(args.SinceDays) * 24 * time.Hour)
+	}
+	items, err := tc.Being.Store.SearchHistoryFiltered(args.Query, args.Channel, args.Actor, since, args.Limit)
 	if err != nil {
 		return core.ToolResult{Output: err.Error(), IsError: true}
 	}

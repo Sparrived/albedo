@@ -174,10 +174,11 @@ func (t *generateImageTool) Definition() llm.ToolDefinition {
 		Type: "function",
 		Function: llm.ToolFunction{
 			Name:        "generate_image",
-			Description: "调用生图模型画一张图（可附参考图），保存到 ~/generated/ 并返回路径；之后你可以用 read_image 检查或直接用 send_message 发出去。",
+			Description: "调用生图模型画一张图（可自动按人物名附带立绘参考图以保持外貌一致，也可手传参考图），保存到 ~/generated/ 并返回路径。",
 			Parameters: schema(map[string]any{
 				"prompt":           map[string]any{"type": "string", "description": "生图描述词"},
-				"reference_images": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：参考图本地路径列表"},
+				"characters":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：画中出现的人物名列表（如 [\"月白\"] 或 [\"月白\", \"临雀\"]），会自动附带立绘库里对应的参考图保持画风与长相一致"},
+				"reference_images": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：额外参考图本地路径列表"},
 			}, "prompt"),
 		},
 	}
@@ -186,18 +187,55 @@ func (t *generateImageTool) Definition() llm.ToolDefinition {
 func (t *generateImageTool) Execute(ctx context.Context, tc *core.TurnContext, raw json.RawMessage) core.ToolResult {
 	var args struct {
 		Prompt          string   `json:"prompt"`
+		Characters      []string `json:"characters"`
 		ReferenceImages []string `json:"reference_images"`
 	}
 	if err := json.Unmarshal(raw, &args); err != nil || strings.TrimSpace(args.Prompt) == "" {
 		return core.ToolResult{Output: "prompt 不能为空", IsError: true}
 	}
+	seenRef := make(map[string]bool)
 	var refs []string
+	var matchedChars []string
+	if len(args.Characters) > 0 && tc.Being.Workspace != nil {
+		catalog := tc.Being.Workspace.ListPortraits()
+		for _, ch := range args.Characters {
+			ch = strings.TrimSpace(ch)
+			if ch == "" {
+				continue
+			}
+			paths := catalog[ch]
+			if len(paths) == 0 {
+				for k, v := range catalog {
+					if strings.EqualFold(k, ch) {
+						paths = v
+						break
+					}
+				}
+			}
+			if len(paths) > 0 {
+				matchedChars = append(matchedChars, ch)
+				limit := len(paths)
+				if limit > 2 {
+					limit = 2
+				}
+				for _, p := range paths[:limit] {
+					if !seenRef[p] {
+						seenRef[p] = true
+						refs = append(refs, p)
+					}
+				}
+			}
+		}
+	}
 	for _, p := range args.ReferenceImages {
 		rp, err := resolveReadableMediaPath(tc.Being, p)
 		if err != nil {
 			return core.ToolResult{Output: err.Error(), IsError: true}
 		}
-		refs = append(refs, rp)
+		if !seenRef[rp] {
+			seenRef[rp] = true
+			refs = append(refs, rp)
+		}
 	}
 	task := tc.Being.Config.LLM.ImageTask
 	if task == "" {
@@ -227,8 +265,68 @@ func (t *generateImageTool) Execute(ctx context.Context, tc *core.TurnContext, r
 	if err := os.WriteFile(outPath, res.Bytes, 0o644); err != nil {
 		return core.ToolResult{Output: "保存图片失败: " + err.Error(), IsError: true}
 	}
+	note := fmt.Sprintf("已生成并保存到 ~/generated/%s（路径：%s）", filename, outPath)
+	if len(matchedChars) > 0 {
+		note += fmt.Sprintf("，已自动参考人物立绘：%s（共 %d 张）", strings.Join(matchedChars, "、"), len(refs))
+	}
 	return core.ToolResult{
-		Output:     fmt.Sprintf("已生成并保存到 ~/generated/%s（路径：%s）", filename, outPath),
+		Output:     note,
 		ImagePaths: []string{outPath},
+	}
+}
+
+// ---------------------------------------------------------------------------
+// manage_portraits (lightweight visual reference asset registry)
+// ---------------------------------------------------------------------------
+
+type managePortraitsTool struct{}
+
+func (t *managePortraitsTool) Definition() llm.ToolDefinition {
+	return llm.ToolDefinition{
+		Type: "function",
+		Function: llm.ToolFunction{
+			Name:        "manage_portraits",
+			Description: "查看或登记人物立绘参考图（存放在 assets/portraits/）。画图时 generate_image 填 characters 即可自动带参考图保持人物长相一致。",
+			Parameters: schema(map[string]any{
+				"action":    map[string]any{"type": "string", "enum": []string{"list", "register"}, "description": "list 查看已有立绘库；register 把一张本地图片登记为某人物的参考立绘"},
+				"character": map[string]any{"type": "string", "description": "register 时的人物名（如 月白、临雀、某群友昵称）"},
+				"path":      map[string]any{"type": "string", "description": "register 时的本地图片路径（支持 ~/ 或聊天缓存图片路径）"},
+			}, "action"),
+		},
+	}
+}
+
+func (t *managePortraitsTool) Execute(_ context.Context, tc *core.TurnContext, raw json.RawMessage) core.ToolResult {
+	var args struct {
+		Action    string `json:"action"`
+		Character string `json:"character"`
+		Path      string `json:"path"`
+	}
+	if err := json.Unmarshal(raw, &args); err != nil {
+		return core.ToolResult{Output: err.Error(), IsError: true}
+	}
+	switch strings.ToLower(strings.TrimSpace(args.Action)) {
+	case "list":
+		catalog := tc.Being.Workspace.ListPortraits()
+		if len(catalog) == 0 {
+			return core.ToolResult{Output: "立绘参考库目前为空。"}
+		}
+		var lines []string
+		for k, paths := range catalog {
+			lines = append(lines, fmt.Sprintf("- %s（%d 张）：%s", k, len(paths), strings.Join(paths, ", ")))
+		}
+		return core.ToolResult{Output: strings.Join(lines, "\n")}
+	case "register":
+		src, err := resolveReadableMediaPath(tc.Being, args.Path)
+		if err != nil {
+			return core.ToolResult{Output: err.Error(), IsError: true}
+		}
+		dst, err := tc.Being.Workspace.SavePortrait(args.Character, src)
+		if err != nil {
+			return core.ToolResult{Output: err.Error(), IsError: true}
+		}
+		return core.ToolResult{Output: fmt.Sprintf("已为「%s」登记参考立绘：%s", args.Character, dst)}
+	default:
+		return core.ToolResult{Output: "action 须为 list 或 register", IsError: true}
 	}
 }

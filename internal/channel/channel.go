@@ -21,3 +21,9 @@ type Channel interface {
 	// Send delivers an outgoing message and returns a platform message ID if available.
 	Send(ctx context.Context, msg OutgoingMessage) (string, error)
 }
+
+// ActionExecutor is an optional capability implemented by platform adapters (e.g. NapCat)
+// to expose safe native platform queries & actions without coupling core to platform details.
+type ActionExecutor interface {
+	ExecuteAction(ctx context.Context, action string, params map[string]any) (string, error)
+}

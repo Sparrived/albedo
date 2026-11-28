@@ -425,10 +425,368 @@ func (a *Adapter) parseSegments(ctx context.Context, raw json.RawMessage, fallba
 				text.WriteString(fmt.Sprintf("[文件: %s]", name))
 			}
 		case "forward":
-			text.WriteString("[合并转发消息]")
+			fid := strVal(seg.Data["id"])
+			if fid != "" {
+				if preview := a.fetchForwardSummary(ctx, fid); preview != "" {
+					text.WriteString(preview)
+				} else {
+					text.WriteString(fmt.Sprintf("[合并转发消息 id=%s]", fid))
+				}
+			} else {
+				text.WriteString("[合并转发消息]")
+			}
 		}
 	}
 	return text.String(), media, addressed, mentionedOther, replyID
+}
+
+func (a *Adapter) fetchForwardSummary(ctx context.Context, forwardID string) string {
+	reqCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	resp, err := a.callAPI(reqCtx, "get_forward_msg", map[string]any{"message_id": forwardID, "id": forwardID})
+	if err != nil || len(resp.Data) == 0 {
+		return ""
+	}
+	var payload struct {
+		Messages []struct {
+			Sender struct {
+				Nickname string `json:"nickname"`
+				Card     string `json:"card"`
+				UserID   any    `json:"user_id"`
+			} `json:"sender"`
+			RawMessage string          `json:"raw_message"`
+			Message    json.RawMessage `json:"message"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(resp.Data, &payload); err != nil || len(payload.Messages) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString(fmt.Sprintf("[合并转发消息 id=%s，共%d条]", forwardID, len(payload.Messages)))
+	limit := len(payload.Messages)
+	if limit > 15 {
+		limit = 15
+	}
+	for i := 0; i < limit; i++ {
+		m := payload.Messages[i]
+		who := strings.TrimSpace(m.Sender.Card)
+		if who == "" {
+			who = strings.TrimSpace(m.Sender.Nickname)
+		}
+		if who == "" {
+			who = idString(m.Sender.UserID)
+		}
+		line := extractPlainMessageText(m.Message, m.RawMessage)
+		if len([]rune(line)) > 160 {
+			line = string([]rune(line)[:160]) + "..."
+		}
+		b.WriteString(fmt.Sprintf("\n  - %s: %s", who, line))
+	}
+	if len(payload.Messages) > limit {
+		b.WriteString(fmt.Sprintf("\n  ...(其余 %d 条略)", len(payload.Messages)-limit))
+	}
+	return b.String()
+}
+
+func extractPlainMessageText(raw json.RawMessage, fallback string) string {
+	var segs []struct {
+		Type string         `json:"type"`
+		Data map[string]any `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &segs); err != nil || len(segs) == 0 {
+		return strings.TrimSpace(fallback)
+	}
+	var out strings.Builder
+	for _, s := range segs {
+		switch s.Type {
+		case "text":
+			out.WriteString(fmt.Sprint(s.Data["text"]))
+		case "image":
+			if strVal(s.Data["sub_type"]) == "1" {
+				out.WriteString("[表情包]")
+			} else {
+				out.WriteString("[图片]")
+			}
+		case "at":
+			out.WriteString("@" + idString(s.Data["qq"]) + " ")
+		case "file":
+			out.WriteString("[文件:" + strVal(s.Data["file"]) + "]")
+		case "forward":
+			out.WriteString("[嵌套转发]")
+		}
+	}
+	res := strings.TrimSpace(out.String())
+	if res == "" {
+		return strings.TrimSpace(fallback)
+	}
+	return res
+}
+
+// ExecuteAction exposes safe native OneBot v11 / NapCat queries & actions via channel.ActionExecutor.
+func (a *Adapter) ExecuteAction(ctx context.Context, action string, params map[string]any) (string, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+
+	switch strings.ToLower(strings.TrimSpace(action)) {
+	case "group_members":
+		gid := strings.TrimSpace(strVal(params["group_id"]))
+		if gid == "" {
+			return "", fmt.Errorf("group_members 需要 group_id")
+		}
+		query := strings.ToLower(strings.TrimSpace(strVal(params["query"])))
+		resp, err := a.callAPI(reqCtx, "get_group_member_list", map[string]any{"group_id": toIntOrString(gid)})
+		if err != nil {
+			return "", err
+		}
+		var members []struct {
+			UserID   any    `json:"user_id"`
+			Nickname string `json:"nickname"`
+			Card     string `json:"card"`
+			Role     string `json:"role"`
+			Title    string `json:"title"`
+		}
+		if err := json.Unmarshal(resp.Data, &members); err != nil {
+			return string(resp.Data), nil
+		}
+		var lines []string
+		for _, m := range members {
+			uid := idString(m.UserID)
+			name := strings.TrimSpace(m.Card)
+			if name == "" {
+				name = strings.TrimSpace(m.Nickname)
+			}
+			if query != "" && !strings.Contains(strings.ToLower(name+" "+m.Nickname+" "+uid), query) {
+				continue
+			}
+			roleTag := ""
+			if m.Role == "owner" || m.Role == "admin" {
+				roleTag = " [" + m.Role + "]"
+			}
+			if m.Title != "" {
+				roleTag += " <" + m.Title + ">"
+			}
+			extra := ""
+			if m.Card != "" && m.Nickname != "" && m.Card != m.Nickname {
+				extra = " (昵称: " + m.Nickname + ")"
+			}
+			lines = append(lines, fmt.Sprintf("- %s (QQ %s)%s%s", name, uid, extra, roleTag))
+			if len(lines) >= 80 {
+				break
+			}
+		}
+		if len(lines) == 0 {
+			return "没有匹配到群成员。", nil
+		}
+		return fmt.Sprintf("群 %s 成员（展示 %d / 共 %d 人）：\n%s", gid, len(lines), len(members), strings.Join(lines, "\n")), nil
+
+	case "user_info":
+		uid := strings.TrimSpace(strVal(params["user_id"]))
+		if uid == "" {
+			return "", fmt.Errorf("user_info 需要 user_id")
+		}
+		gid := strings.TrimSpace(strVal(params["group_id"]))
+		if gid != "" {
+			resp, err := a.callAPI(reqCtx, "get_group_member_info", map[string]any{
+				"group_id": toIntOrString(gid),
+				"user_id":  toIntOrString(uid),
+				"no_cache": true,
+			})
+			if err == nil && len(resp.Data) > 0 {
+				return string(resp.Data), nil
+			}
+		}
+		resp, err := a.callAPI(reqCtx, "get_stranger_info", map[string]any{"user_id": toIntOrString(uid), "no_cache": true})
+		if err != nil {
+			return "", err
+		}
+		return string(resp.Data), nil
+
+	case "group_files":
+		gid := strings.TrimSpace(strVal(params["group_id"]))
+		if gid == "" {
+			return "", fmt.Errorf("group_files 需要 group_id")
+		}
+		folderID := strings.TrimSpace(strVal(params["folder_id"]))
+		apiName := "get_group_root_files"
+		reqParams := map[string]any{"group_id": toIntOrString(gid)}
+		if folderID != "" {
+			apiName = "get_group_files_by_folder"
+			reqParams["folder_id"] = folderID
+		}
+		resp, err := a.callAPI(reqCtx, apiName, reqParams)
+		if err != nil {
+			return "", err
+		}
+		var doc struct {
+			Files []struct {
+				FileID   string `json:"file_id"`
+				FileName string `json:"file_name"`
+				BusID    any    `json:"busid"`
+				FileSize int64  `json:"file_size"`
+			} `json:"files"`
+			Folders []struct {
+				FolderID   string `json:"folder_id"`
+				FolderName string `json:"folder_name"`
+				TotalCount int    `json:"total_file_count"`
+			} `json:"folders"`
+		}
+		if err := json.Unmarshal(resp.Data, &doc); err != nil {
+			return string(resp.Data), nil
+		}
+		var lines []string
+		for _, f := range doc.Folders {
+			lines = append(lines, fmt.Sprintf("[文件夹] %s (folder_id=%s, %d个文件)", f.FolderName, f.FolderID, f.TotalCount))
+		}
+		for i, f := range doc.Files {
+			if i >= 50 {
+				break
+			}
+			lines = append(lines, fmt.Sprintf("[文件] %s (%.1fKB | file_id=%s | busid=%s)", f.FileName, float64(f.FileSize)/1024.0, f.FileID, idString(f.BusID)))
+		}
+		if len(lines) == 0 {
+			return "该目录下暂无群文件。", nil
+		}
+		return strings.Join(lines, "\n"), nil
+
+	case "download_group_file":
+		gid := strings.TrimSpace(strVal(params["group_id"]))
+		fid := strings.TrimSpace(strVal(params["file_id"]))
+		if gid == "" || fid == "" {
+			return "", fmt.Errorf("download_group_file 需要 group_id 和 file_id")
+		}
+		reqParams := map[string]any{"group_id": toIntOrString(gid), "file_id": fid}
+		if bus := strings.TrimSpace(strVal(params["busid"])); bus != "" {
+			reqParams["busid"] = toIntOrString(bus)
+		}
+		resp, err := a.callAPI(reqCtx, "get_group_file_url", reqParams)
+		if err != nil {
+			return "", err
+		}
+		var urlResp struct {
+			URL string `json:"url"`
+		}
+		if err := json.Unmarshal(resp.Data, &urlResp); err != nil || strings.TrimSpace(urlResp.URL) == "" {
+			return "", fmt.Errorf("未获取到群文件下载链接: %s", string(resp.Data))
+		}
+		fileName := filepath.Base(strings.TrimSpace(strVal(params["file_name"])))
+		if fileName == "" || fileName == "." || fileName == "/" {
+			fileName = "group_file_" + time.Now().Format("20060102_150405")
+		}
+		outDir := filepath.Join(a.being.Config.HomeDir, "group_files")
+		_ = os.MkdirAll(outDir, 0o755)
+		dst := filepath.Join(outDir, fileName)
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, urlResp.URL, nil)
+		if err != nil {
+			return "", err
+		}
+		httpResp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return "", err
+		}
+		defer httpResp.Body.Close()
+		if httpResp.StatusCode >= 400 {
+			return "", fmt.Errorf("下载群文件 HTTP %d", httpResp.StatusCode)
+		}
+		data, err := io.ReadAll(io.LimitReader(httpResp.Body, 32*1024*1024))
+		if err != nil {
+			return "", err
+		}
+		if err := os.WriteFile(dst, data, 0o644); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("已下载群文件到 ~/group_files/%s (%.1fKB)，可用 read_document / read_image / file_read 查看。", fileName, float64(len(data))/1024.0), nil
+
+	case "read_forward":
+		fid := strings.TrimSpace(strVal(params["forward_id"]))
+		if fid == "" {
+			fid = strings.TrimSpace(strVal(params["message_id"]))
+		}
+		if fid == "" {
+			return "", fmt.Errorf("read_forward 需要 forward_id")
+		}
+		summary := a.fetchForwardSummary(reqCtx, fid)
+		if summary == "" {
+			return "", fmt.Errorf("未能读取合并转发消息 %s", fid)
+		}
+		return summary, nil
+
+	case "send_like":
+		uid := strings.TrimSpace(strVal(params["user_id"]))
+		if uid == "" {
+			return "", fmt.Errorf("send_like 需要 user_id")
+		}
+		times := 1
+		if tStr := strings.TrimSpace(strVal(params["times"])); tStr != "" {
+			if n, err := strconv.Atoi(tStr); err == nil && n > 0 {
+				times = n
+			}
+		}
+		if times > 10 {
+			times = 10
+		}
+		if _, err := a.callAPI(reqCtx, "send_like", map[string]any{"user_id": toIntOrString(uid), "times": times}); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("已给 QQ %s 点了 %d 个赞。", uid, times), nil
+
+	case "group_history":
+		gid := strings.TrimSpace(strVal(params["group_id"]))
+		if gid == "" {
+			return "", fmt.Errorf("group_history 需要 group_id")
+		}
+		count := 20
+		if cStr := strings.TrimSpace(strVal(params["count"])); cStr != "" {
+			if n, err := strconv.Atoi(cStr); err == nil && n > 0 && n <= 40 {
+				count = n
+			}
+		}
+		resp, err := a.callAPI(reqCtx, "get_group_msg_history", map[string]any{
+			"group_id": toIntOrString(gid),
+			"count":    count,
+		})
+		if err != nil {
+			return "", err
+		}
+		var hist struct {
+			Messages []struct {
+				Time   int64 `json:"time"`
+				Sender struct {
+					Nickname string `json:"nickname"`
+					Card     string `json:"card"`
+					UserID   any    `json:"user_id"`
+				} `json:"sender"`
+				RawMessage string          `json:"raw_message"`
+				Message    json.RawMessage `json:"message"`
+			} `json:"messages"`
+		}
+		if err := json.Unmarshal(resp.Data, &hist); err != nil {
+			return string(resp.Data), nil
+		}
+		loc := a.being.Config.Location()
+		var lines []string
+		for _, m := range hist.Messages {
+			who := strings.TrimSpace(m.Sender.Card)
+			if who == "" {
+				who = strings.TrimSpace(m.Sender.Nickname)
+			}
+			if who == "" {
+				who = idString(m.Sender.UserID)
+			}
+			ts := time.Unix(m.Time, 0).In(loc).Format("01-02 15:04")
+			txt := extractPlainMessageText(m.Message, m.RawMessage)
+			if len([]rune(txt)) > 160 {
+				txt = string([]rune(txt)[:160]) + "..."
+			}
+			lines = append(lines, fmt.Sprintf("[%s] %s: %s", ts, who, txt))
+		}
+		if len(lines) == 0 {
+			return "没有拉取到群历史消息。", nil
+		}
+		return strings.Join(lines, "\n"), nil
+
+	default:
+		return "", fmt.Errorf("不支持的 QQ 操作 %q", action)
+	}
 }
 
 func (a *Adapter) fetchReplySummary(ctx context.Context, msgID, selfID string) (string, bool) {

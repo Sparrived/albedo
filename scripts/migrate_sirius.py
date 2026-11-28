@@ -70,6 +70,7 @@ loop:
   glance_min_messages: 5
   glance_cooldown_seconds: 180
   idle_wander_hours: 6
+  consolidate_hour: 3
 
 guard:
   max_tool_steps: 50
