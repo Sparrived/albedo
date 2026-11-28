@@ -136,22 +136,68 @@ class TestPhoneMCPHelpers(unittest.TestCase):
             self.assertEqual(code, 200)
             self.assertEqual(body["result"]["serverInfo"]["name"], "albedo-phone-mcp")
 
-            # Tools list -> 8 tools
+            # Tools list -> 9 tools (including bidirectional file transfer)
             code, body = call({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, headers)
             self.assertEqual(code, 200)
             names = [t["name"] for t in body["result"]["tools"]]
-            self.assertEqual(names, ["screen", "tap", "swipe", "type", "key", "app", "batch", "notifications"])
+            self.assertEqual(names, ["screen", "tap", "swipe", "type", "key", "app", "batch", "notifications", "file"])
 
-            # Group non-master tap -> rejected by permission guard before touching ADB
-            code, body = call(
-                {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "tap", "arguments": {"ref": "e1"}}},
-                {**headers, "X-Albedo-Master": "0", "X-Albedo-Channel": "qq:group:999"},
-            )
-            self.assertEqual(code, 200)
-            self.assertTrue(body["result"]["isError"])
-            self.assertIn("私人手机", body["result"]["content"][0]["text"])
+            # Group non-master tap & file -> rejected by permission guard before touching ADB
+            for tname, targs in [("tap", {"ref": "e1"}), ("file", {"action": "list"})]:
+                code, body = call(
+                    {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": tname, "arguments": targs}},
+                    {**headers, "X-Albedo-Master": "0", "X-Albedo-Channel": "qq:group:999"},
+                )
+                self.assertEqual(code, 200)
+                self.assertTrue(body["result"]["isError"])
+                self.assertIn("私人手机", body["result"]["content"][0]["text"])
         finally:
             pm.TOKEN = orig_token
+
+    def test_file_transfer_path_sandboxes_and_routing(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            assets = Path(tmp) / "assets"
+            (home / "pics").mkdir(parents=True)
+            (home / ".config" / "gh").mkdir(parents=True)
+            (assets / "portraits").mkdir(parents=True)
+
+            # Valid home path
+            p, disp = pm.resolve_local_file("~/pics/avatar.png", for_write=False, home_dir=str(home), assets_dir=str(assets))
+            self.assertEqual(disp, "~/pics/avatar.png")
+            self.assertEqual(p, (home / "pics" / "avatar.png").resolve())
+
+            # Read-only assets portrait push allowed; write to assets rejected
+            p, disp = pm.resolve_local_file("assets/portraits/yuebai.png", for_write=False, home_dir=str(home), assets_dir=str(assets))
+            self.assertEqual(disp, "assets/portraits/yuebai.png")
+            with self.assertRaises(RuntimeError):
+                pm.resolve_local_file("/app/data/yuebai/assets/portraits/x.png", for_write=True, home_dir=str(home), assets_dir=str(assets))
+
+            # Traversal & sensitive dotfiles blocked
+            with self.assertRaises(RuntimeError):
+                pm.resolve_local_file("~/../etc/passwd", for_write=False, home_dir=str(home), assets_dir=str(assets))
+            with self.assertRaises(RuntimeError):
+                pm.resolve_local_file("~/.config/gh/hosts.yml", for_write=False, home_dir=str(home), assets_dir=str(assets))
+            with self.assertRaises(RuntimeError):
+                pm.resolve_local_file("~/.env", for_write=False, home_dir=str(home), assets_dir=str(assets))
+
+            # Android path normalization & guardrails
+            self.assertEqual(pm.normalize_android_path("/storage/emulated/0/DCIM/Camera/a.jpg"), "/sdcard/DCIM/Camera/a.jpg")
+            self.assertEqual(pm.default_android_dest("cat.png"), "/sdcard/Pictures/Albedo/cat.png")
+            self.assertEqual(pm.default_android_dest("clip.mp4"), "/sdcard/Movies/Albedo/clip.mp4")
+            self.assertEqual(pm.default_android_dest("doc.pdf"), "/sdcard/Download/Albedo/doc.pdf")
+            self.assertTrue(pm.is_albedo_managed_android_path("/sdcard/Pictures/Albedo/cat.png"))
+            self.assertFalse(pm.is_albedo_managed_android_path("/sdcard/DCIM/Camera/personal.jpg"))
+            with self.assertRaises(RuntimeError):
+                pm.normalize_android_path("/sdcard/../data/system")
+            with self.assertRaises(RuntimeError):
+                pm.normalize_android_path("/sdcard/Android/data/com.tencent.mm")
+
+    def test_xiaomi_app_store_alias(self):
+        self.assertEqual(pm.resolve_app_package("应用商店", []), "com.xiaomi.market")
 
 
 if __name__ == "__main__":

@@ -28,8 +28,12 @@ services:
       - PHONE_MCP_HOST=127.0.0.1
       - PHONE_MCP_PORT=8933
       - PHONE_IDLE_SLEEP_SECONDS=300
+      - PHONE_HOME_DIR=/data/home
+      - PHONE_ASSETS_DIR=/data/assets
     volumes:
       - ./data/adb_keys:/root/.android
+      - ./data/yuebai/home:/data/home
+      - ./data/yuebai/assets:/data/assets:ro
 
   albedo:
     build: .

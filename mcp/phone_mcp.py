@@ -23,12 +23,16 @@ import hmac
 import io
 import logging
 import os
+import posixpath
 import re
+import shlex
 import shutil
 import subprocess
 import time
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import uvicorn
@@ -58,8 +62,12 @@ ADB_TARGET = (
 ).strip()
 ADB_BIN_OVERRIDE = os.environ.get("PHONE_ADB_BIN", "").strip()
 IDLE_SLEEP_SEC = int(os.environ.get("PHONE_IDLE_SLEEP_SECONDS", "300"))
-IMAGE_MAX_WIDTH = int(os.environ.get("PHONE_IMAGE_MAX_WIDTH", "540"))
-IMAGE_QUALITY = int(os.environ.get("PHONE_IMAGE_QUALITY", "72"))
+IMAGE_MAX_WIDTH = int(os.environ.get("PHONE_IMAGE_MAX_WIDTH", "480"))
+IMAGE_QUALITY = int(os.environ.get("PHONE_IMAGE_QUALITY", "66"))
+HOT_CACHE_SEC = float(os.environ.get("PHONE_HOT_CACHE_SECONDS", "30"))
+HOME_DIR = os.environ.get("PHONE_HOME_DIR", "").strip()
+ASSETS_DIR = os.environ.get("PHONE_ASSETS_DIR", "").strip()
+MAX_TRANSFER_BYTES = int(os.environ.get("PHONE_MAX_TRANSFER_MB", "100")) * 1024 * 1024
 GROUP_READONLY = os.environ.get("PHONE_GROUP_READONLY", "1").strip() not in ("0", "false", "no")
 
 DEFAULT_BLOCKED_PACKAGES: tuple[str, ...] = (
@@ -141,6 +149,8 @@ APP_ALIASES: dict[str, str] = {
     "reddit": "com.reddit.frontpage",
     "米游社": "com.mihoyo.hyperion",
     "森空岛": "com.hypergryph.skland",
+    "应用商店": "com.xiaomi.market",
+    "小米应用商店": "com.xiaomi.market",
 }
 
 REVERSE_APP_ALIASES: dict[str, str] = {}
@@ -463,20 +473,150 @@ def resolve_app_package(query: str, installed_packages: list[str]) -> str | None
     return None
 
 
+IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".heic"}
+VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".avi"}
+AUDIO_EXTS = {".mp3", ".flac", ".wav", ".m4a", ".ogg", ".aac"}
+ALBEDO_ANDROID_DIRS = (
+    "/sdcard/Pictures/Albedo",
+    "/sdcard/Movies/Albedo",
+    "/sdcard/Music/Albedo",
+    "/sdcard/Download/Albedo",
+)
+SENSITIVE_LOCAL_PREFIXES = (".config", ".ssh", ".gnupg", ".aws", ".kube")
+SENSITIVE_LOCAL_NAMES = {".env", ".gitconfig", ".git-credentials", ".netrc", ".bash_history"}
+
+
+def normalize_android_path(raw: str) -> str:
+    """Validate and normalize an Android user-storage path strictly under /sdcard."""
+    p = (raw or "").strip().replace("\\", "/")
+    if not p:
+        raise RuntimeError("remote_path 不能为空。")
+    if p.startswith("/storage/emulated/0"):
+        p = "/sdcard" + p[len("/storage/emulated/0"):]
+    elif not p.startswith("/"):
+        p = "/sdcard/" + p
+    norm = posixpath.normpath(p)
+    if norm != "/sdcard" and not norm.startswith("/sdcard/"):
+        raise RuntimeError(f"仅允许访问 /sdcard/ 下的用户存储目录，拒绝路径: {raw}")
+    lower = norm.lower()
+    if lower == "/sdcard/android" or lower.startswith("/sdcard/android/"):
+        raise RuntimeError(f"禁止访问应用私有目录: {norm}")
+    return norm
+
+
+def is_albedo_managed_android_path(remote_path: str) -> bool:
+    norm = normalize_android_path(remote_path)
+    return any(norm.startswith(base + "/") for base in ALBEDO_ANDROID_DIRS)
+
+
+def default_android_dest(filename: str) -> str:
+    safe_name = os.path.basename((filename or "").replace("\\", "/")).strip()
+    if not safe_name or safe_name in (".", ".."):
+        raise RuntimeError(f"非法文件名: {filename}")
+    ext = os.path.splitext(safe_name)[1].lower()
+    if ext in IMAGE_EXTS:
+        return f"/sdcard/Pictures/Albedo/{safe_name}"
+    if ext in VIDEO_EXTS:
+        return f"/sdcard/Movies/Albedo/{safe_name}"
+    if ext in AUDIO_EXTS:
+        return f"/sdcard/Music/Albedo/{safe_name}"
+    return f"/sdcard/Download/Albedo/{safe_name}"
+
+
+def resolve_local_file(
+    raw: str,
+    *,
+    for_write: bool,
+    home_dir: str = HOME_DIR,
+    assets_dir: str = ASSETS_DIR,
+) -> tuple[Path, str]:
+    """Resolve a ~/ or relative path strictly within Yuebai's home (or read-only assets).
+    Returns (resolved_abs_path, display_tilde_or_assets_path).
+    """
+    p = (raw or "").strip().replace("\\", "/")
+    if not p:
+        raise RuntimeError("local_path 不能为空。")
+    if not home_dir:
+        raise RuntimeError("服务端未配置 PHONE_HOME_DIR，暂不支持文件传输。")
+
+    home_root = Path(home_dir).resolve()
+    assets_root = Path(assets_dir).resolve() if assets_dir else None
+
+    # Allow read-only push from Albedo's portraits/stickers assets directory.
+    if not for_write and assets_root is not None:
+        asset_rel: str | None = None
+        if p.startswith("/app/data/yuebai/assets/"):
+            asset_rel = p[len("/app/data/yuebai/assets/"):]
+        elif p.startswith("assets/"):
+            asset_rel = p[len("assets/"):]
+        if asset_rel is not None:
+            cand = (assets_root / asset_rel).resolve()
+            if cand != assets_root and assets_root not in cand.parents:
+                raise RuntimeError(f"非法路径（越界）: {raw}")
+            return cand, "assets/" + cand.relative_to(assets_root).as_posix()
+
+    if p.startswith("~/"):
+        rel = p[2:]
+    elif p == "~":
+        rel = ""
+    elif p.startswith("/app/data/yuebai/home/"):
+        rel = p[len("/app/data/yuebai/home/"):]
+    elif p.startswith("/"):
+        raise RuntimeError(f"请传 ~/ 开头的家目录路径或相对路径，拒绝绝对路径: {raw}")
+    else:
+        rel = p
+
+    cand = (home_root / rel).resolve()
+    if cand != home_root and home_root not in cand.parents:
+        raise RuntimeError(f"路径必须位于你的家目录 (~/) 内: {raw}")
+
+    rel_parts = cand.relative_to(home_root).parts
+    if rel_parts:
+        if rel_parts[0] in SENSITIVE_LOCAL_PREFIXES or rel_parts[-1] in SENSITIVE_LOCAL_NAMES:
+            raise RuntimeError(f"拒绝传输敏感凭据或配置文件: {raw}")
+
+    disp = "~/" + cand.relative_to(home_root).as_posix() if rel_parts else "~"
+    return cand, disp
+
+
 class PhoneSession:
     """Serialized controller for a single Android device over ADB + uiautomator2."""
 
-    def __init__(self, target: str = ADB_TARGET, adb_bin: str | None = None) -> None:
+    def __init__(
+        self,
+        target: str = ADB_TARGET,
+        adb_bin: str | None = None,
+        home_dir: str | None = None,
+        assets_dir: str | None = None,
+    ) -> None:
         self._target = target.strip()
         self._serial = target.strip()
         self._adb_bin = adb_bin or resolve_adb_bin()
+        self._home_dir = HOME_DIR if home_dir is None else home_dir
+        self._assets_dir = ASSETS_DIR if assets_dir is None else assets_dir
         self._device: Any = None
         self._lock = asyncio.Lock()
+        self._pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="phone-cap")
         self._refs: dict[str, UIElement] = {}
         self._screen_w = 1220
         self._screen_h = 2712
+        self._screen_size_known = False
         self._last_activity = 0.0
+        self._last_verified_ok = 0.0
         self._asleep = False
+
+    def _is_hot(self) -> bool:
+        return (
+            self._device is not None
+            and bool(self._serial)
+            and not self._asleep
+            and (time.monotonic() - self._last_verified_ok) < HOT_CACHE_SEC
+        )
+
+    def _invalidate_cache(self) -> None:
+        self._device = None
+        self._last_verified_ok = 0.0
+        self._screen_size_known = False
 
     def _run_adb(self, args: list[str], timeout: float = 10.0, with_serial: bool = True) -> subprocess.CompletedProcess[str]:
         cmd = [self._adb_bin]
@@ -497,7 +637,10 @@ class PhoneSession:
             raise RuntimeError(proc.stderr.decode("utf-8", errors="replace").strip() or f"adb exit {proc.returncode}")
         return proc.stdout
 
-    def _ensure_connected_sync(self) -> Any:
+    def _ensure_connected_sync(self, force: bool = False) -> Any:
+        if not force and self._is_hot():
+            return self._device
+
         import uiautomator2 as u2  # type: ignore
 
         def is_online(serial: str) -> bool:
@@ -546,7 +689,7 @@ class PhoneSession:
         except Exception:
             pass
 
-        self._device = None
+        self._invalidate_cache()
         raise RuntimeError(
             f"手机暂时离线（目标 {self._target or '未配置'} 无法连接），可能重启了或 Wi-Fi 断开；"
             "若重启过需重新插线执行 adb tcpip 5555 或重新配对无线调试。"
@@ -570,13 +713,16 @@ class PhoneSession:
             pass
         return awake, locked
 
-    def _ensure_awake_sync(self) -> None:
+    def _ensure_awake_sync(self, force: bool = False) -> None:
+        if not force and self._is_hot():
+            return
         awake, locked = self._is_awake_sync()
         if not awake or locked or self._asleep:
             self._run_adb(["shell", "input", "keyevent", "224"], timeout=5)
             self._run_adb(["shell", "wm", "dismiss-keyguard"], timeout=5)
-            time.sleep(0.45)
+            time.sleep(0.4)
             self._asleep = False
+        self._last_verified_ok = time.monotonic()
 
     def _current_app_sync(self) -> tuple[str, str]:
         d = self._ensure_connected_sync()
@@ -602,36 +748,63 @@ class PhoneSession:
             )
         return pkg
 
-    def _capture_screen_sync(self, include_image: bool = True, max_refs: int = 80) -> dict[str, Any]:
+    def _capture_screen_sync(
+        self,
+        include_image: bool | None = True,
+        max_refs: int = 80,
+        skip_prechecks: bool = False,
+    ) -> dict[str, Any]:
         d = self._ensure_connected_sync()
-        self._ensure_awake_sync()
+        if not skip_prechecks:
+            self._ensure_awake_sync()
 
-        try:
-            info = d.info or {}
-            self._screen_w = int(info.get("displayWidth") or self._screen_w)
-            self._screen_h = int(info.get("displayHeight") or self._screen_h)
-        except Exception:
-            pass
+        if not self._screen_size_known:
+            try:
+                info = d.info or {}
+                self._screen_w = int(info.get("displayWidth") or self._screen_w)
+                self._screen_h = int(info.get("displayHeight") or self._screen_h)
+                self._screen_size_known = True
+            except Exception:
+                pass
 
         pkg, act = self._current_app_sync()
         blocked_fg = is_package_blocked(pkg)
 
-        xml_text = ""
-        try:
-            xml_text = d.dump_hierarchy(compressed=False)
-        except Exception as exc:
-            log.warning("u2 dump_hierarchy failed, retrying once: %s", exc)
+        def fetch_xml() -> str:
             try:
-                self._device = None
-                d = self._ensure_connected_sync()
-                xml_text = d.dump_hierarchy(compressed=False)
-            except Exception as exc2:
-                log.warning("hierarchy unavailable: %s", exc2)
+                return d.dump_hierarchy(compressed=True)
+            except Exception as exc:
+                log.warning("u2 dump_hierarchy failed, retrying once: %s", exc)
+                try:
+                    self._invalidate_cache()
+                    d2 = self._ensure_connected_sync(force=True)
+                    return d2.dump_hierarchy(compressed=True)
+                except Exception as exc2:
+                    log.warning("hierarchy unavailable: %s", exc2)
+                    return ""
+
+        jpeg_bytes: bytes | None = None
+        if include_image is True and not blocked_fg:
+            # Capture XML hierarchy and screenshot in parallel (~2x faster over Wi-Fi ADB).
+            fut_xml = self._pool.submit(fetch_xml)
+            fut_img = self._pool.submit(self._screenshot_jpeg_sync, d)
+            xml_text = fut_xml.result()
+            jpeg_bytes = fut_img.result()
+        else:
+            xml_text = fetch_xml()
 
         elements, readable = parse_hierarchy_xml(
             xml_text, screen_w=self._screen_w, screen_h=self._screen_h, max_refs=max(10, min(max_refs, 120))
         )
         self._refs = {el.ref: el for el in elements}
+        self._last_verified_ok = time.monotonic()
+
+        # Smart auto-image fallback: if caller didn't explicitly disable image and the
+        # accessibility tree is sparse (e.g. game/canvas/image viewer), attach screenshot automatically.
+        auto_attached = False
+        if include_image is None and not blocked_fg and len(elements) < 3 and len(readable) < 3:
+            jpeg_bytes = self._screenshot_jpeg_sync(d)
+            auto_attached = jpeg_bytes is not None
 
         alias = REVERSE_APP_ALIASES.get(pkg, "")
         app_disp = f"{alias} ({pkg})" if alias else (pkg or "unknown")
@@ -643,24 +816,26 @@ class PhoneSession:
             lines.append("⚠️ 当前处于受保护敏感应用，已隐藏截图并禁止点击/输入；请用 phone_key(home/back) 退出。")
         else:
             if elements:
-                lines.append("\n可交互元素（用 phone_tap(ref=...) 点击）:")
+                lines.append("\n可交互元素（用 phone_tap(ref=...) 或 phone_tap(text=...) 点击）:")
                 for el in elements:
                     tag = f"[{el.ref}] ({el.kind}) {el.label} @({el.cx},{el.cy})"
                     lines.append("  " + tag)
             if readable:
                 lines.append("\n页面文字:")
                 lines.append("  " + " | ".join(readable))
+            if jpeg_bytes is None and include_image is not False:
+                lines.append("\n（提示：已省去截屏以提速；如需查看画面或截屏发群，可传 include_image=true 或调用 phone_screen）")
+            elif auto_attached:
+                lines.append("\n（检测到页面控件较少，已自动附带截屏）")
 
         content: list[dict[str, Any]] = [{"type": "text", "text": "\n".join(lines)}]
 
-        if include_image and not blocked_fg:
-            jpeg_bytes = self._screenshot_jpeg_sync(d)
-            if jpeg_bytes:
-                content.append({
-                    "type": "image",
-                    "data": base64.b64encode(jpeg_bytes).decode("ascii"),
-                    "mimeType": "image/jpeg",
-                })
+        if jpeg_bytes and not blocked_fg:
+            content.append({
+                "type": "image",
+                "data": base64.b64encode(jpeg_bytes).decode("ascii"),
+                "mimeType": "image/jpeg",
+            })
         return {"content": content}
 
     def _screenshot_jpeg_sync(self, d: Any) -> bytes | None:
@@ -690,19 +865,50 @@ class PhoneSession:
             x = max(0, min(self._screen_w - 1, int(args["x"])))
             y = max(0, min(self._screen_h - 1, int(args["y"])))
             return x, y
-        raise RuntimeError("请提供控件编号 ref 或坐标 (x, y)。")
+        raise RuntimeError("请提供控件编号 ref、按钮文字 text/contains，或坐标 (x, y)。")
+
+    def _tap_by_text_sync(self, d: Any, exact: str, contains: str, long_press: bool, timeout_ms: int) -> None:
+        deadline = time.monotonic() + max(0.3, min(10.0, timeout_ms / 1000.0))
+        while True:
+            selectors = (
+                [d(text=exact), d(description=exact)]
+                if exact
+                else [d(textContains=contains), d(descriptionContains=contains)]
+            )
+            for sel in selectors:
+                try:
+                    if sel.exists:
+                        if long_press:
+                            sel.long_click(duration=0.8)
+                        else:
+                            sel.click()
+                        return
+                except Exception:
+                    pass
+            if time.monotonic() >= deadline:
+                target = exact or contains
+                raise RuntimeError(f"在 {timeout_ms}ms 内未找到包含文字 {target!r} 的控件。")
+            time.sleep(0.18)
 
     def _do_tap_sync(self, args: dict[str, Any]) -> None:
         d = self._ensure_connected_sync()
         self._ensure_awake_sync()
         self._guard_foreground_sync()
-        x, y = self._resolve_xy(args)
         long_press = bool(args.get("long_press", False))
+        exact = str(args.get("text") or "").strip()
+        contains = str(args.get("contains") or "").strip()
+        if exact or contains:
+            timeout_ms = int(args.get("timeout_ms") or 2500)
+            self._tap_by_text_sync(d, exact, contains, long_press, timeout_ms)
+            self._last_verified_ok = time.monotonic()
+            return
+        x, y = self._resolve_xy(args)
         try:
             if long_press:
                 d.long_click(x, y, duration=0.8)
             else:
                 d.click(x, y)
+            self._last_verified_ok = time.monotonic()
         except Exception:
             if long_press:
                 self._run_adb(["shell", "input", "swipe", str(x), str(y), str(x), str(y), "800"], timeout=6)
@@ -827,8 +1033,12 @@ class PhoneSession:
             if action == "open":
                 self._ensure_awake_sync()
                 d.app_start(pkg, stop=False)
-                time.sleep(1.2)
-                return self._capture_screen_sync(include_image=bool(args.get("include_image", True)))
+                time.sleep(0.8)
+                inc = args.get("include_image")
+                return self._capture_screen_sync(
+                    include_image=None if inc is None else bool(inc),
+                    skip_prechecks=True,
+                )
             d.app_stop(pkg)
             return {"content": [{"type": "text", "text": f"已关闭应用 {pkg}。"}]}
 
@@ -847,6 +1057,105 @@ class PhoneSession:
             lines.append(f"- [{alias}] {it['title']}: {it['text']}")
         return {"content": [{"type": "text", "text": "\n".join(lines)}]}
 
+    def _scan_android_media_sync(self, remote_path: str) -> None:
+        # Android 11–16 MediaProvider scan_file + legacy MEDIA_SCANNER_SCAN_FILE broadcast
+        self._run_adb(
+            ["shell", "content", "call", "--uri", "content://media", "--method", "scan_file", "--arg", remote_path],
+            timeout=6,
+        )
+        self._run_adb(
+            ["shell", "am", "broadcast", "-a", "android.intent.action.MEDIA_SCANNER_SCAN_FILE", "-d", f"file://{remote_path}"],
+            timeout=6,
+        )
+
+    def _do_file_sync(self, args: dict[str, Any]) -> dict[str, Any]:
+        self._ensure_connected_sync()
+        action = str(args.get("action") or "").strip().lower()
+
+        if action == "push":
+            local_raw = str(args.get("local_path") or "").strip()
+            local_path, disp_local = resolve_local_file(
+                local_raw, for_write=False, home_dir=self._home_dir, assets_dir=self._assets_dir
+            )
+            if not local_path.is_file():
+                raise RuntimeError(f"本地文件不存在: {disp_local}")
+            size = local_path.stat().st_size
+            if size > MAX_TRANSFER_BYTES:
+                raise RuntimeError(f"文件过大（{size // (1024 * 1024)}MB），超过单次传输上限 {MAX_TRANSFER_BYTES // (1024 * 1024)}MB。")
+            remote_raw = str(args.get("remote_path") or "").strip()
+            if remote_raw:
+                remote_path = normalize_android_path(remote_raw)
+                if remote_raw.endswith("/"):
+                    remote_path = posixpath.join(remote_path, local_path.name)
+            else:
+                remote_path = default_android_dest(local_path.name)
+            remote_dir = posixpath.dirname(remote_path)
+            self._run_adb(["shell", "mkdir", "-p", shlex.quote(remote_dir)], timeout=6)
+            proc = self._run_adb(["push", str(local_path), remote_path], timeout=90)
+            if proc.returncode != 0:
+                raise RuntimeError(f"adb push 失败: {(proc.stderr or proc.stdout).strip()}")
+            ext = local_path.suffix.lower()
+            scanned = False
+            if ext in IMAGE_EXTS or ext in VIDEO_EXTS or ext in AUDIO_EXTS:
+                self._scan_android_media_sync(remote_path)
+                scanned = True
+            note = "（已刷新手机媒体库，相册/App 选图可直接看到）" if scanned else ""
+            return {
+                "content": [{
+                    "type": "text",
+                    "text": f"已将 {disp_local}（{size} 字节）传到手机：{remote_path} {note}".strip(),
+                }]
+            }
+
+        if action == "pull":
+            remote_path = normalize_android_path(str(args.get("remote_path") or ""))
+            # Check remote file exists and size within limit
+            st = self._run_adb(["shell", f"stat -c '%s' {shlex.quote(remote_path)}"], timeout=6)
+            if st.returncode != 0 or not st.stdout.strip().isdigit():
+                raise RuntimeError(f"手机上未找到文件: {remote_path}")
+            size = int(st.stdout.strip())
+            if size > MAX_TRANSFER_BYTES:
+                raise RuntimeError(f"手机文件过大（{size // (1024 * 1024)}MB），超过上限。")
+            local_raw = str(args.get("local_path") or "").strip()
+            if not local_raw:
+                local_raw = f"~/phone_files/{posixpath.basename(remote_path)}"
+            local_path, disp_local = resolve_local_file(
+                local_raw, for_write=True, home_dir=self._home_dir, assets_dir=self._assets_dir
+            )
+            local_path.parent.mkdir(parents=True, exist_ok=True)
+            proc = self._run_adb(["pull", remote_path, str(local_path)], timeout=90)
+            if proc.returncode != 0:
+                raise RuntimeError(f"adb pull 失败: {(proc.stderr or proc.stdout).strip()}")
+            return {
+                "content": [{
+                    "type": "text",
+                    "text": f"已从手机拉取 {remote_path}（{size} 字节）到家目录：{disp_local}（可直接用 read_image / read_document / send_message 使用）",
+                }]
+            }
+
+        if action == "list":
+            remote_dir = normalize_android_path(str(args.get("remote_path") or "/sdcard/Pictures/Albedo"))
+            limit = max(1, min(50, int(args.get("limit") or 30)))
+            cmd = f"ls -ltA -- {shlex.quote(remote_dir)} 2>&1 | head -n {limit + 1}"
+            proc = self._run_adb(["shell", cmd], timeout=8)
+            out = proc.stdout.strip()
+            if not out or "No such file" in out:
+                return {"content": [{"type": "text", "text": f"目录 {remote_dir} 为空或不存在。"}]}
+            return {"content": [{"type": "text", "text": f"手机目录 {remote_dir}（按时间倒序）：\n{out}"}]}
+
+        if action == "delete":
+            remote_path = normalize_android_path(str(args.get("remote_path") or ""))
+            if not is_albedo_managed_android_path(remote_path):
+                raise RuntimeError(
+                    "为防止误删个人文件，仅允许删除 Albedo 专属目录（/sdcard/{Pictures,Movies,Music,Download}/Albedo/）下的文件。"
+                )
+            proc = self._run_adb(["shell", f"rm -f -- {shlex.quote(remote_path)}"], timeout=6)
+            if proc.returncode != 0:
+                raise RuntimeError(f"删除失败: {(proc.stderr or proc.stdout).strip()}")
+            return {"content": [{"type": "text", "text": f"已删除手机文件：{remote_path}"}]}
+
+        raise RuntimeError(f"不支持的 file action: {action}（可选: push / pull / list / delete）")
+
     def _call_tool_sync(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         self._last_activity = time.monotonic()
 
@@ -857,30 +1166,36 @@ class PhoneSession:
             )
         if name == "tap":
             self._do_tap_sync(args)
-            wait_ms = max(0, min(5000, int(args.get("wait_ms") if args.get("wait_ms") is not None else 900)))
+            wait_ms = max(0, min(5000, int(args.get("wait_ms") if args.get("wait_ms") is not None else 350)))
             if wait_ms > 0:
                 time.sleep(wait_ms / 1000.0)
-            return self._capture_screen_sync(include_image=bool(args.get("include_image", True)))
+            inc = args.get("include_image")
+            return self._capture_screen_sync(include_image=None if inc is None else bool(inc), skip_prechecks=True)
         if name == "swipe":
             self._do_swipe_sync(args)
-            wait_ms = max(0, min(4000, int(args.get("wait_ms") if args.get("wait_ms") is not None else 700)))
+            wait_ms = max(0, min(4000, int(args.get("wait_ms") if args.get("wait_ms") is not None else 350)))
             if wait_ms > 0:
                 time.sleep(wait_ms / 1000.0)
-            return self._capture_screen_sync(include_image=bool(args.get("include_image", True)))
+            inc = args.get("include_image")
+            return self._capture_screen_sync(include_image=None if inc is None else bool(inc), skip_prechecks=True)
         if name == "type":
             self._do_type_sync(args)
-            time.sleep(0.5)
-            return self._capture_screen_sync(include_image=bool(args.get("include_image", True)))
+            time.sleep(0.25)
+            inc = args.get("include_image")
+            return self._capture_screen_sync(include_image=None if inc is None else bool(inc), skip_prechecks=True)
         if name == "key":
             msg = self._do_key_sync(args)
             if str(args.get("name") or "").strip().lower() == "sleep":
                 return {"content": [{"type": "text", "text": msg}]}
-            time.sleep(0.5)
-            return self._capture_screen_sync(include_image=bool(args.get("include_image", False)))
+            time.sleep(0.3)
+            inc = args.get("include_image")
+            return self._capture_screen_sync(include_image=False if inc is None else bool(inc), skip_prechecks=True)
         if name == "app":
             return self._do_app_sync(args)
         if name == "notifications":
             return self._do_notifications_sync(args)
+        if name == "file":
+            return self._do_file_sync(args)
         if name == "batch":
             actions = args.get("actions")
             if not isinstance(actions, list) or not actions:
@@ -892,7 +1207,8 @@ class PhoneSession:
                 act = str(step.get("action") or "").strip().lower()
                 if act == "tap":
                     self._do_tap_sync(step)
-                    step_log.append(f"#{idx} tap")
+                    lbl = step.get("text") or step.get("contains") or step.get("ref") or "xy"
+                    step_log.append(f"#{idx} tap({lbl})")
                 elif act == "swipe":
                     self._do_swipe_sync(step)
                     step_log.append(f"#{idx} swipe({step.get('direction', 'xy')})")
@@ -903,14 +1219,15 @@ class PhoneSession:
                     self._do_key_sync(step)
                     step_log.append(f"#{idx} key({step.get('name', '')})")
                 elif act == "wait":
-                    ms = max(50, min(5000, int(step.get("ms") or 600)))
+                    ms = max(50, min(5000, int(step.get("ms") or 400)))
                     time.sleep(ms / 1000.0)
                     step_log.append(f"#{idx} wait({ms}ms)")
                 else:
                     raise RuntimeError(f"batch 第 {idx} 步不支持的 action: {act}")
                 if act != "wait":
-                    time.sleep(0.35)
-            res = self._capture_screen_sync(include_image=bool(args.get("include_image", True)))
+                    time.sleep(0.15)
+            inc = args.get("include_image")
+            res = self._capture_screen_sync(include_image=None if inc is None else bool(inc), skip_prechecks=True)
             prefix = f"已完成 {len(step_log)} 步操作（{' -> '.join(step_log)}）。\n\n"
             if res.get("content") and res["content"][0].get("type") == "text":
                 res["content"][0]["text"] = prefix + res["content"][0]["text"]
@@ -971,22 +1288,25 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "tap",
-        "description": "点击或长按手机屏幕上的控件（优先用 screen 返回的 ref，如 e5；也支持坐标 x, y），操作后自动返回最新画面",
+        "description": "点击或长按手机控件（支持 ref 编号、按钮文字 text / contains 动态等待匹配，或坐标 x, y）。为提速默认只返回轻量控件树；需要看图或截屏发群时再传 include_image=true",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "ref": {"type": "string", "description": "控件编号，如 e5"},
+                "text": {"type": "string", "description": "按精确文字或无障碍描述查找并点击（支持等待新页面按钮出现）"},
+                "contains": {"type": "string", "description": "按包含的部分文字查找并点击"},
+                "timeout_ms": {"type": "integer", "description": "使用 text/contains 时的最大等待毫秒数（默认 2500）"},
                 "x": {"type": "integer", "description": "可选：屏幕绝对横坐标"},
                 "y": {"type": "integer", "description": "可选：屏幕绝对纵坐标"},
                 "long_press": {"type": "boolean", "description": "是否长按（默认 false）"},
-                "wait_ms": {"type": "integer", "description": "点击后等待毫秒数（默认 900）"},
-                "include_image": {"type": "boolean", "description": "是否附带操作后截屏（默认 true）"},
+                "wait_ms": {"type": "integer", "description": "点击后等待毫秒数（默认 350）"},
+                "include_image": {"type": "boolean", "description": "是否附带截屏（默认按需：文字控件充足时省去截屏以提速，传 true 强制带图）"},
             },
         },
     },
     {
         "name": "swipe",
-        "description": "在手机屏幕上滑动（刷信息流、翻短视频、下拉刷新等），完成后返回最新画面",
+        "description": "在手机屏幕上滑动（刷信息流、翻短视频、下拉刷新等），完成后返回最新控件树（需要看封面图时传 include_image=true）",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -997,8 +1317,8 @@ TOOLS: list[dict[str, Any]] = [
                 "y1": {"type": "integer"},
                 "x2": {"type": "integer"},
                 "y2": {"type": "integer"},
-                "wait_ms": {"type": "integer", "description": "滑动后等待毫秒数（默认 700）"},
-                "include_image": {"type": "boolean", "description": "是否附带截屏（默认 true）"},
+                "wait_ms": {"type": "integer", "description": "滑动后等待毫秒数（默认 350）"},
+                "include_image": {"type": "boolean", "description": "是否附带截屏（默认 false；刷图文/视频需要看画面时传 true）"},
             },
         },
     },
@@ -1012,7 +1332,7 @@ TOOLS: list[dict[str, Any]] = [
                 "ref": {"type": "string", "description": "可选：先点击聚焦的输入框编号，如 e3"},
                 "clear": {"type": "boolean", "description": "输入前是否清空原内容（默认 false）"},
                 "enter": {"type": "boolean", "description": "输入后是否按回车提交（默认 false）"},
-                "include_image": {"type": "boolean", "description": "是否附带截屏（默认 true）"},
+                "include_image": {"type": "boolean", "description": "是否附带截屏（默认 false）"},
             },
             "required": ["text"],
         },
@@ -1035,20 +1355,20 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "app",
-        "description": "查看已安装应用、打开/关闭指定应用，或查看当前前台应用（支持 B站/小红书/微博/知乎 等中文名或包名）",
+        "description": "查看已安装应用、打开/关闭指定应用，或查看当前前台应用（支持 B站/小红书/微博/知乎/应用商店 等中文名或包名）",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "action": {"type": "string", "enum": ["list", "open", "stop", "current"], "description": "操作类型"},
                 "query": {"type": "string", "description": "open / stop 时的应用名或包名"},
-                "include_image": {"type": "boolean", "description": "open 后是否附带截屏（默认 true）"},
+                "include_image": {"type": "boolean", "description": "open 后是否附带截屏（默认按需）"},
             },
             "required": ["action"],
         },
     },
     {
         "name": "batch",
-        "description": "多步操作链：一次按顺序执行多个手机操作（最多 15 步，如点搜索框 -> 输入词 -> 回车 -> 等待），结束时统一返回最新画面与截屏，大幅省步数",
+        "description": "多步操作链：一次按顺序执行最多 15 步手机操作，支持按文字(text/contains)动态点弹窗或下一题（如 tap(ref='e3') -> tap(text='确定') -> tap(text='下一题')），极大提速并省步数",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1059,13 +1379,15 @@ TOOLS: list[dict[str, Any]] = [
                         "properties": {
                             "action": {"type": "string", "enum": ["tap", "swipe", "type", "key", "wait"]},
                             "ref": {"type": "string"},
+                            "text": {"type": "string", "description": "tap 时为目标按钮精确文字；type 时为要输入的文本"},
+                            "contains": {"type": "string", "description": "tap 时按包含文字匹配按钮"},
+                            "timeout_ms": {"type": "integer"},
                             "x": {"type": "integer"},
                             "y": {"type": "integer"},
                             "long_press": {"type": "boolean"},
                             "direction": {"type": "string", "enum": ["up", "down", "left", "right"]},
                             "distance": {"type": "number"},
                             "duration_ms": {"type": "integer"},
-                            "text": {"type": "string"},
                             "clear": {"type": "boolean"},
                             "enter": {"type": "boolean"},
                             "name": {"type": "string"},
@@ -1074,7 +1396,7 @@ TOOLS: list[dict[str, Any]] = [
                         "required": ["action"],
                     },
                 },
-                "include_image": {"type": "boolean", "description": "最后是否附带截屏（默认 true）"},
+                "include_image": {"type": "boolean", "description": "最后是否附带截屏（默认按需；需看结果图时传 true）"},
             },
             "required": ["actions"],
         },
@@ -1087,6 +1409,20 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "limit": {"type": "integer", "description": "最多返回条数（默认 15）"},
             },
+        },
+    },
+    {
+        "name": "file",
+        "description": "在你的家目录 (~/) 与手机 /sdcard/ 之间双向传文件、列目录或清理专属目录文件。push 图片/音视频会自动刷新手机相册媒体库（换头像/发动态直接 1 秒传图，无需搭 HTTP 服务）；pull 拉回的文件保存在 ~/phone_files/ 可直接 read_image 或 send_message 发群",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["push", "pull", "list", "delete"], "description": "操作类型：push(家目录->手机) / pull(手机->家目录) / list(列手机目录) / delete(删 Albedo 专属目录文件)"},
+                "local_path": {"type": "string", "description": "push 时的本地源文件（支持 ~/... 或 assets/portraits/...）；pull 时的本地目标路径（留空默认 ~/phone_files/<文件名>）"},
+                "remote_path": {"type": "string", "description": "手机端 /sdcard/... 路径（push 留空按类型自动放到 /sdcard/Pictures|Movies|Music|Download/Albedo/；list 留空默认 /sdcard/Pictures/Albedo）"},
+                "limit": {"type": "integer", "description": "list 时最多列出条数（默认 30）"},
+            },
+            "required": ["action"],
         },
     },
 ]
