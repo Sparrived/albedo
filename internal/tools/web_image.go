@@ -286,7 +286,7 @@ func (t *managePortraitsTool) Definition() llm.ToolDefinition {
 		Type: "function",
 		Function: llm.ToolFunction{
 			Name:        "manage_portraits",
-			Description: "查看或登记人物立绘参考图（存放在 assets/portraits/）。画图时 generate_image 填 characters 即可自动带参考图保持人物长相一致。",
+			Description: "查看或保存人物立绘参考图（存放在 assets/portraits/）。聊天里看到有人发了人物设图/三视图/立绘参考图，可直接顺手 register 存下来，画图时 generate_image 填 characters 就会自动带参考图保持长相一致。",
 			Parameters: schema(map[string]any{
 				"action":    map[string]any{"type": "string", "enum": []string{"list", "register"}, "description": "list 查看已有立绘库；register 把一张本地图片登记为某人物的参考立绘"},
 				"character": map[string]any{"type": "string", "description": "register 时的人物名（如 月白、临雀、某群友昵称）"},
