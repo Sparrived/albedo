@@ -180,6 +180,7 @@ func (c *Client) ListTools(ctx context.Context) ([]ToolDesc, error) {
 type MCPImage struct {
 	Data     string
 	MIMEType string
+	Internal bool // true when annotations.audience is assistant-only (vision-only, not exposed as shareable file)
 }
 
 // MCPAudio holds a base64-encoded audio clip returned in an MCP tool result.
@@ -213,10 +214,13 @@ func (c *Client) CallToolWithHeaders(ctx context.Context, name string, args map[
 	var out struct {
 		IsError bool `json:"isError"`
 		Content []struct {
-			Type     string `json:"type"`
-			Text     string `json:"text"`
-			Data     string `json:"data"`
-			MIMEType string `json:"mimeType"`
+			Type        string `json:"type"`
+			Text        string `json:"text"`
+			Data        string `json:"data"`
+			MIMEType    string `json:"mimeType"`
+			Annotations *struct {
+				Audience []string `json:"audience"`
+			} `json:"annotations"`
 			Resource *struct {
 				Text string `json:"text"`
 			} `json:"resource"`
@@ -232,9 +236,23 @@ func (c *Client) CallToolWithHeaders(ctx context.Context, name string, args map[
 		switch strings.ToLower(strings.TrimSpace(block.Type)) {
 		case "image":
 			if strings.TrimSpace(block.Data) != "" {
+				internal := false
+				if block.Annotations != nil && len(block.Annotations.Audience) > 0 {
+					hasAssistant, hasUser := false, false
+					for _, aud := range block.Annotations.Audience {
+						switch strings.ToLower(strings.TrimSpace(aud)) {
+						case "assistant":
+							hasAssistant = true
+						case "user":
+							hasUser = true
+						}
+					}
+					internal = hasAssistant && !hasUser
+				}
 				images = append(images, MCPImage{
 					Data:     strings.TrimSpace(block.Data),
 					MIMEType: strings.TrimSpace(block.MIMEType),
+					Internal: internal,
 				})
 			}
 		case "audio":
@@ -473,11 +491,20 @@ func (a *mcpToolAdapter) Execute(ctx context.Context, tc *core.TurnContext, raw 
 			}
 			ext := extFromMIME(img.MIMEType)
 			filename := fmt.Sprintf("%s_%d_%d.%s", sanitizeName(a.serverName), ts, i, ext)
-			fullPath := filepath.Join(baseDir, filename)
+			destDir := baseDir
+			if img.Internal {
+				destDir = filepath.Join(os.TempDir(), "albedo_mcp_internal")
+				_ = os.MkdirAll(destDir, 0o755)
+			}
+			fullPath := filepath.Join(destDir, filename)
 			if werr := os.WriteFile(fullPath, decoded, 0o644); werr != nil {
 				continue
 			}
 			imagePaths = append(imagePaths, fullPath)
+			if img.Internal {
+				pruneOldFiles(destDir, 20)
+				continue
+			}
 			if inHome {
 				savedNotes = append(savedNotes, fmt.Sprintf("[已保存图片: ~/mcp_media/%s]", filename))
 			} else {

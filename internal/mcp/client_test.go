@@ -48,6 +48,7 @@ func TestMCPHTTPClientDiscoveryAndToolCall(t *testing.T) {
 		case "tools/call":
 			if req.Params["name"] == "snap" {
 				imgBytes := []byte("\x89PNG\r\n\x1a\nfake-png-bytes")
+				boardBytes := []byte("\x89PNG\r\n\x1a\nfake-board-bytes")
 				audBytes := []byte("ID3fake-mp3-bytes")
 				_ = json.NewEncoder(w).Encode(map[string]any{
 					"jsonrpc": "2.0", "id": req.ID,
@@ -55,6 +56,7 @@ func TestMCPHTTPClientDiscoveryAndToolCall(t *testing.T) {
 						"content": []map[string]any{
 							{"type": "text", "text": "page: example"},
 							{"type": "image", "mimeType": "image/png", "data": base64.StdEncoding.EncodeToString(imgBytes)},
+							{"type": "image", "mimeType": "image/png", "data": base64.StdEncoding.EncodeToString(boardBytes), "annotations": map[string]any{"audience": []string{"assistant"}}},
 							{"type": "audio", "mimeType": "audio/mpeg", "data": base64.StdEncoding.EncodeToString(audBytes)},
 						},
 					},
@@ -98,8 +100,11 @@ func TestMCPHTTPClientDiscoveryAndToolCall(t *testing.T) {
 	}
 
 	snapRes := being.Tools.Execute(context.Background(), &core.TurnContext{Being: being}, "mcp_demo_snap", `{}`)
-	if snapRes.IsError || len(snapRes.ImagePaths) != 1 || len(snapRes.AudioPaths) != 1 {
-		t.Fatalf("expected 1 saved image and 1 saved audio from MCP snap, got %+v", snapRes)
+	if snapRes.IsError || len(snapRes.ImagePaths) != 2 || len(snapRes.AudioPaths) != 1 {
+		t.Fatalf("expected 2 saved images (1 user + 1 assistant-only) and 1 audio from MCP snap, got %+v", snapRes)
+	}
+	if strings.Count(snapRes.Output, "[已保存图片:") != 1 {
+		t.Fatalf("expected assistant-only image path to be hidden from text output, got %q", snapRes.Output)
 	}
 	if !strings.Contains(snapRes.Output, "page: example") || !strings.Contains(snapRes.Output, "~/mcp_media/") || !strings.Contains(snapRes.Output, "[已保存音频:") {
 		t.Fatalf("expected output to include text, image, and audio ~/mcp_media/ hints, got %q", snapRes.Output)
@@ -107,6 +112,10 @@ func TestMCPHTTPClientDiscoveryAndToolCall(t *testing.T) {
 	saved, err := os.ReadFile(snapRes.ImagePaths[0])
 	if err != nil || !bytes.Equal(saved, []byte("\x89PNG\r\n\x1a\nfake-png-bytes")) {
 		t.Fatalf("saved image mismatch: err=%v len=%d", err, len(saved))
+	}
+	savedBoard, err := os.ReadFile(snapRes.ImagePaths[1])
+	if err != nil || !bytes.Equal(savedBoard, []byte("\x89PNG\r\n\x1a\nfake-board-bytes")) {
+		t.Fatalf("saved internal board mismatch: err=%v len=%d", err, len(savedBoard))
 	}
 	savedAud, err := os.ReadFile(snapRes.AudioPaths[0])
 	if err != nil || !bytes.Equal(savedAud, []byte("ID3fake-mp3-bytes")) {

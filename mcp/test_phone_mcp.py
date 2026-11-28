@@ -224,6 +224,52 @@ class TestPhoneMCPHelpers(unittest.TestCase):
         self.assertIsNotNone(m)
         self.assertEqual((m.group(1), m.group(2)), ("tv.danmaku.bili", ".ui.answer.AnswerActivity"))
 
+    def test_detect_video_player_crop_and_watch_snapshot(self):
+        import tempfile
+        from pathlib import Path
+
+        # Synthetic portrait Bilibili-like frames: top ~28% actively changes, bottom 72% static comments
+        portrait_embedded = []
+        for i in range(6):
+            im = Image.new("RGB", (486, 1080), color=(240, 240, 240))
+            draw = pm.ImageDraw.Draw(im)
+            # Moving video player in y=[80, 353] (16:9 box inside portrait phone)
+            draw.rectangle([0, 80, 486, 353], fill=(20 + i * 35, 60 + i * 25, 190 - i * 20))
+            draw.rectangle([40 + i * 50, 120, 160 + i * 50, 300], fill=(250, 210 - i * 20, 40))
+            portrait_embedded.append((i * 2.0, im))
+
+        box = pm.detect_video_player_crop(portrait_embedded)
+        self.assertIsNotNone(box)
+        l, t, r, b = box
+        self.assertEqual((l, r), (0, 486))
+        self.assertLessEqual(abs(t - 80), 20)
+        self.assertLessEqual(abs(b - 353), 20)
+        cropped = [(ts, im.crop(box)) for ts, im in portrait_embedded]
+        _, cols, rows = pm.build_storyboard_jpeg(cropped)
+        self.assertGreater(cropped[0][1].width, cropped[0][1].height)
+
+        # Fullscreen vertical video (Douyin-like: whole screen changing) -> must NOT crop
+        fullscreen_vert = [
+            (i * 2.0, Image.new("RGB", (486, 1080), color=(30 * i, 180 - 20 * i, 90 + 15 * i)))
+            for i in range(6)
+        ]
+        self.assertIsNone(pm.detect_video_player_crop(fullscreen_vert))
+
+        # Landscape video -> must NOT crop
+        landscape = [
+            (i * 2.0, Image.new("RGB", (1080, 486), color=(30 * i, 100, 200)))
+            for i in range(6)
+        ]
+        self.assertIsNone(pm.detect_video_player_crop(landscape))
+
+        # Single-frame share snapshot saved cleanly under ~/phone_files/
+        with tempfile.TemporaryDirectory() as tmp:
+            rel = pm.save_watch_snapshot(cropped[2][1], home_dir=tmp)
+            self.assertIsNotNone(rel)
+            self.assertTrue(rel.startswith("~/phone_files/watch_snap_"))
+            saved = Path(tmp) / rel[2:]
+            self.assertTrue(saved.is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

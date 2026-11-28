@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import Any
 
 import uvicorn
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFont
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -456,8 +456,10 @@ def compress_screenshot_jpeg(img: Image.Image, max_width: int = IMAGE_MAX_WIDTH,
 
 
 def pick_storyboard_grid(num_frames: int, is_portrait: bool) -> tuple[int, int]:
-    """Choose (cols, rows) for a crisp contact sheet (default 3x4 portrait / 4x3 landscape)."""
+    """Choose (cols, rows) for a crisp contact sheet (default 3x4 portrait / 4x3 landscape, 4x4 for 13~16)."""
     n = max(1, num_frames)
+    if n >= 13:
+        return (4, 4)
     if n >= 10:
         return (3, 4) if is_portrait else (4, 3)
     if n >= 7:
@@ -467,6 +469,106 @@ def pick_storyboard_grid(num_frames: int, is_portrait: bool) -> tuple[int, int]:
     if n >= 3:
         return (2, 2)
     return (n, 1)
+
+
+def detect_video_player_crop(
+    frames: list[tuple[float, Image.Image]],
+) -> tuple[int, int, int, int] | None:
+    """Detect an embedded non-fullscreen video player inside portrait phone frames via motion energy.
+
+    Returns (left, top, right, bottom) to auto-zoom into the active player area (dropping static
+    comment/recommendation feeds below it), or None if the video is already landscape or fullscreen.
+    """
+    if len(frames) < 3:
+        return None
+    w, h = frames[0][1].size
+    if w <= 0 or h <= int(w * 1.2):
+        return None
+
+    w_s = 120
+    h_s = max(16, int(round(h * (w_s / w))))
+    grays = [im.convert("L").resize((w_s, h_s), Image.Resampling.BILINEAR) for _, im in frames]
+
+    row_energy = [0.0] * h_s
+    pairs = len(grays) - 1
+    for i in range(pairs):
+        diff = ImageChops.difference(grays[i], grays[i + 1])
+        # BOX downscale to (1, h_s) computes exact horizontal row means in C.
+        col = list(diff.resize((1, h_s), Image.Resampling.BOX).getdata())
+        for y, v in enumerate(col):
+            row_energy[y] += float(v)
+    row_energy = [v / pairs for v in row_energy]
+
+    # 3-row smoothing to suppress single-line UI jitter.
+    smooth = [0.0] * h_s
+    for y in range(h_s):
+        lo = max(0, y - 1)
+        hi = min(h_s, y + 2)
+        smooth[y] = sum(row_energy[lo:hi]) / (hi - lo)
+
+    peak = max(smooth)
+    if peak < 5.0:
+        return None
+    thresh = max(3.5, peak * 0.12)
+
+    # Merge contiguous active bands across tiny dark/letterbox gaps.
+    max_gap = max(4, int(h_s * 0.025))
+    bands: list[tuple[int, int]] = []
+    cur_start: int | None = None
+    cur_end = -1
+    for y, val in enumerate(smooth):
+        if val >= thresh:
+            if cur_start is None:
+                cur_start = y
+                cur_end = y
+            elif y - cur_end <= max_gap:
+                cur_end = y
+            else:
+                bands.append((cur_start, cur_end))
+                cur_start = y
+                cur_end = y
+    if cur_start is not None:
+        bands.append((cur_start, cur_end))
+
+    # Ignore tiny isolated status-bar clock ticks in the top 5%.
+    valid_bands = [(a, b) for a, b in bands if not (b < int(h_s * 0.06) and (b - a + 1) < int(h_s * 0.05))]
+    if not valid_bands:
+        return None
+
+    top_s, bot_s = max(valid_bands, key=lambda ab: ab[1] - ab[0])
+    band_h = bot_s - top_s + 1
+    if not (0.14 * h_s <= band_h <= 0.62 * h_s):
+        return None
+
+    orig_top = max(0, int(top_s * h / h_s) - 2)
+    orig_bot = min(h, int((bot_s + 1) * h / h_s) + 2)
+    crop_h = orig_bot - orig_top
+    if crop_h <= 0:
+        return None
+    ar = w / crop_h
+    if not (0.7 <= ar <= 2.8):
+        return None
+    return (0, orig_top, w, orig_bot)
+
+
+def save_watch_snapshot(img: Image.Image, home_dir: str = HOME_DIR) -> str | None:
+    """Save one clean single-frame JPEG under ~/phone_files/ for sharing, pruning old snapshots."""
+    if not home_dir:
+        return None
+    out_dir = Path(home_dir) / "phone_files"
+    try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        fname = f"watch_snap_{int(time.time() * 1000)}.jpg"
+        data = compress_screenshot_jpeg(img, max_width=960, quality=84)
+        (out_dir / fname).write_bytes(data)
+        snaps = sorted(out_dir.glob("watch_snap_*.jpg"), key=lambda p: p.stat().st_mtime, reverse=True)
+        for old in snaps[20:]:
+            with contextlib.suppress(OSError):
+                old.unlink()
+        return f"~/phone_files/{fname}"
+    except OSError as exc:
+        log.warning("save_watch_snapshot failed: %s", exc)
+        return None
 
 
 def build_storyboard_jpeg(
@@ -1247,8 +1349,8 @@ class PhoneSession:
         self._ensure_awake_sync()
         pkg = self._guard_foreground_sync()
 
-        seconds = max(5, min(45, int(args.get("seconds") or 15)))
-        num_frames = max(4, min(12, int(args.get("frames") or 12)))
+        seconds = max(5, min(90, int(args.get("seconds") or 30)))
+        num_frames = max(4, min(16, int(args.get("frames") or 12)))
         include_audio = bool(args.get("include_audio", True))
         resume_before = bool(args.get("resume_before", True))
         pause_after = bool(args.get("pause_after", True))
@@ -1279,7 +1381,7 @@ class PhoneSession:
                     "--no-window",
                     "--no-playback",
                     "--video-source=display",
-                    "--max-size=720",
+                    "--max-size=1080",
                     "--max-fps=10",
                     "--video-bit-rate=2M",
                     f"--time-limit={seconds}",
@@ -1302,7 +1404,7 @@ class PhoneSession:
                         text=True,
                         encoding="utf-8",
                         errors="replace",
-                        timeout=seconds + 20,
+                        timeout=seconds + 25,
                         env=env,
                     )
                     if rec_path.is_file() and rec_path.stat().st_size > 4096:
@@ -1377,7 +1479,7 @@ class PhoneSession:
                     "-vframes", str(num_frames),
                     frame_pattern,
                 ],
-                capture_output=True, timeout=25,
+                capture_output=True, timeout=35,
             )
             extracted = sorted(tmp.glob("f_*.png"))
             if not extracted:
@@ -1387,6 +1489,13 @@ class PhoneSession:
                 with Image.open(fp) as im:
                     frame_imgs.append((ts, im.copy()))
 
+            crop_box = detect_video_player_crop(frame_imgs)
+            cropped_note = ""
+            if crop_box is not None:
+                frame_imgs = [(ts, im.crop(crop_box)) for ts, im in frame_imgs]
+                cropped_note = " | 已自动裁切放大播放画面"
+
+            snap_rel = save_watch_snapshot(frame_imgs[len(frame_imgs) // 2][1])
             jpeg_bytes, cols, rows = build_storyboard_jpeg(frame_imgs)
 
             audio_bytes: bytes | None = None
@@ -1399,7 +1508,7 @@ class PhoneSession:
                         "-vn", "-ac", "1", "-ar", "16000", "-b:a", "16k",
                         str(mp3_path),
                     ],
-                    capture_output=True, timeout=20,
+                    capture_output=True, timeout=30,
                 )
                 if ar.returncode == 0 and mp3_path.is_file() and mp3_path.stat().st_size > 1024:
                     audio_bytes = mp3_path.read_bytes()
@@ -1417,11 +1526,12 @@ class PhoneSession:
             if pause_after
             else "播放保持进行中。"
         )
+        snap_line = f"\n单帧清晰截图（发群分享用这张）: {snap_rel}" if snap_rel else ""
         text = (
             f"已连续观看手机画面 {duration:.1f} 秒（应用: {app_disp} | 采集: {capture_method} | "
-            f"故事板: {cols}x{rows} 共 {len(frame_imgs)} 帧，每格左上角标有 #序号 与时间点）。\n"
+            f"故事板: {cols}x{rows} 共 {len(frame_imgs)} 帧{cropped_note}，每格左上角标有 #序号 与时间点）。\n"
             f"声音：{audio_note}。\n"
-            f"状态：{pause_note}"
+            f"状态：{pause_note}{snap_line}"
         )
         content: list[dict[str, Any]] = [
             {"type": "text", "text": text},
@@ -1429,6 +1539,7 @@ class PhoneSession:
                 "type": "image",
                 "data": base64.b64encode(jpeg_bytes).decode("ascii"),
                 "mimeType": "image/jpeg",
+                "annotations": {"audience": ["assistant"]},
             },
         ]
         if audio_bytes:
@@ -1712,12 +1823,12 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "watch",
-        "description": "真正「看+听」手机正在播放的视频（B站/抖音/快手/小红书等）：默认录制前自动继续播放、录完自动暂停（防止思考期间漏看后续画面，连续调 phone_watch 即可无缝接看下一段！），生成 3x4（横屏 4x3）12 帧带时间戳故事板图，并附带原声音频直传给你亲眼看、亲耳听",
+        "description": "真正「看+听」手机正在播放的视频（B站/抖音/快手/小红书等）：默认连续观看 30 秒，录制前自动继续播放、录完自动暂停（连续调 watch 可无缝接看下一段），竖屏非全屏播放器会自动裁切放大播放画面；返回供你自己内部看的故事板图+同步原声，并另存一张干净的单帧截图方便发群分享",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "seconds": {"type": "integer", "description": "连续观看录制秒数，5~45（默认 15）"},
-                "frames": {"type": "integer", "description": "故事板抽帧数量，4~12（默认 12，即 3x4 / 4x3 十二宫格）"},
+                "seconds": {"type": "integer", "description": "连续观看录制秒数，5~90（默认 30；短片可直接传 45~90 一次看完）"},
+                "frames": {"type": "integer", "description": "故事板抽帧数量，4~16（默认 12）"},
                 "include_audio": {"type": "boolean", "description": "是否附带手机内录原声音频（默认 true）"},
                 "pause_after": {"type": "boolean", "description": "录完后是否自动暂停播放，防止思考时错过后续内容（默认 true；看直播时可传 false）"},
                 "resume_before": {"type": "boolean", "description": "开录前是否自动发送继续播放键无缝续看（默认 true）"},

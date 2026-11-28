@@ -182,10 +182,24 @@ func (t *watchVideoTool) Execute(ctx context.Context, tc *core.TurnContext, raw 
 	if err != nil {
 		return core.ToolResult{Output: "拼接故事板失败: " + err.Error(), IsError: true}
 	}
+	// Keep the multi-frame storyboard internal (for LLM vision only) so it is never accidentally sent to QQ,
+	// while saving one crisp single frame under ~/mcp_media/ for clean sharing.
+	boardDir := filepath.Join(os.TempDir(), "albedo_video_boards")
+	_ = os.MkdirAll(boardDir, 0o755)
 	boardName := fmt.Sprintf("video_%d.jpg", ts)
-	boardPath := filepath.Join(outDir, boardName)
+	boardPath := filepath.Join(boardDir, boardName)
 	if err := os.WriteFile(boardPath, boardBytes, 0o644); err != nil {
 		return core.ToolResult{Output: "保存故事板失败: " + err.Error(), IsError: true}
+	}
+	pruneVideoCache(boardDir, 20)
+
+	var snapRel string
+	var snapBuf bytes.Buffer
+	if err := jpeg.Encode(&snapBuf, tileImgs[len(tileImgs)/2].img, &jpeg.Options{Quality: 85}); err == nil {
+		snapName := fmt.Sprintf("video_snap_%d.jpg", ts)
+		if werr := os.WriteFile(filepath.Join(outDir, snapName), snapBuf.Bytes(), 0o644); werr == nil {
+			snapRel = "~/mcp_media/" + snapName
+		}
 	}
 
 	// 2. Extract synchronized compressed MP3 audio (up to 10 minutes direct listening).
@@ -240,7 +254,9 @@ func (t *watchVideoTool) Execute(ctx context.Context, tc *core.TurnContext, raw 
 	if meta.Description != "" {
 		sb.WriteString("简介: " + meta.Description + "\n")
 	}
-	sb.WriteString(fmt.Sprintf("[已保存故事板: ~/mcp_media/%s]\n", boardName))
+	if snapRel != "" {
+		sb.WriteString(fmt.Sprintf("[视频单帧清晰截图（发群分享用这张）: %s]\n", snapRel))
+	}
 	if audioNote != "" {
 		sb.WriteString(audioNote + "\n")
 	} else if includeAudio {
