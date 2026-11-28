@@ -37,6 +37,7 @@ func RegisterBuiltin(b *core.Being) {
 	b.Tools.Register(&manageSubscriptionsTool{})
 	b.Tools.Register(&readImageTool{})
 	b.Tools.Register(&readDocumentTool{})
+	b.Tools.Register(&watchVideoTool{})
 	b.Tools.Register(&generateImageTool{})
 	b.Tools.Register(&managePortraitsTool{})
 	b.Tools.Register(&qqActionTool{})
@@ -387,6 +388,7 @@ func runShellCommand(ctx context.Context, homeDir, command string) (string, int,
 	var buf bytes.Buffer
 	cmd.Stdout = &buf
 	cmd.Stderr = &buf
+	cmd.WaitDelay = 3 * time.Second
 	err := cmd.Run()
 	exitCode := 0
 	if err != nil {

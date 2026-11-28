@@ -1,0 +1,17 @@
+FROM sirius-pulse:latest
+USER root
+ENV TZ=Asia/Shanghai
+WORKDIR /app
+
+# Install ffmpeg (for watch_video frame/audio extraction) and latest yt-dlp
+RUN sed -i 's|deb.debian.org|mirrors.tuna.tsinghua.edu.cn|g; s|security.debian.org|mirrors.tuna.tsinghua.edu.cn|g' /etc/apt/sources.list.d/debian.sources 2>/dev/null || true \
+    && apt-get update && apt-get install -y --no-install-recommends ffmpeg \
+    && rm -rf /var/lib/apt/lists/* \
+    && uv pip install --python /app/.venv/bin/python3 --no-cache "yt-dlp>=2025.0.0" \
+    && ln -sf /app/.venv/bin/yt-dlp /usr/local/bin/yt-dlp
+
+COPY bin/albedo-linux-amd64 /usr/local/bin/albedo
+RUN chmod +x /usr/local/bin/albedo
+ENTRYPOINT ["albedo"]
+CMD ["run", "-config", "/app/data/yuebai/config.yaml"]
+HEALTHCHECK NONE
