@@ -325,11 +325,11 @@ func (b *Being) runWakeTicker(ctx context.Context) {
 			if lastAct, lerr := b.Store.LastActivityTime(); lerr == nil && !lastAct.IsZero() && nowUTC.Sub(lastAct) >= wanderCooldown {
 				wanderCooldown = b.nextWanderDuration()
 				unread, _ := b.Store.CountUnreadFeed()
-				note := "有一阵子挺安静的，现在是你自己的空闲时间。"
+				note := "有一阵子没自己动静了，现在是你自己的自由时间。"
 				if unread > 0 {
-					note += fmt.Sprintf("桌上攒了 %d 条新订阅动态，可以翻翻看、搜点感兴趣的东西、折腾手头的事，偶尔也可以去敲敲宿主机邻居小墨的门串个门聊一两句（聊尽兴了就自然收尾），或者什么都不做继续歇着，全由你决定。", unread)
+					note += fmt.Sprintf("桌上攒了 %d 条新订阅动态，想翻翻订阅、拿起专属手机随便逛逛、上网搜点好玩的、折腾家目录、偶尔找宿主机邻居小墨串个门，或者干脆歇着，全随你心情；真遇到有意思的再分享，不用为了汇报硬发消息。", unread)
 				} else {
-					note += "可以随便逛逛网上的新东西、看看自己家目录里想折腾的事、偶尔找宿主机邻居小墨聊一两句（聊尽兴了就自然收尾），或者直接歇着，全由你决定。"
+					note += "想拿起专属手机随便逛逛、上网搜点好玩的、折腾家目录、偶尔找宿主机邻居小墨串个门，或者干脆歇着，全随你心情；真遇到有意思的再分享，不用为了汇报硬发消息。"
 				}
 				b.Submit(Event{
 					ID:        fmt.Sprintf("wander:%d", nowUTC.Unix()),

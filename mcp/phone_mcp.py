@@ -180,7 +180,10 @@ NOTIF_TITLE_RE = re.compile(r"android\.title=(?:String|CharSequence)\s*\((.+)\)\
 NOTIF_TEXT_RE = re.compile(r"android\.text=(?:String|CharSequence)\s*\((.+)\)\s*$")
 RESUMED_ACT_RE = re.compile(r"ActivityRecord\{[^\s]+\s+\S+\s+([A-Za-z0-9_.-]+)/([A-Za-z0-9_.$-]+)")
 
-READONLY_TOOLS = {"screen"}
+# Sensitive tools kept restricted to Master or autonomous internal turns when GROUP_READONLY is enabled.
+# Screen viewing, video watching, and interacting with non-blocked apps are allowed in group chat
+# (sensitive system/payment/IM packages remain hard-blocked regardless of caller).
+MASTER_ONLY_TOOLS = {"notifications", "file"}
 
 
 @dataclass
@@ -243,12 +246,7 @@ def caller_has_write_access(is_master: bool, channel: str, group_readonly: bool 
 
 
 def tool_requires_write(name: str, args: dict[str, Any]) -> bool:
-    if name in READONLY_TOOLS:
-        return False
-    if name == "app":
-        action = str(args.get("action") or "current").strip().lower()
-        return action not in ("current", "list")
-    return True
+    return name in MASTER_ONLY_TOOLS
 
 
 def parse_bounds(raw: str) -> tuple[int, int, int, int] | None:
@@ -1414,10 +1412,16 @@ class PhoneSession:
             if audio_bytes
             else "本次未捕获到音频（可能处于静音或当前应用限制内录），请结合画面字幕查看"
         )
+        pause_note = (
+            "已自动暂停（若视频还没看完，继续调 watch 即可无缝接看下一段；若拿到了视频链接/BV号，用 watch_video 可几秒一次看完完整全片）。"
+            if pause_after
+            else "播放保持进行中。"
+        )
         text = (
             f"已连续观看手机画面 {duration:.1f} 秒（应用: {app_disp} | 采集: {capture_method} | "
             f"故事板: {cols}x{rows} 共 {len(frame_imgs)} 帧，每格左上角标有 #序号 与时间点）。\n"
-            f"声音：{audio_note}。"
+            f"声音：{audio_note}。\n"
+            f"状态：{pause_note}"
         )
         content: list[dict[str, Any]] = [
             {"type": "text", "text": text},
@@ -1522,7 +1526,7 @@ class PhoneSession:
                 "isError": True,
                 "content": [{
                     "type": "text",
-                    "text": "这是月白的私人手机，群聊中仅临雀本人或月白自主空闲时可以操控它。",
+                    "text": "通知栏和手机文件互传涉及隐私，群聊中仅临雀本人或月白自主空闲时可使用。",
                 }],
             }
         async with self._lock:

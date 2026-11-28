@@ -547,10 +547,15 @@ func (s *Store) CountUnreadFeed() (int, error) {
 	return n, err
 }
 
-// LastActivityTime returns the timestamp of the most recent recorded event (message, wake, or job).
+// LastActivityTime returns the timestamp of the being's own most recent activity
+// (an outgoing reply, a self-wake / wander turn, or a completed background job).
+// Bystander group messages that did not involve the being do not reset idle wander.
 func (s *Store) LastActivityTime() (time.Time, error) {
 	var tsStr string
-	err := s.db.QueryRow(`SELECT ts FROM events ORDER BY seq DESC LIMIT 1`).Scan(&tsStr)
+	err := s.db.QueryRow(`SELECT ts FROM events WHERE role = 'assistant' OR source IN ('wake', 'job') ORDER BY seq DESC LIMIT 1`).Scan(&tsStr)
+	if err == sql.ErrNoRows {
+		err = s.db.QueryRow(`SELECT ts FROM events ORDER BY seq DESC LIMIT 1`).Scan(&tsStr)
+	}
 	if err == sql.ErrNoRows {
 		return time.Time{}, nil
 	}

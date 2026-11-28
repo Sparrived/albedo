@@ -186,7 +186,7 @@ func Default() *Config {
 			ActiveWindowSeconds:   45,
 			GlanceMinMessages:     5,
 			GlanceCooldownSeconds: 180,
-			IdleWanderHours:       6,
+			IdleWanderHours:       3,
 			ConsolidateHour:       3,
 		},
 		Sensors: SensorsConfig{

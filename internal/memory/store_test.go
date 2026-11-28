@@ -109,3 +109,46 @@ func TestStoreHistoryCJKSearchAndWakes(t *testing.T) {
 		t.Fatal("expected w2 cancel to succeed")
 	}
 }
+
+func TestLastActivityTimeIgnoresBystanderGroupMessages(t *testing.T) {
+	store, err := OpenStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer store.Close()
+
+	base := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	if err := store.AppendEvent(HistoryEntry{
+		ID: "a1", Source: "qq", Channel: "qq:group:1", Role: "assistant", ActorID: "self", Content: "hi", Timestamp: base,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Bystander user message 2 hours later must not reset the being's own idle timer.
+	if err := store.AppendEvent(HistoryEntry{
+		ID: "u1", Source: "qq", Channel: "qq:group:1", Role: "user", ActorID: "999", Content: "random chat", Timestamp: base.Add(2 * time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.LastActivityTime()
+	if err != nil {
+		t.Fatalf("LastActivityTime: %v", err)
+	}
+	if !got.Equal(base) {
+		t.Fatalf("expected assistant activity %v, got %v", base, got)
+	}
+
+	// Self-wake event advances LastActivityTime even if the being stays silent.
+	wakeTime := base.Add(3 * time.Hour)
+	if err := store.AppendEvent(HistoryEntry{
+		ID: "w1", Source: "wake", Channel: "internal", Role: "event", ActorID: "self", Kind: "wake_due", Content: "wander", Timestamp: wakeTime,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, err = store.LastActivityTime()
+	if err != nil {
+		t.Fatalf("LastActivityTime after wake: %v", err)
+	}
+	if !got.Equal(wakeTime) {
+		t.Fatalf("expected wake activity %v, got %v", wakeTime, got)
+	}
+}

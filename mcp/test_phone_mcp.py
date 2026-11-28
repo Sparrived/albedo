@@ -73,15 +73,16 @@ class TestPhoneMCPHelpers(unittest.TestCase):
         self.assertTrue(pm.caller_has_write_access(True, "qq:group:123"))
         self.assertTrue(pm.caller_has_write_access(True, "qq:private:10001"))
         self.assertTrue(pm.caller_has_write_access(False, "internal"))
-        # Group non-master is read-only
+        # Group non-master can browse & watch non-blocked apps, while notifications & file transfer stay master-only
         self.assertFalse(pm.caller_has_write_access(False, "qq:group:123"))
         self.assertFalse(pm.tool_requires_write("screen", {}))
-        self.assertFalse(pm.tool_requires_write("app", {"action": "current"}))
-        self.assertFalse(pm.tool_requires_write("app", {"action": "list"}))
-        self.assertTrue(pm.tool_requires_write("app", {"action": "open", "query": "b站"}))
-        self.assertTrue(pm.tool_requires_write("tap", {"ref": "e1"}))
-        self.assertTrue(pm.tool_requires_write("type", {"text": "hi"}))
+        self.assertFalse(pm.tool_requires_write("watch", {"seconds": 15}))
+        self.assertFalse(pm.tool_requires_write("tap", {"ref": "e1"}))
+        self.assertFalse(pm.tool_requires_write("swipe", {"direction": "up"}))
+        self.assertFalse(pm.tool_requires_write("type", {"text": "猫猫"}))
+        self.assertFalse(pm.tool_requires_write("app", {"action": "open", "query": "b站"}))
         self.assertTrue(pm.tool_requires_write("notifications", {}))
+        self.assertTrue(pm.tool_requires_write("file", {"action": "list"}))
 
     def test_mdns_parsing_and_base64_and_jpeg(self):
         out = (
@@ -142,15 +143,15 @@ class TestPhoneMCPHelpers(unittest.TestCase):
             names = [t["name"] for t in body["result"]["tools"]]
             self.assertEqual(names, ["screen", "tap", "swipe", "type", "key", "app", "batch", "notifications", "file", "watch"])
 
-            # Group non-master tap / file / watch -> rejected by permission guard before touching ADB
-            for tname, targs in [("tap", {"ref": "e1"}), ("file", {"action": "list"}), ("watch", {"seconds": 10})]:
+            # Group non-master notifications / file -> rejected by privacy guard before touching ADB
+            for tname, targs in [("notifications", {}), ("file", {"action": "list"})]:
                 code, body = call(
                     {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": tname, "arguments": targs}},
                     {**headers, "X-Albedo-Master": "false", "X-Albedo-Channel": "qq:group:999"},
                 )
                 self.assertEqual(code, 200)
                 self.assertTrue(body["result"]["isError"])
-                self.assertIn("私人手机", body["result"]["content"][0]["text"])
+                self.assertIn("隐私", body["result"]["content"][0]["text"])
 
             # X-Albedo-Master: true (Albedo Go's actual header value) must pass permission guard!
             self.assertTrue(pm.caller_has_write_access(True, "qq:group:999"))
