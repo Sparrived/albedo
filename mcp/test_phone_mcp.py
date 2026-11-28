@@ -198,6 +198,11 @@ class TestPhoneMCPHelpers(unittest.TestCase):
 
     def test_xiaomi_app_store_alias(self):
         self.assertEqual(pm.resolve_app_package("应用商店", []), "com.xiaomi.market")
+        m = pm.RESUMED_ACT_RE.search(
+            "topResumedActivity=ActivityRecord{205972078 u0 tv.danmaku.bili/.ui.answer.AnswerActivity t123}"
+        )
+        self.assertIsNotNone(m)
+        self.assertEqual((m.group(1), m.group(2)), ("tv.danmaku.bili", ".ui.answer.AnswerActivity"))
 
 
 if __name__ == "__main__":

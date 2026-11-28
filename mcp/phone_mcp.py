@@ -174,6 +174,7 @@ MDNS_LINE_RE = re.compile(r"_adb-tls-connect\._tcp\S*\s+(\d+\.\d+\.\d+\.\d+:\d+)
 NOTIF_PKG_RE = re.compile(r"NotificationRecord\([^)]*\bpkg=([^\s)]+)")
 NOTIF_TITLE_RE = re.compile(r"android\.title=(?:String|CharSequence)\s*\((.+)\)\s*$")
 NOTIF_TEXT_RE = re.compile(r"android\.text=(?:String|CharSequence)\s*\((.+)\)\s*$")
+RESUMED_ACT_RE = re.compile(r"ActivityRecord\{[^\s]+\s+\S+\s+([A-Za-z0-9_.-]+)/([A-Za-z0-9_.$-]+)")
 
 READONLY_TOOLS = {"screen"}
 
@@ -725,19 +726,24 @@ class PhoneSession:
         self._last_verified_ok = time.monotonic()
 
     def _current_app_sync(self) -> tuple[str, str]:
+        """Fast foreground app lookup (~0.09–0.22s). Avoids u2's d.app_current()
+        which dumps massive window trees (~8.8s on HyperOS Android 16).
+        """
         d = self._ensure_connected_sync()
         try:
-            cur = d.app_current() or {}
-            pkg = str(cur.get("package") or "")
-            act = str(cur.get("activity") or "")
-            if pkg:
-                return pkg, act
+            out = d.shell("dumpsys activity activities | grep -m1 ResumedActivity").output or ""
+            m = RESUMED_ACT_RE.search(out)
+            if m:
+                return m.group(1), m.group(2)
         except Exception:
             pass
-        p = self._run_adb(["shell", "dumpsys", "window"], timeout=5)
-        m = re.search(r"mCurrentFocus=Window\{[^\s]+\s+\S+\s+([^/\s}]+)/([^}\s]+)", p.stdout)
-        if m:
-            return m.group(1), m.group(2)
+        try:
+            info = d.info or {}
+            pkg = str(info.get("currentPackageName") or "")
+            if pkg:
+                return pkg, ""
+        except Exception:
+            pass
         return "", ""
 
     def _guard_foreground_sync(self) -> str:
