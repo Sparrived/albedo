@@ -3,8 +3,9 @@ FROM ${BASE_IMAGE}
 USER root
 WORKDIR /app
 
-# Install ffmpeg (storyboard + MP3 extraction), scrcpy runtime libs, and scrcpy v5.0.1 headless recorder
-RUN apt-get update && apt-get install -y --no-install-recommends \
+# Switch Debian apt mirror to Tsinghua TUNA for fast downloads, then install ffmpeg + scrcpy runtime libs
+RUN sed -i 's|deb.debian.org|mirrors.tuna.tsinghua.edu.cn|g; s|security.debian.org|mirrors.tuna.tsinghua.edu.cn|g' /etc/apt/sources.list.d/debian.sources 2>/dev/null || true \
+    && apt-get update && apt-get install -y --no-install-recommends \
       ffmpeg curl ca-certificates libsdl2-2.0-0 libusb-1.0-0 \
     && rm -rf /var/lib/apt/lists/*
 
