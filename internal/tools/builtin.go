@@ -183,7 +183,12 @@ func (t *sendMessageTool) Execute(ctx context.Context, tc *core.TurnContext, raw
 		if !sameDirect {
 			tc.Being.Guard.RecordProactiveGroupSend(target, now)
 		}
-		tc.Being.Guard.MarkSpoke(target, tc.BotOnlyTurn && target == tc.TriggerChannel, now)
+		tc.Being.Guard.MarkSpoke(
+			target,
+			tc.BotOnlyTurn && target == tc.TriggerChannel,
+			tc.AddressedTurn && target == tc.TriggerChannel,
+			now,
+		)
 	}
 
 	// Record outgoing message in history.

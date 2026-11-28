@@ -376,8 +376,20 @@ func (a *Adapter) parseSegments(ctx context.Context, raw json.RawMessage, fallba
 			}
 			if localPath != "" {
 				media = append(media, core.MediaAttachment{Kind: kind, Path: localPath})
+			} else if kind == "sticker" {
+				media = append(media, core.MediaAttachment{Kind: "sticker", Caption: "动画表情"})
 			} else {
 				text.WriteString("[图片]")
+			}
+		case "mface":
+			u := strVal(seg.Data["url"])
+			summary := strings.TrimSpace(strVal(seg.Data["summary"]))
+			localPath := ""
+			if strings.HasPrefix(u, "http://") || strings.HasPrefix(u, "https://") {
+				localPath = a.downloadMedia(ctx, u, ".png")
+			}
+			if localPath != "" || summary != "" {
+				media = append(media, core.MediaAttachment{Kind: "sticker", Path: localPath, Caption: summary})
 			}
 		case "file":
 			name := strVal(seg.Data["file"])

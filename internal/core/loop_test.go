@@ -211,3 +211,68 @@ func TestActiveWindowContinuityAmbientGlanceAndBoundedBotBanter(t *testing.T) {
 		t.Fatalf("expected human message to resume conversation (3 total), got %d", len(ch3.sent))
 	}
 }
+
+func TestStickerCaptionCacheAndUnaddressedFollowUpCap(t *testing.T) {
+	replyArgs := func(text string) string {
+		b, _ := json.Marshal(map[string]any{"text": text})
+		return string(b)
+	}
+
+	// 1. Standalone sticker in group chat: captioned once, cached to disk, NO reply sent,
+	// and second identical sticker uses cache with 0 LLM calls.
+	prov := &scriptProvider{replies: []*llm.ChatResult{
+		{Content: "一只白猫举着牌子写着驳回，表达玩笑式拒绝"},
+	}}
+	being, ch := newTestBeing(t, prov)
+	stickerPath := filepath.Join(being.Config.DataDir, "media_cache", "test_sticker.png")
+	if err := os.WriteFile(stickerPath, []byte("fake-sticker-bytes-v1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	being.ProcessBatch(context.Background(), []core.Event{{
+		ID: "st1", Source: "qq", Channel: "qq:group:500",
+		Actor: core.Actor{ID: "10001", Name: "临雀", IsMaster: true},
+		Kind: "message", Content: "",
+		Media:     []core.MediaAttachment{{Kind: "sticker", Path: stickerPath}},
+		Timestamp: time.Now().UTC(),
+	}})
+	if len(ch.sent) != 0 || prov.calls != 1 {
+		t.Fatalf("expected 0 replies and 1 caption LLM call for first sticker, got sent=%d calls=%d", len(ch.sent), prov.calls)
+	}
+	// Same sticker sent again -> cache hit, 0 LLM calls, still 0 replies!
+	being.ProcessBatch(context.Background(), []core.Event{{
+		ID: "st2", Source: "qq", Channel: "qq:group:500",
+		Actor: core.Actor{ID: "20002", Name: "群友"},
+		Kind: "message", Content: "",
+		Media:     []core.MediaAttachment{{Kind: "sticker", Path: stickerPath}},
+		Timestamp: time.Now().UTC(),
+	}})
+	if len(ch.sent) != 0 || prov.calls != 1 {
+		t.Fatalf("expected cache hit (still 1 LLM call) and 0 replies, got sent=%d calls=%d", len(ch.sent), prov.calls)
+	}
+
+	// 2. Unaddressed follow-up cap: 1 addressed + 2 unaddressed replies -> 3rd unaddressed exits Active Window (0 LLM calls).
+	prov2 := &scriptProvider{replies: []*llm.ChatResult{
+		{ToolCalls: []llm.ToolCall{{ID: "u1", Name: "send_message", Arguments: replyArgs("收到喵")}}},
+		{ToolCalls: []llm.ToolCall{{ID: "u2", Name: "send_message", Arguments: replyArgs("续话1")}}},
+		{ToolCalls: []llm.ToolCall{{ID: "u3", Name: "send_message", Arguments: replyArgs("续话2")}}},
+		{ToolCalls: []llm.ToolCall{{ID: "u4", Name: "send_message", Arguments: replyArgs("不应触发")}}},
+	}}
+	being2, ch2 := newTestBeing(t, prov2)
+
+	being2.ProcessBatch(context.Background(), []core.Event{{
+		ID: "m0", Source: "qq", Channel: "qq:group:600",
+		Actor: core.Actor{ID: "10001", Name: "临雀"}, Kind: "message",
+		Content: "月白在嘛", AddressedToSelf: true, Timestamp: time.Now().UTC(),
+	}})
+	for i, txt := range []string{"第一句续话", "第二句续话", "第三句不应再无限续杯"} {
+		being2.ProcessBatch(context.Background(), []core.Event{{
+			ID: "m" + string(rune('1'+i)), Source: "qq", Channel: "qq:group:600",
+			Actor: core.Actor{ID: "20002", Name: "群友"}, Kind: "message",
+			Content: txt, AddressedToSelf: false, Timestamp: time.Now().UTC(),
+		}})
+	}
+	if len(ch2.sent) != 3 || prov2.calls != 3 {
+		t.Fatalf("expected 1 addressed + 2 unaddressed replies (cap=2), got sent=%d calls=%d", len(ch2.sent), prov2.calls)
+	}
+}

@@ -33,7 +33,8 @@ type LLMConfig struct {
 	APIKey              string  `yaml:"api_key"`
 	Workspace           string  `yaml:"workspace"`
 	ChatTask            string  `yaml:"chat_task"`
-	GlanceTask          string  `yaml:"glance_task"` // optional fast/cheap task for ambient group glance; falls back to ChatTask
+	GlanceTask          string  `yaml:"glance_task"`  // optional fast/cheap task for ambient group glance; falls back to ChatTask
+	CaptionTask         string  `yaml:"caption_task"` // vision task for one-time sticker captioning; falls back to ChatTask
 	ImageTask           string  `yaml:"image_task"`
 	ChunkTimeoutSeconds float64 `yaml:"chunk_timeout_seconds"`
 	ImageTimeoutSeconds float64 `yaml:"image_timeout_seconds"`
@@ -59,6 +60,7 @@ type GuardConfig struct {
 	GroupProactivePerHour       int `yaml:"group_proactive_per_hour"`
 	GroupProactiveMinGapSeconds int `yaml:"group_proactive_min_gap_seconds"`
 	GroupHushMinutes            int `yaml:"group_hush_minutes"`
+	MaxUnaddressedReplies       int `yaml:"max_unaddressed_replies"`    // max consecutive unaddressed follow-ups in Active Window before returning to lurk
 	MaxBotChain                 int `yaml:"max_bot_chain"`              // max consecutive bot-only exchanges before pausing for a human
 	BotChainCooldownSeconds     int `yaml:"bot_chain_cooldown_seconds"` // cooldown after hitting MaxBotChain without human input
 	BashTimeoutSeconds          int `yaml:"bash_timeout_seconds"`
@@ -152,6 +154,7 @@ func Default() *Config {
 		LLM: LLMConfig{
 			BaseURL:             "http://127.0.0.1:8000",
 			ChatTask:            "response_generate",
+			CaptionTask:         "image_caption",
 			ImageTask:           "image_generate",
 			ChunkTimeoutSeconds: 60,
 			ImageTimeoutSeconds: 120,
@@ -162,7 +165,7 @@ func Default() *Config {
 			PrivateDebounceMs:     1200,
 			HistoryMessages:       30,
 			MaxMemoryChars:        12000,
-			ActiveWindowSeconds:   240,
+			ActiveWindowSeconds:   90,
 			GlanceMinMessages:     12,
 			GlanceCooldownSeconds: 600,
 			IdleWanderHours:       6,
@@ -176,6 +179,7 @@ func Default() *Config {
 			GroupProactivePerHour:       2,
 			GroupProactiveMinGapSeconds: 900,
 			GroupHushMinutes:            120,
+			MaxUnaddressedReplies:       2,
 			MaxBotChain:                 2,
 			BotChainCooldownSeconds:     600,
 			BashTimeoutSeconds:          60,

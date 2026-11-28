@@ -53,6 +53,7 @@ llm:
   workspace: "sirius-pulse/sirius"
   chat_task: "response_generate"
   glance_task: ""  # 可选：在 AMKR 里绑一个便宜极速小模型做群聊余光过滤；留空则复用 chat_task
+  caption_task: "image_caption"  # 表情包首次解析描述任务，命中缓存后零视觉 token
   image_task: "image_generate"
   chunk_timeout_seconds: 60
   image_timeout_seconds: 120
@@ -63,7 +64,7 @@ loop:
   private_debounce_ms: 1200
   history_messages: 30
   max_memory_chars: 12000
-  active_window_seconds: 240
+  active_window_seconds: 90
   glance_min_messages: 12
   glance_cooldown_seconds: 600
   idle_wander_hours: 6
@@ -74,6 +75,7 @@ guard:
   group_proactive_per_hour: 2
   group_proactive_min_gap_seconds: 900
   group_hush_minutes: 120
+  max_unaddressed_replies: 2
   max_bot_chain: 2
   bot_chain_cooldown_seconds: 600
   bash_timeout_seconds: 60

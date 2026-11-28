@@ -22,6 +22,7 @@ type TurnContext struct {
 	Being          *Being
 	TriggerChannel string
 	DirectTrigger  bool // true when replying inside a direct or active conversation on TriggerChannel
+	AddressedTurn  bool // true when at least one triggering event explicitly addressed the being
 	BotOnlyTurn    bool // true when the turn was triggered exclusively by another bot
 	TriggerEventID string
 	SentCount      int

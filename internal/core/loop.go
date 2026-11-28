@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"math/rand"
@@ -22,6 +23,7 @@ type Being struct {
 	LLM       llm.Provider
 	Workspace *memory.Workspace
 	Store     *memory.Store
+	Stickers  *memory.StickerCaptionCache
 	Guard     *Guard
 	Tools     *ToolRegistry
 	Logger    *slog.Logger
@@ -62,15 +64,17 @@ func NewBeing(
 		LLM:       provider,
 		Workspace: ws,
 		Store:     store,
+		Stickers:  memory.NewStickerCaptionCache(cfg.DataDir),
 		Guard: NewGuard(GuardOptions{
-			ActiveWindow:        time.Duration(cfg.Loop.ActiveWindowSeconds) * time.Second,
-			GlanceMinMessages:   cfg.Loop.GlanceMinMessages,
-			GlanceCooldown:      time.Duration(cfg.Loop.GlanceCooldownSeconds) * time.Second,
-			GroupProactiveLimit: cfg.Guard.GroupProactivePerHour,
-			GroupProactiveGap:   time.Duration(cfg.Guard.GroupProactiveMinGapSeconds) * time.Second,
-			HushDuration:        time.Duration(cfg.Guard.GroupHushMinutes) * time.Minute,
-			MaxBotChain:         cfg.Guard.MaxBotChain,
-			BotChainCooldown:    time.Duration(cfg.Guard.BotChainCooldownSeconds) * time.Second,
+			ActiveWindow:          time.Duration(cfg.Loop.ActiveWindowSeconds) * time.Second,
+			GlanceMinMessages:     cfg.Loop.GlanceMinMessages,
+			GlanceCooldown:        time.Duration(cfg.Loop.GlanceCooldownSeconds) * time.Second,
+			GroupProactiveLimit:   cfg.Guard.GroupProactivePerHour,
+			GroupProactiveGap:     time.Duration(cfg.Guard.GroupProactiveMinGapSeconds) * time.Second,
+			HushDuration:          time.Duration(cfg.Guard.GroupHushMinutes) * time.Minute,
+			MaxUnaddressedReplies: cfg.Guard.MaxUnaddressedReplies,
+			MaxBotChain:           cfg.Guard.MaxBotChain,
+			BotChainCooldown:      time.Duration(cfg.Guard.BotChainCooldownSeconds) * time.Second,
 		}),
 		Tools:      NewToolRegistry(),
 		Logger:     logger,
@@ -299,6 +303,10 @@ func (b *Being) ProcessBatch(ctx context.Context, batch []Event) {
 	primary := batch[len(batch)-1]
 	now := time.Now().In(b.Config.Location())
 
+	// Resolve and cache sticker captions before persisting so even skipped standalone
+	// stickers enter history with readable text + local cache path (saving vision tokens).
+	b.ensureStickerCaptions(ctx, batch)
+
 	// Always persist incoming events first so history stays lossless even when lurking.
 	for _, ev := range batch {
 		role := "event"
@@ -348,6 +356,14 @@ func (b *Being) ProcessBatch(ctx context.Context, batch []Event) {
 		}
 	}
 
+	anyAddressed := false
+	for _, ev := range batch {
+		if ev.AddressedToSelf {
+			anyAddressed = true
+			break
+		}
+	}
+
 	includeWorkContext := primary.Source == "wake" || primary.Source == "job" || strings.HasPrefix(primary.Source, "sensor") || primary.Channel == "internal"
 	systemPrompt := b.buildSystemPrompt(now, includeWorkContext)
 	messages := b.buildTurnMessages(batch, now)
@@ -356,6 +372,7 @@ func (b *Being) ProcessBatch(ctx context.Context, batch []Event) {
 		Being:          b,
 		TriggerChannel: primary.Channel,
 		DirectTrigger:  directTrigger,
+		AddressedTurn:  anyAddressed,
 		BotOnlyTurn:    botOnlyTurn,
 		TriggerEventID: primary.ID,
 	}
@@ -576,6 +593,13 @@ func (b *Being) buildTurnMessages(batch []Event, now time.Time) []llm.Message {
 				}
 				ts := h.Timestamp.In(now.Location()).Format("01-02 15:04")
 				body := truncate(strings.ReplaceAll(strings.TrimSpace(h.Content), "\n", " "), 240)
+				if mediaNote := formatHistoryMedia(h.MediaJSON); mediaNote != "" {
+					if body != "" {
+						body += " " + mediaNote
+					} else {
+						body = mediaNote
+					}
+				}
 				if h.Role == "assistant" {
 					histBuf.WriteString(fmt.Sprintf("[%s] %s(你): %s\n", ts, b.Config.Name, body))
 				} else {
@@ -607,7 +631,18 @@ func (b *Being) buildTurnMessages(batch []Event, now time.Time) []llm.Message {
 	case "world_change":
 		textBuf.WriteString(fmt.Sprintf("[外部世界变化 | 来源=%s]\n%s", primary.Source, primary.Content))
 	default:
-		textBuf.WriteString(fmt.Sprintf("[新消息 | 通道=%s]\n", primary.Channel))
+		anyAddressed := false
+		for _, ev := range batch {
+			if ev.AddressedToSelf {
+				anyAddressed = true
+				break
+			}
+		}
+		if strings.Contains(primary.Channel, ":group:") && !anyAddressed {
+			textBuf.WriteString(fmt.Sprintf("[群聊续话（未点名） | 通道=%s]\n（这批消息没直接叫你，只是刚聊过顺耳听到；真接得上再说，别人互聊或随口一声感叹就安心听着，不必每句都接）\n", primary.Channel))
+		} else {
+			textBuf.WriteString(fmt.Sprintf("[新消息 | 通道=%s]\n", primary.Channel))
+		}
 		for _, ev := range batch {
 			ts := ev.Timestamp.In(now.Location()).Format("15:04:05")
 			who := ev.Actor.Name
@@ -629,13 +664,26 @@ func (b *Being) buildTurnMessages(batch []Event, now time.Time) []llm.Message {
 			}
 			textBuf.WriteString(fmt.Sprintf("[%s] %s (id=%s)%s: %s\n", ts, who, ev.Actor.ID, flags, ev.Content))
 			for _, m := range ev.Media {
-				if m.Kind == "image" || m.Kind == "sticker" {
+				switch m.Kind {
+				case "sticker":
+					capText := strings.TrimSpace(m.Caption)
+					if capText == "" {
+						capText = "动画表情"
+					}
+					if m.Path != "" {
+						textBuf.WriteString(fmt.Sprintf("  [表情包: %s | 缓存位置: %s]\n", capText, m.Path))
+					} else {
+						textBuf.WriteString(fmt.Sprintf("  [表情包: %s]\n", capText))
+					}
+				case "image":
 					if m.Path != "" {
 						imagePaths = append(imagePaths, m.Path)
 						textBuf.WriteString(fmt.Sprintf("  [附带图片: %s]\n", m.Path))
 					}
-				} else if m.Path != "" {
-					textBuf.WriteString(fmt.Sprintf("  [附带文件: %s (%s)]\n", m.Name, m.Path))
+				default:
+					if m.Path != "" {
+						textBuf.WriteString(fmt.Sprintf("  [附带文件: %s (%s)]\n", m.Name, m.Path))
+					}
 				}
 			}
 		}
@@ -651,6 +699,102 @@ func (b *Being) buildTurnMessages(batch []Event, now time.Time) []llm.Message {
 		msgs = append(msgs, llm.Message{Role: "user", Content: strings.TrimSpace(textBuf.String())})
 	}
 	return msgs
+}
+
+// ensureStickerCaptions populates Caption on sticker attachments using the persistent
+// SHA-256 cache, invoking the lightweight caption_task vision model at most once per unique sticker.
+func (b *Being) ensureStickerCaptions(ctx context.Context, batch []Event) {
+	for i := range batch {
+		for j := range batch[i].Media {
+			m := &batch[i].Media[j]
+			if m.Kind != "sticker" || m.Path == "" {
+				continue
+			}
+			hash, err := memory.HashFileSHA256(m.Path)
+			if err != nil {
+				if m.Caption == "" {
+					m.Caption = "动画表情"
+				}
+				continue
+			}
+			if cached := b.Stickers.Get(hash); cached != "" {
+				m.Caption = cached
+				continue
+			}
+			if b.LLM == nil {
+				if m.Caption == "" {
+					m.Caption = "动画表情"
+				}
+				continue
+			}
+			captionTask := strings.TrimSpace(b.Config.LLM.CaptionTask)
+			if captionTask == "" {
+				captionTask = b.Config.LLM.ChatTask
+			}
+			capCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+			res, cerr := b.LLM.Chat(capCtx, llm.ChatRequest{
+				Model:        captionTask,
+				SystemPrompt: "你是聊天机器人里的图像理解模块，只输出简短客观的中文描述。",
+				Messages: []llm.Message{{
+					Role: "user",
+					Content: []llm.ContentPart{
+						{Type: "text", Text: "请识别这条聊天消息里的动画表情/贴纸，用中文给出简短描述。重点描述画面内容、人物动作、情绪和可能的聊天含义。不要编造看不到的信息，不要使用 Markdown，控制在 80 字以内。"},
+						{Type: "image_url", ImageURL: &llm.ImageURL{URL: m.Path}},
+					},
+				}},
+			})
+			cancel()
+			if cerr != nil {
+				b.Logger.Warn("sticker caption failed", "path", m.Path, "err", cerr)
+				if m.Caption == "" {
+					m.Caption = "动画表情"
+				}
+				continue
+			}
+			capText := strings.TrimSpace(strings.ReplaceAll(res.Content, "\n", " "))
+			if capText != "" {
+				m.Caption = capText
+				b.Stickers.Set(hash, capText)
+			} else if m.Caption == "" {
+				m.Caption = "动画表情"
+			}
+		}
+	}
+}
+
+func formatHistoryMedia(mediaJSON string) string {
+	trimmed := strings.TrimSpace(mediaJSON)
+	if trimmed == "" || trimmed == "[]" || trimmed == "null" {
+		return ""
+	}
+	var items []MediaAttachment
+	if err := json.Unmarshal([]byte(trimmed), &items); err != nil || len(items) == 0 {
+		return ""
+	}
+	var notes []string
+	for _, m := range items {
+		switch m.Kind {
+		case "sticker":
+			capText := strings.TrimSpace(m.Caption)
+			if capText == "" {
+				capText = "动画表情"
+			}
+			if m.Path != "" {
+				notes = append(notes, fmt.Sprintf("[表情包: %s | 缓存: %s]", capText, m.Path))
+			} else {
+				notes = append(notes, fmt.Sprintf("[表情包: %s]", capText))
+			}
+		case "image":
+			if m.Path != "" {
+				notes = append(notes, fmt.Sprintf("[图片: %s]", m.Path))
+			}
+		case "file":
+			if m.Name != "" {
+				notes = append(notes, fmt.Sprintf("[文件: %s]", m.Name))
+			}
+		}
+	}
+	return strings.Join(notes, " ")
 }
 
 func prefixAll(prefix string, items []string) []string {

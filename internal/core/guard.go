@@ -24,26 +24,28 @@ const (
 
 // GuardConfigInput supplies the minimal physical tuning parameters to Guard.
 type GuardOptions struct {
-	ActiveWindow        time.Duration
-	GlanceMinMessages   int
-	GlanceCooldown      time.Duration
-	GroupProactiveLimit int
-	GroupProactiveGap   time.Duration
-	HushDuration        time.Duration
-	MaxBotChain         int
-	BotChainCooldown    time.Duration
+	ActiveWindow          time.Duration
+	GlanceMinMessages     int
+	GlanceCooldown        time.Duration
+	GroupProactiveLimit   int
+	GroupProactiveGap     time.Duration
+	HushDuration          time.Duration
+	MaxUnaddressedReplies int
+	MaxBotChain           int
+	BotChainCooldown      time.Duration
 }
 
 type groupState struct {
-	activeUntil      time.Time
-	silentStreak     int
-	ambientCount     int
-	lastGlanceAt     time.Time
-	proactiveTimes   []time.Time
-	lastProactiveAt  time.Time
-	hushUntil        time.Time
-	botChain         int
-	botCooldownUntil time.Time
+	activeUntil        time.Time
+	silentStreak       int
+	unaddressedReplies int
+	ambientCount       int
+	lastGlanceAt       time.Time
+	proactiveTimes     []time.Time
+	lastProactiveAt    time.Time
+	hushUntil          time.Time
+	botChain           int
+	botCooldownUntil   time.Time
 }
 
 // Guard implements human-like two-state group attention (Active Window + Ambient Glance),
@@ -58,7 +60,7 @@ type Guard struct {
 // NewGuard creates a Guard with sane defaults.
 func NewGuard(opts GuardOptions) *Guard {
 	if opts.ActiveWindow <= 0 {
-		opts.ActiveWindow = 240 * time.Second
+		opts.ActiveWindow = 90 * time.Second
 	}
 	if opts.GlanceMinMessages <= 0 {
 		opts.GlanceMinMessages = 12
@@ -71,6 +73,9 @@ func NewGuard(opts GuardOptions) *Guard {
 	}
 	if opts.HushDuration <= 0 {
 		opts.HushDuration = 120 * time.Minute
+	}
+	if opts.MaxUnaddressedReplies <= 0 {
+		opts.MaxUnaddressedReplies = 2
 	}
 	if opts.MaxBotChain <= 0 {
 		opts.MaxBotChain = 2
@@ -145,6 +150,12 @@ func (g *Guard) DecideGroupBatch(ch string, batch []Event, now time.Time) (decis
 		st.botCooldownUntil = time.Time{}
 	}
 
+	// Standalone stickers (sub_type=1 / mface with no text or normal images) are cached into history
+	// without waking the main LLM or triggering a reply.
+	if IsStickerOnlyBatch(batch) {
+		return DecisionStoreOnly, botOnly, false
+	}
+
 	// If this batch is purely from other bots, enforce bounded banter to prevent ping-pong loops.
 	if botOnly {
 		if now.Before(st.botCooldownUntil) || st.botChain >= g.opts.MaxBotChain {
@@ -156,6 +167,7 @@ func (g *Guard) DecideGroupBatch(ch string, batch []Event, now time.Time) (decis
 	if addressed {
 		st.ambientCount = 0
 		st.silentStreak = 0
+		st.unaddressedReplies = 0
 		st.activeUntil = now.Add(g.opts.ActiveWindow)
 		return DecisionRunMain, botOnly, true
 	}
@@ -184,9 +196,29 @@ func (g *Guard) DecideGroupBatch(ch string, batch []Event, now time.Time) (decis
 	return DecisionStoreOnly, botOnly, false
 }
 
-// MarkSpoke refreshes the Active Window after the agent sends a message in a group,
+// IsStickerOnlyBatch reports whether every event in batch contains only sticker media
+// (no text, no normal photo, no file, no poke).
+func IsStickerOnlyBatch(batch []Event) bool {
+	if len(batch) == 0 {
+		return false
+	}
+	for _, ev := range batch {
+		if ev.Kind != "message" || strings.TrimSpace(ev.Content) != "" || len(ev.Media) == 0 {
+			return false
+		}
+		for _, m := range ev.Media {
+			if m.Kind != "sticker" {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// MarkSpoke updates the Active Window after the agent sends a message in a group,
+// caps consecutive unaddressed follow-up replies to avoid infinite renewal,
 // and updates botChain when replying to a bot-only turn.
-func (g *Guard) MarkSpoke(ch string, botOnlyTurn bool, now time.Time) {
+func (g *Guard) MarkSpoke(ch string, botOnlyTurn bool, addressedTurn bool, now time.Time) {
 	if !strings.Contains(ch, ":group:") {
 		return
 	}
@@ -195,7 +227,21 @@ func (g *Guard) MarkSpoke(ch string, botOnlyTurn bool, now time.Time) {
 	st := g.stateLocked(ch)
 	st.silentStreak = 0
 	st.ambientCount = 0
-	st.activeUntil = now.Add(g.opts.ActiveWindow)
+	if addressedTurn {
+		st.unaddressedReplies = 0
+		st.activeUntil = now.Add(g.opts.ActiveWindow)
+	} else {
+		st.unaddressedReplies++
+		if st.unaddressedReplies >= g.opts.MaxUnaddressedReplies {
+			st.activeUntil = time.Time{} // step back cleanly instead of endlessly chiming in
+		} else {
+			tail := g.opts.ActiveWindow / 2
+			if tail < 20*time.Second {
+				tail = g.opts.ActiveWindow
+			}
+			st.activeUntil = now.Add(tail)
+		}
+	}
 	if botOnlyTurn {
 		st.botChain++
 		if st.botChain >= g.opts.MaxBotChain {
