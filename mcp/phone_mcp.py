@@ -167,6 +167,9 @@ KEYCODE_MAP: dict[str, int] = {
     "sleep": 223,
     "volume_up": 24,
     "volume_down": 25,
+    "media_play": 126,
+    "media_pause": 127,
+    "media_play_pause": 85,
 }
 
 BOUNDS_RE = re.compile(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]")
@@ -1228,15 +1231,20 @@ class PhoneSession:
         self._ensure_awake_sync()
         pkg = self._guard_foreground_sync()
 
-        seconds = max(5, min(30, int(args.get("seconds") or 15)))
+        seconds = max(5, min(45, int(args.get("seconds") or 15)))
         num_frames = max(4, min(12, int(args.get("frames") or 12)))
         include_audio = bool(args.get("include_audio", True))
+        resume_before = bool(args.get("resume_before", True))
+        pause_after = bool(args.get("pause_after", True))
 
         ffmpeg_bin = shutil.which("ffmpeg")
         if not ffmpeg_bin:
             raise RuntimeError("容器内未安装 ffmpeg，无法抽取视频帧与音频。")
         ffprobe_bin = shutil.which("ffprobe")
         scrcpy_bin = shutil.which("scrcpy")
+
+        if resume_before:
+            self._run_adb(["shell", "input", "keyevent", "126"], timeout=4)
 
         with tempfile.TemporaryDirectory(prefix="phone_watch_") as tmpdir:
             tmp = Path(tmpdir)
@@ -1304,6 +1312,10 @@ class PhoneSession:
                 self._run_adb(["shell", "rm", "-f", remote_tmp], timeout=6)
                 if pull.returncode != 0 or not rec_path.is_file() or rec_path.stat().st_size < 4096:
                     raise RuntimeError("录屏失败，未能获取到有效视频片段。")
+
+            if pause_after:
+                # Freeze playback immediately after recording so nothing is missed while the LLM thinks.
+                self._run_adb(["shell", "input", "keyevent", "127"], timeout=4)
 
             # Determine actual recorded duration via ffprobe
             duration = float(seconds)
@@ -1672,13 +1684,15 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "watch",
-        "description": "真正「看+听」手机正在播放的视频（B站/抖音/快手/小红书等）：连续同步录制 5~30 秒画面与手机内部原声，自动生成一张 3x4（横屏 4x3）12 帧带时间戳故事板图，并附带原声音频直传给你亲眼看、亲耳听（保留台词、语气、笑声、BGM 与音效）",
+        "description": "真正「看+听」手机正在播放的视频（B站/抖音/快手/小红书等）：默认录制前自动继续播放、录完自动暂停（防止思考期间漏看后续画面，连续调 phone_watch 即可无缝接看下一段！），生成 3x4（横屏 4x3）12 帧带时间戳故事板图，并附带原声音频直传给你亲眼看、亲耳听",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "seconds": {"type": "integer", "description": "连续观看录制秒数，5~30（默认 15）"},
+                "seconds": {"type": "integer", "description": "连续观看录制秒数，5~45（默认 15）"},
                 "frames": {"type": "integer", "description": "故事板抽帧数量，4~12（默认 12，即 3x4 / 4x3 十二宫格）"},
                 "include_audio": {"type": "boolean", "description": "是否附带手机内录原声音频（默认 true）"},
+                "pause_after": {"type": "boolean", "description": "录完后是否自动暂停播放，防止思考时错过后续内容（默认 true；看直播时可传 false）"},
+                "resume_before": {"type": "boolean", "description": "开录前是否自动发送继续播放键无缝续看（默认 true）"},
             },
         },
     },
