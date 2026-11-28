@@ -863,14 +863,14 @@ var sentenceSplitRe = regexp.MustCompile(`([^。！？!?～\n]+(?:[。！？!?�
 
 // splitForDelivery packs casual chat prose into at most 3 natural bubbles
 // (packing short sentences together so replies don't fragment into too many messages),
-// while keeping code blocks and long structured output as a single message.
+// while keeping code blocks and structured Markdown lists/tables as a single message.
 func splitForDelivery(text string) []string {
 	text = strings.TrimSpace(text)
 	if text == "" {
 		return nil
 	}
 	runes := []rune(text)
-	if strings.Contains(text, "```") || strings.Count(text, "\n") >= 4 || len(runes) > 260 || len(runes) <= 22 {
+	if strings.Contains(text, "```") || strings.Contains(text, "\n- ") || strings.Contains(text, "\n1. ") || len(runes) > 320 || len(runes) <= 22 {
 		return []string{text}
 	}
 	matches := sentenceSplitRe.FindAllString(text, -1)
