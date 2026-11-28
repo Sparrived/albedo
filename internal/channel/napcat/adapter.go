@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"html"
 	"io"
 	"log/slog"
 	"math/rand"
@@ -436,6 +437,22 @@ func (a *Adapter) parseSegments(ctx context.Context, raw json.RawMessage, fallba
 			} else {
 				text.WriteString("[合并转发消息]")
 			}
+		case "json":
+			if card := parseJSONCard(strVal(seg.Data["data"])); card != "" {
+				text.WriteString(card)
+			} else {
+				text.WriteString("[卡片消息]")
+			}
+		case "xml":
+			if card := parseXMLCard(strVal(seg.Data["data"])); card != "" {
+				text.WriteString(card)
+			} else {
+				text.WriteString("[XML卡片消息]")
+			}
+		case "video":
+			text.WriteString("[视频]")
+		case "record":
+			text.WriteString("[语音消息]")
 		}
 	}
 	return text.String(), media, addressed, mentionedOther, replyID
@@ -561,6 +578,22 @@ func (a *Adapter) extractForwardNodeText(ctx context.Context, raw json.RawMessag
 			} else {
 				out.WriteString("[嵌套转发]")
 			}
+		case "json":
+			if card := parseJSONCard(strVal(s.Data["data"])); card != "" {
+				out.WriteString(card)
+			} else {
+				out.WriteString("[卡片消息]")
+			}
+		case "xml":
+			if card := parseXMLCard(strVal(s.Data["data"])); card != "" {
+				out.WriteString(card)
+			} else {
+				out.WriteString("[XML卡片消息]")
+			}
+		case "video":
+			out.WriteString("[视频]")
+		case "record":
+			out.WriteString("[语音消息]")
 		}
 	}
 	res := strings.TrimSpace(out.String())
@@ -599,6 +632,22 @@ func extractPlainMessageText(raw json.RawMessage, fallback string) string {
 			} else {
 				out.WriteString("[合并转发]")
 			}
+		case "json":
+			if card := parseJSONCard(strVal(s.Data["data"])); card != "" {
+				out.WriteString(card)
+			} else {
+				out.WriteString("[卡片消息]")
+			}
+		case "xml":
+			if card := parseXMLCard(strVal(s.Data["data"])); card != "" {
+				out.WriteString(card)
+			} else {
+				out.WriteString("[XML卡片消息]")
+			}
+		case "video":
+			out.WriteString("[视频]")
+		case "record":
+			out.WriteString("[语音消息]")
 		}
 	}
 	res := strings.TrimSpace(out.String())
@@ -1301,6 +1350,189 @@ func toIntOrString(s string) any {
 		return n
 	}
 	return s
+}
+
+var (
+	xmlAttrBriefRe   = regexp.MustCompile(`brief="([^"]+)"`)
+	xmlAttrURLRe     = regexp.MustCompile(`url="([^"]+)"`)
+	xmlTagTitleRe    = regexp.MustCompile(`<title[^>]*>([^<]+)</title>`)
+	xmlTagSummaryRe  = regexp.MustCompile(`<summary[^>]*>([^<]+)</summary>`)
+)
+
+// parseJSONCard extracts readable source/title/description/URL fields from QQ Ark JSON cards
+// (Bilibili miniapps, news/link shares, music cards, location cards, multimsg previews, etc.).
+func parseJSONCard(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if !strings.HasPrefix(s, "{") {
+		s = strings.TrimSpace(html.UnescapeString(s))
+	}
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(s), &doc); err != nil {
+		// Retry after HTML unescaping in case CQ entities like &#44; or &amp; were inside JSON.
+		unesc := strings.TrimSpace(html.UnescapeString(s))
+		if err2 := json.Unmarshal([]byte(unesc), &doc); err2 != nil {
+			return ""
+		}
+	}
+
+	prompt := cleanCardField(strVal(doc["prompt"]))
+	topDesc := cleanCardField(strVal(doc["desc"]))
+
+	var tag, title, desc, link, extra string
+	if meta, ok := doc["meta"].(map[string]any); ok {
+		// 1. Mini-program share (e.g. Bilibili / Xiaohongshu / Zhihu / Weibo)
+		if d1, ok := meta["detail_1"].(map[string]any); ok {
+			tag = firstNonEmpty(cleanCardField(strVal(d1["title"])), cleanCardField(strVal(d1["desc"])))
+			desc = cleanCardField(strVal(d1["desc"]))
+			if tag == desc {
+				tag = ""
+			}
+			link = firstNonEmpty(cleanCardField(strVal(d1["qqdocurl"])), cleanCardField(strVal(d1["url"])))
+			if host, ok := d1["host"].(map[string]any); ok {
+				if nick := cleanCardField(strVal(host["nick"])); nick != "" {
+					extra = "分享者: " + nick
+				}
+			}
+		}
+		// 2. Link / article share (com.tencent.structmsg news)
+		if news, ok := meta["news"].(map[string]any); ok {
+			tag = firstNonEmpty(tag, cleanCardField(strVal(news["tag"])))
+			title = firstNonEmpty(title, cleanCardField(strVal(news["title"])))
+			desc = firstNonEmpty(desc, cleanCardField(strVal(news["desc"])))
+			link = firstNonEmpty(link, cleanCardField(strVal(news["jumpUrl"])), cleanCardField(strVal(news["url"])))
+		}
+		// 3. Music share
+		if music, ok := meta["music"].(map[string]any); ok {
+			tag = firstNonEmpty(tag, cleanCardField(strVal(music["tag"])), "音乐")
+			title = firstNonEmpty(title, cleanCardField(strVal(music["title"])))
+			desc = firstNonEmpty(desc, cleanCardField(strVal(music["desc"])))
+			link = firstNonEmpty(link, cleanCardField(strVal(music["jumpUrl"])), cleanCardField(strVal(music["musicUrl"])))
+		}
+		// 4. Location share
+		if loc, ok := meta["Location.Search"].(map[string]any); ok {
+			tag = firstNonEmpty(tag, "位置")
+			title = firstNonEmpty(title, cleanCardField(strVal(loc["name"])))
+			desc = firstNonEmpty(desc, cleanCardField(strVal(loc["address"])))
+		}
+		// 5. Forwarded preview card (com.tencent.multimsg)
+		if det, ok := meta["detail"].(map[string]any); ok {
+			tag = firstNonEmpty(tag, cleanCardField(strVal(det["source"])))
+			title = firstNonEmpty(title, cleanCardField(strVal(det["summary"])))
+			if items, ok := det["news"].([]any); ok && len(items) > 0 {
+				var previews []string
+				for i, it := range items {
+					if i >= 4 {
+						break
+					}
+					if m, ok := it.(map[string]any); ok {
+						if txt := cleanCardField(strVal(m["text"])); txt != "" {
+							previews = append(previews, txt)
+						}
+					}
+				}
+				if len(previews) > 0 {
+					desc = firstNonEmpty(desc, strings.Join(previews, " / "))
+				}
+			}
+		}
+		// 6. Generic fallback across any other meta.<subobject>
+		if title == "" && desc == "" && link == "" {
+			for _, v := range meta {
+				sub, ok := v.(map[string]any)
+				if !ok {
+					continue
+				}
+				tag = firstNonEmpty(tag, cleanCardField(strVal(sub["tag"])), cleanCardField(strVal(sub["source"])))
+				title = firstNonEmpty(title, cleanCardField(strVal(sub["title"])), cleanCardField(strVal(sub["name"])))
+				desc = firstNonEmpty(desc, cleanCardField(strVal(sub["desc"])), cleanCardField(strVal(sub["summary"])), cleanCardField(strVal(sub["text"])))
+				link = firstNonEmpty(link, cleanCardField(strVal(sub["jumpUrl"])), cleanCardField(strVal(sub["qqdocurl"])), cleanCardField(strVal(sub["url"])), cleanCardField(strVal(sub["link"])))
+			}
+		}
+	}
+
+	if tag == "" && topDesc != "" && topDesc != desc && topDesc != title {
+		tag = topDesc
+	}
+
+	var parts []string
+	if title != "" {
+		parts = append(parts, title)
+	}
+	if desc != "" && desc != title {
+		parts = append(parts, desc)
+	}
+	if extra != "" {
+		parts = append(parts, extra)
+	}
+	if link != "" {
+		parts = append(parts, "链接: "+link)
+	}
+
+	header := "分享卡片"
+	if tag != "" {
+		header += " | " + tag
+	}
+	if len(parts) > 0 {
+		return fmt.Sprintf("[%s] %s", header, strings.Join(parts, " | "))
+	}
+	if prompt != "" {
+		return fmt.Sprintf("[%s] %s", header, prompt)
+	}
+	return ""
+}
+
+func parseXMLCard(raw string) string {
+	s := strings.TrimSpace(html.UnescapeString(raw))
+	if s == "" {
+		return ""
+	}
+	var parts []string
+	if m := xmlTagTitleRe.FindStringSubmatch(s); len(m) > 1 {
+		if t := cleanCardField(m[1]); t != "" {
+			parts = append(parts, t)
+		}
+	}
+	if m := xmlTagSummaryRe.FindStringSubmatch(s); len(m) > 1 {
+		if d := cleanCardField(m[1]); d != "" {
+			parts = append(parts, d)
+		}
+	}
+	if m := xmlAttrURLRe.FindStringSubmatch(s); len(m) > 1 {
+		if u := cleanCardField(m[1]); u != "" {
+			parts = append(parts, "链接: "+u)
+		}
+	}
+	if len(parts) > 0 {
+		return "[XML卡片] " + strings.Join(parts, " | ")
+	}
+	if m := xmlAttrBriefRe.FindStringSubmatch(s); len(m) > 1 {
+		if b := cleanCardField(m[1]); b != "" {
+			return "[XML卡片] " + b
+		}
+	}
+	return ""
+}
+
+func cleanCardField(s string) string {
+	s = strings.TrimSpace(html.UnescapeString(s))
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	if len([]rune(s)) > 200 {
+		s = string([]rune(s)[:200]) + "…"
+	}
+	return s
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 var sentenceSplitRe = regexp.MustCompile(`([^。！？!?～\n]+(?:[。！？!?～]+|$))`)

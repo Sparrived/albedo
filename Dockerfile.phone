@@ -10,7 +10,7 @@ RUN sed -i 's|deb.debian.org|mirrors.tuna.tsinghua.edu.cn|g; s|security.debian.o
     && rm -rf /var/lib/apt/lists/*
 
 ARG SCRCPY_VERSION=5.0.1
-COPY vendor/scrcpy.tar.gz /tmp/scrcpy.tar.gz
+COPY third_party/scrcpy.tar.gz /tmp/scrcpy.tar.gz
 RUN tar -xzf /tmp/scrcpy.tar.gz -C /opt \
     && rm -f /tmp/scrcpy.tar.gz \
     && mv /opt/scrcpy-linux-x86_64-v${SCRCPY_VERSION} /opt/scrcpy \

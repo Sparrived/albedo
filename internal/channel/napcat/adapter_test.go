@@ -36,6 +36,45 @@ func TestSplitForDeliveryAndTypingDelay(t *testing.T) {
 	}
 }
 
+func TestParseJSONAndXMLCards(t *testing.T) {
+	// 1. Bilibili mini-program JSON card (detail_1)
+	biliJSON := `{"app":"com.tencent.miniapp_01","desc":"哔哩哔哩","prompt":"[QQ小程序]哔哩哔哩","meta":{"detail_1":{"title":"哔哩哔哩","desc":"猫猫为什么这么可爱","qqdocurl":"https://b23.tv/abc123?share_source=copy_web","host":{"nick":"临雀"}}}}`
+	got := parseJSONCard(biliJSON)
+	if !strings.Contains(got, "哔哩哔哩") || !strings.Contains(got, "猫猫为什么这么可爱") || !strings.Contains(got, "https://b23.tv/abc123") {
+		t.Fatalf("unexpected bilibili card summary: %q", got)
+	}
+
+	// 2. News / link share card (structmsg news) with HTML-escaped entities
+	newsJSON := `{&quot;app&quot;:&quot;com.tencent.structmsg&quot;,&quot;prompt&quot;:&quot;[分享]Albedo&quot;,&quot;meta&quot;:{&quot;news&quot;:{&quot;tag&quot;:&quot;GitHub&quot;,&quot;title&quot;:&quot;Sparrived/albedo&quot;,&quot;desc&quot;:&quot;Autonomous companion runtime&quot;,&quot;jumpUrl&quot;:&quot;https://github.com/Sparrived/albedo&quot;}}}`
+	gotNews := parseJSONCard(newsJSON)
+	if !strings.Contains(gotNews, "GitHub") || !strings.Contains(gotNews, "Sparrived/albedo") || !strings.Contains(gotNews, "https://github.com/Sparrived/albedo") {
+		t.Fatalf("unexpected news card summary: %q", gotNews)
+	}
+
+	// 3. Music card
+	musicJSON := `{"app":"com.tencent.structmsg","meta":{"music":{"tag":"网易云音乐","title":"星茶会","desc":"灰澈","jumpUrl":"https://music.163.com/song?id=12345"}}}`
+	gotMusic := parseJSONCard(musicJSON)
+	if !strings.Contains(gotMusic, "网易云音乐") || !strings.Contains(gotMusic, "星茶会") || !strings.Contains(gotMusic, "灰澈") {
+		t.Fatalf("unexpected music card summary: %q", gotMusic)
+	}
+
+	// 4. Plain message extraction (used in reply quotes) preserves parsed JSON card
+	rawSegs, _ := json.Marshal([]map[string]any{
+		{"type": "json", "data": map[string]any{"data": biliJSON}},
+	})
+	plain := extractPlainMessageText(rawSegs, "")
+	if !strings.Contains(plain, "猫猫为什么这么可爱") || !strings.Contains(plain, "https://b23.tv/abc123") {
+		t.Fatalf("expected extractPlainMessageText to parse json card, got %q", plain)
+	}
+
+	// 5. XML card
+	xmlCard := `<?xml version='1.0' encoding='UTF-8'?><msg brief="[分享]测试" url="https://example.com/a"><item><title>测试标题</title><summary>测试简介</summary></item></msg>`
+	gotXML := parseXMLCard(xmlCard)
+	if !strings.Contains(gotXML, "测试标题") || !strings.Contains(gotXML, "https://example.com/a") {
+		t.Fatalf("unexpected xml card summary: %q", gotXML)
+	}
+}
+
 func TestAlbedoMarkdownCardDetectionAndHTML(t *testing.T) {
 	if ShouldRenderAsCard("在呢在呢，刚写完代码！") {
 		t.Fatal("casual short text should not trigger card rendering")
