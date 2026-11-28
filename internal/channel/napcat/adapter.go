@@ -300,7 +300,7 @@ func (a *Adapter) handleMessageEvent(ctx context.Context, raw []byte) {
 		speaker = uid
 	}
 
-	content, media, segAddressed, replyID := a.parseSegments(ctx, ev.Message, ev.RawMessage, self)
+	content, media, segAddressed, mentionedOther, replyID := a.parseSegments(ctx, ev.Message, ev.RawMessage, self)
 	if segAddressed || (a.being.Config.Name != "" && strings.Contains(content, a.being.Config.Name)) {
 		addressed = true
 	}
@@ -319,31 +319,33 @@ func (a *Adapter) handleMessageEvent(ctx context.Context, raw []byte) {
 
 	msgID := idString(ev.MessageID)
 	a.being.Submit(core.Event{
-		ID:              fmt.Sprintf("qq:%s:%s", chID, msgID),
-		Source:          "qq",
-		Channel:         chID,
-		Actor:           core.Actor{ID: uid, Name: speaker, IsMaster: uid == strings.TrimSpace(a.cfg.MasterID), IsBot: a.knownBots[uid]},
-		Kind:            "message",
-		Content:         strings.TrimSpace(content),
-		Media:           media,
-		PlatformMsgID:   msgID,
-		ReplyToSummary:  replySummary,
-		AddressedToSelf: addressed,
-		Timestamp:       time.Now().UTC(),
+		ID:               fmt.Sprintf("qq:%s:%s", chID, msgID),
+		Source:           "qq",
+		Channel:          chID,
+		Actor:            core.Actor{ID: uid, Name: speaker, IsMaster: uid == strings.TrimSpace(a.cfg.MasterID), IsBot: a.knownBots[uid]},
+		Kind:             "message",
+		Content:          strings.TrimSpace(content),
+		Media:            media,
+		PlatformMsgID:    msgID,
+		ReplyToSummary:   replySummary,
+		AddressedToSelf:  addressed,
+		AddressedToOther: mentionedOther && !addressed,
+		Timestamp:        time.Now().UTC(),
 	})
 }
 
-func (a *Adapter) parseSegments(ctx context.Context, raw json.RawMessage, fallback string, selfID string) (string, []core.MediaAttachment, bool, string) {
+func (a *Adapter) parseSegments(ctx context.Context, raw json.RawMessage, fallback string, selfID string) (string, []core.MediaAttachment, bool, bool, string) {
 	var segs []struct {
 		Type string         `json:"type"`
 		Data map[string]any `json:"data"`
 	}
 	if err := json.Unmarshal(raw, &segs); err != nil {
-		return fallback, nil, false, ""
+		return fallback, nil, false, false, ""
 	}
 	var text strings.Builder
 	var media []core.MediaAttachment
 	addressed := false
+	mentionedOther := false
 	replyID := ""
 
 	for _, seg := range segs {
@@ -354,6 +356,8 @@ func (a *Adapter) parseSegments(ctx context.Context, raw json.RawMessage, fallba
 			qq := idString(seg.Data["qq"])
 			if qq == selfID || qq == "all" {
 				addressed = true
+			} else if qq != "" {
+				mentionedOther = true
 			}
 			if qq != "" {
 				text.WriteString("@" + qq + " ")
@@ -411,7 +415,7 @@ func (a *Adapter) parseSegments(ctx context.Context, raw json.RawMessage, fallba
 			text.WriteString("[合并转发消息]")
 		}
 	}
-	return text.String(), media, addressed, replyID
+	return text.String(), media, addressed, mentionedOther, replyID
 }
 
 func (a *Adapter) fetchReplySummary(ctx context.Context, msgID, selfID string) (string, bool) {

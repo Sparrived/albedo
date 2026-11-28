@@ -275,4 +275,42 @@ func TestStickerCaptionCacheAndUnaddressedFollowUpCap(t *testing.T) {
 	if len(ch2.sent) != 3 || prov2.calls != 3 {
 		t.Fatalf("expected 1 addressed + 2 unaddressed replies (cap=2), got sent=%d calls=%d", len(ch2.sent), prov2.calls)
 	}
+
+	// 3. Parallel group threads (Shenzhou rocket regression test):
+	// Master asks Yuebai -> bystander @mentions another bot -> another bot replies to bystander ->
+	// Master follows up WITHOUT @ -> Yuebai MUST still reply, while ignoring the side-thread (0 extra LLM calls)!
+	prov3 := &scriptProvider{replies: []*llm.ChatResult{
+		{ToolCalls: []llm.ToolCall{{ID: "s1", Name: "send_message", Arguments: replyArgs("载荷专家负责操作空间站实验设备喵")}}},
+		{ToolCalls: []llm.ToolCall{{ID: "s2", Name: "send_message", Arguments: replyArgs("升空段基本都是全自动飞的喵")}}},
+	}}
+	being3, ch3 := newTestBeing(t, prov3)
+
+	being3.ProcessBatch(context.Background(), []core.Event{{
+		ID: "sz1", Source: "qq", Channel: "qq:group:700",
+		Actor: core.Actor{ID: "10001", Name: "临雀", IsMaster: true}, Kind: "message",
+		Content: "月白，载荷专家是什么意思", AddressedToSelf: true, Timestamp: time.Now().UTC(),
+	}})
+	// Side thread: bystander @mentions Yuki, then Yuki replies to bystander (NOT Yuebai)
+	being3.ProcessBatch(context.Background(), []core.Event{{
+		ID: "sz2", Source: "qq", Channel: "qq:group:700",
+		Actor: core.Actor{ID: "30003", Name: "前前前世"}, Kind: "message",
+		Content: "@3580583831 就不能是变帅了吗", AddressedToOther: true, Timestamp: time.Now().UTC(),
+	}})
+	being3.ProcessBatch(context.Background(), []core.Event{{
+		ID: "sz3", Source: "qq", Channel: "qq:group:700",
+		Actor: core.Actor{ID: "3580583831", Name: "BOT yuki", IsBot: true}, Kind: "message",
+		Content: "前前哥哥脸皮倒是变厚不少呢", Timestamp: time.Now().UTC(),
+	}})
+	if prov3.calls != 1 {
+		t.Fatalf("expected side-thread (@other + unaddressed bot) to consume 0 LLM calls, got %d", prov3.calls)
+	}
+	// Master follows up without mentioning Yuebai -> dedicated partner window MUST wake her!
+	being3.ProcessBatch(context.Background(), []core.Event{{
+		ID: "sz4", Source: "qq", Channel: "qq:group:700",
+		Actor: core.Actor{ID: "10001", Name: "临雀", IsMaster: true}, Kind: "message",
+		Content: "那神舟火箭上天需要人为操控吗", AddressedToSelf: false, Timestamp: time.Now().UTC(),
+	}})
+	if len(ch3.sent) != 2 || prov3.calls != 2 {
+		t.Fatalf("expected master follow-up to wake Yuebai seamlessly, got sent=%d calls=%d", len(ch3.sent), prov3.calls)
+	}
 }

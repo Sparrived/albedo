@@ -329,12 +329,14 @@ func (b *Being) ProcessBatch(ctx context.Context, batch []Event) {
 
 	directTrigger := false
 	botOnlyTurn := false
+	partnerTurn := false
 	isGroupMsg := strings.Contains(primary.Channel, ":group:") && (primary.Kind == "message" || primary.Kind == "poke")
 
 	if isGroupMsg {
-		decision, botOnly, inConv := b.Guard.DecideGroupBatch(primary.Channel, batch, now.UTC())
+		decision, botOnly, inConv, fromPartner := b.Guard.DecideGroupBatch(primary.Channel, batch, now.UTC())
 		botOnlyTurn = botOnly
 		directTrigger = inConv
+		partnerTurn = fromPartner
 		switch decision {
 		case DecisionStoreOnly:
 			return
@@ -345,34 +347,43 @@ func (b *Being) ProcessBatch(ctx context.Context, batch []Event) {
 			}
 			// Ambient glance decided to join: allow one unprompted group send (proactive budget applies).
 			directTrigger = false
+			partnerTurn = false
 		case DecisionRunMain:
 		}
 	} else {
 		for _, ev := range batch {
 			if ev.AddressedToSelf || strings.Contains(ev.Channel, ":private:") || ev.Source == "cli" {
 				directTrigger = true
+				partnerTurn = true
 				break
 			}
 		}
 	}
 
 	anyAddressed := false
+	var humanActors []string
+	seenActors := make(map[string]bool)
 	for _, ev := range batch {
 		if ev.AddressedToSelf {
 			anyAddressed = true
-			break
+		}
+		if ev.Actor.ID != "" && !ev.Actor.IsBot && !seenActors[ev.Actor.ID] {
+			seenActors[ev.Actor.ID] = true
+			humanActors = append(humanActors, ev.Actor.ID)
 		}
 	}
 
 	includeWorkContext := primary.Source == "wake" || primary.Source == "job" || strings.HasPrefix(primary.Source, "sensor") || primary.Channel == "internal"
 	systemPrompt := b.buildSystemPrompt(now, includeWorkContext)
-	messages := b.buildTurnMessages(batch, now)
+	messages := b.buildTurnMessages(batch, now, partnerTurn)
 
 	tc := &TurnContext{
 		Being:          b,
 		TriggerChannel: primary.Channel,
 		DirectTrigger:  directTrigger,
 		AddressedTurn:  anyAddressed,
+		PartnerTurn:    partnerTurn,
+		TriggerActors:  humanActors,
 		BotOnlyTurn:    botOnlyTurn,
 		TriggerEventID: primary.ID,
 	}
@@ -591,7 +602,7 @@ func (b *Being) buildSystemPrompt(now time.Time, includeWorkContext bool) string
 	return strings.Join(sections, "\n\n")
 }
 
-func (b *Being) buildTurnMessages(batch []Event, now time.Time) []llm.Message {
+func (b *Being) buildTurnMessages(batch []Event, now time.Time, partnerTurn bool) []llm.Message {
 	primary := batch[len(batch)-1]
 	batchIDs := make(map[string]bool, len(batch))
 	for _, ev := range batch {
@@ -658,7 +669,11 @@ func (b *Being) buildTurnMessages(batch []Event, now time.Time) []llm.Message {
 			}
 		}
 		if strings.Contains(primary.Channel, ":group:") && !anyAddressed {
-			textBuf.WriteString(fmt.Sprintf("[群聊续话（未点名） | 时间=%s | 通道=%s]\n（这批消息没直接叫你，只是刚聊过顺耳听到；真接得上再说，别人互聊或随口一声感叹就安心听着，不必每句都接）\n", nowStamp, primary.Channel))
+			if partnerTurn {
+				textBuf.WriteString(fmt.Sprintf("[群聊追问（刚在和你对话） | 时间=%s | 通道=%s]\n", nowStamp, primary.Channel))
+			} else {
+				textBuf.WriteString(fmt.Sprintf("[群聊续话（未点名） | 时间=%s | 通道=%s]\n（这批消息没直接叫你，只是刚聊过顺耳听到；真接得上再说，别人互聊或随口一声感叹就安心听着，不必每句都接）\n", nowStamp, primary.Channel))
+			}
 		} else {
 			textBuf.WriteString(fmt.Sprintf("[新消息 | 时间=%s | 通道=%s]\n", nowStamp, primary.Channel))
 		}

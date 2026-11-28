@@ -29,8 +29,9 @@ type Event struct {
 	Content         string
 	Media           []MediaAttachment
 	PlatformMsgID   string
-	ReplyToSummary  string
-	AddressedToSelf bool // true when explicitly @mentioned, private chat, or poked
-	Timestamp       time.Time
-	Meta            map[string]any
+	ReplyToSummary   string
+	AddressedToSelf  bool // true when explicitly @mentioned, private chat, or poked
+	AddressedToOther bool // true when explicitly @mentioning someone else (and not self)
+	Timestamp        time.Time
+	Meta             map[string]any
 }

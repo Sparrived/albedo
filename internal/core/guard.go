@@ -37,6 +37,7 @@ type GuardOptions struct {
 
 type groupState struct {
 	activeUntil        time.Time
+	partnerActiveUntil map[string]time.Time // actorID -> dedicated follow-up window so side-chatter never drops an active partner
 	silentStreak       int
 	unaddressedReplies int
 	ambientCount       int
@@ -92,10 +93,17 @@ func NewGuard(opts GuardOptions) *Guard {
 func (g *Guard) stateLocked(ch string) *groupState {
 	st := g.grp[ch]
 	if st == nil {
-		st = &groupState{}
+		st = &groupState{partnerActiveUntil: make(map[string]time.Time)}
 		g.grp[ch] = st
 	}
 	return st
+}
+
+func (g *Guard) partnerWindow() time.Duration {
+	if g.opts.ActiveWindow > 120*time.Second {
+		return g.opts.ActiveWindow
+	}
+	return 120 * time.Second
 }
 
 // NoteIncoming checks whether an addressed group message asks the agent to quiet down.
@@ -117,25 +125,31 @@ func (g *Guard) NoteIncoming(ev Event) {
 }
 
 // DecideGroupBatch decides whether a coalesced group message batch should:
-// - wake the main loop (directly addressed or continuing an active conversation window),
+// - wake the main loop (directly addressed, active conversation partner follow-up, or group active window),
 // - run a cheap ambient glance, or
 // - just stay stored in history with 0 LLM calls.
 //
-// Also returns botOnly=true when every event in the batch came from another bot,
-// and inConversation=true when the wake is part of a direct/active conversation.
-func (g *Guard) DecideGroupBatch(ch string, batch []Event, now time.Time) (decision GroupDecision, botOnly bool, inConversation bool) {
+// Also returns:
+// - botOnly=true when every event in the batch came from another bot,
+// - inConversation=true when the wake is part of a direct/active conversation,
+// - fromActivePartner=true when the message came from someone actively conversing with the being.
+func (g *Guard) DecideGroupBatch(ch string, batch []Event, now time.Time) (decision GroupDecision, botOnly bool, inConversation bool, fromActivePartner bool) {
 	if !strings.Contains(ch, ":group:") {
-		return DecisionRunMain, false, true
+		return DecisionRunMain, false, true, true
 	}
 
 	hasHuman := false
 	addressed := false
+	allAddressedToOther := len(batch) > 0
 	for _, ev := range batch {
 		if !ev.Actor.IsBot {
 			hasHuman = true
 		}
 		if ev.AddressedToSelf {
 			addressed = true
+		}
+		if !ev.AddressedToOther || ev.AddressedToSelf {
+			allAddressedToOther = false
 		}
 	}
 	botOnly = !hasHuman
@@ -153,13 +167,24 @@ func (g *Guard) DecideGroupBatch(ch string, batch []Event, now time.Time) (decis
 	// Standalone stickers (sub_type=1 / mface with no text or normal images) are cached into history
 	// without waking the main LLM or triggering a reply.
 	if IsStickerOnlyBatch(batch) {
-		return DecisionStoreOnly, botOnly, false
+		return DecisionStoreOnly, botOnly, false, false
 	}
 
-	// If this batch is purely from other bots, enforce bounded banter to prevent ping-pong loops.
+	// Messages explicitly @mentioning someone else (and not self) belong to another thread:
+	// store them without waking or disturbing any active conversation partner window.
+	if allAddressedToOther {
+		return DecisionStoreOnly, botOnly, false, false
+	}
+
+	// If this batch is purely from other bots:
+	// - never wake on unaddressed bot side-chatter (e.g. another bot bantering with someone else),
+	// - enforce bounded banter when addressed to prevent ping-pong loops.
 	if botOnly {
+		if !addressed {
+			return DecisionStoreOnly, true, false, false
+		}
 		if now.Before(st.botCooldownUntil) || st.botChain >= g.opts.MaxBotChain {
-			return DecisionStoreOnly, true, false
+			return DecisionStoreOnly, true, false, false
 		}
 	}
 
@@ -169,31 +194,48 @@ func (g *Guard) DecideGroupBatch(ch string, batch []Event, now time.Time) (decis
 		st.silentStreak = 0
 		st.unaddressedReplies = 0
 		st.activeUntil = now.Add(g.opts.ActiveWindow)
-		return DecisionRunMain, botOnly, true
+		pw := g.partnerWindow()
+		for _, ev := range batch {
+			if ev.Actor.ID != "" && !ev.Actor.IsBot {
+				st.partnerActiveUntil[ev.Actor.ID] = now.Add(pw)
+			}
+		}
+		return DecisionRunMain, botOnly, true, true
 	}
 
-	// 2. Currently in the sliding Active Window (conversation continuity without needing @ every line).
+	// 2. Active conversation partner follow-up (isolated from other group members' side-chatter).
+	for _, ev := range batch {
+		if ev.Actor.ID != "" && !ev.Actor.IsBot {
+			if until, ok := st.partnerActiveUntil[ev.Actor.ID]; ok && now.Before(until) {
+				st.ambientCount = 0
+				st.silentStreak = 0
+				return DecisionRunMain, false, true, true
+			}
+		}
+	}
+
+	// 3. Currently in the sliding group Active Window (conversation continuity without needing @ every line).
 	if now.Before(st.activeUntil) {
 		st.ambientCount = 0
-		return DecisionRunMain, botOnly, true
+		return DecisionRunMain, botOnly, true, false
 	}
 
-	// 3. Ambient / lurking mode: accumulate messages with zero LLM calls; glance occasionally.
+	// 4. Ambient / lurking mode: accumulate messages with zero LLM calls; glance occasionally.
 	if hasHuman {
 		st.ambientCount += len(batch)
 	}
 	if g.opts.GlanceCooldown <= 0 {
-		return DecisionStoreOnly, botOnly, false
+		return DecisionStoreOnly, botOnly, false, false
 	}
 	if !g.proactiveAllowedLocked(st, now) {
-		return DecisionStoreOnly, botOnly, false
+		return DecisionStoreOnly, botOnly, false, false
 	}
 	if st.ambientCount >= g.opts.GlanceMinMessages && (st.lastGlanceAt.IsZero() || now.Sub(st.lastGlanceAt) >= g.opts.GlanceCooldown) {
 		st.ambientCount = 0
 		st.lastGlanceAt = now
-		return DecisionGlance, botOnly, false
+		return DecisionGlance, botOnly, false, false
 	}
-	return DecisionStoreOnly, botOnly, false
+	return DecisionStoreOnly, botOnly, false, false
 }
 
 // IsStickerOnlyBatch reports whether every event in batch contains only sticker media
@@ -215,10 +257,10 @@ func IsStickerOnlyBatch(batch []Event) bool {
 	return true
 }
 
-// MarkSpoke updates the Active Window after the agent sends a message in a group,
-// caps consecutive unaddressed follow-up replies to avoid infinite renewal,
+// MarkSpoke updates group & partner Active Windows after the agent sends a message in a group,
+// caps consecutive unaddressed bystander replies to avoid infinite renewal,
 // and updates botChain when replying to a bot-only turn.
-func (g *Guard) MarkSpoke(ch string, botOnlyTurn bool, addressedTurn bool, now time.Time) {
+func (g *Guard) MarkSpoke(ch string, botOnlyTurn bool, directPartner bool, partnerIDs []string, now time.Time) {
 	if !strings.Contains(ch, ":group:") {
 		return
 	}
@@ -227,9 +269,15 @@ func (g *Guard) MarkSpoke(ch string, botOnlyTurn bool, addressedTurn bool, now t
 	st := g.stateLocked(ch)
 	st.silentStreak = 0
 	st.ambientCount = 0
-	if addressedTurn {
+	if directPartner {
 		st.unaddressedReplies = 0
 		st.activeUntil = now.Add(g.opts.ActiveWindow)
+		pw := g.partnerWindow()
+		for _, id := range partnerIDs {
+			if id != "" {
+				st.partnerActiveUntil[id] = now.Add(pw)
+			}
+		}
 	} else {
 		st.unaddressedReplies++
 		if st.unaddressedReplies >= g.opts.MaxUnaddressedReplies {
@@ -252,7 +300,8 @@ func (g *Guard) MarkSpoke(ch string, botOnlyTurn bool, addressedTurn bool, now t
 }
 
 // MarkSilent records that the agent chose not to speak during a group turn.
-// After two consecutive silent turns, exit the Active Window early and return to lurking.
+// After two consecutive silent turns, exit the global Active Window early without
+// wiping dedicated active-partner windows belonging to other group members.
 func (g *Guard) MarkSilent(ch string) {
 	if !strings.Contains(ch, ":group:") {
 		return

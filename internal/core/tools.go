@@ -19,13 +19,15 @@ type ToolResult struct {
 
 // TurnContext gives a Tool access to the current turn's trigger context.
 type TurnContext struct {
-	Being          *Being
-	TriggerChannel string
-	DirectTrigger  bool // true when replying inside a direct or active conversation on TriggerChannel
-	AddressedTurn  bool // true when at least one triggering event explicitly addressed the being
-	BotOnlyTurn    bool // true when the turn was triggered exclusively by another bot
-	TriggerEventID string
-	SentCount      int
+	Being            *Being
+	TriggerChannel   string
+	DirectTrigger    bool     // true when replying inside a direct or active conversation on TriggerChannel
+	AddressedTurn    bool     // true when at least one triggering event explicitly addressed the being
+	PartnerTurn      bool     // true when addressed OR continuing with an active conversation partner
+	TriggerActors    []string // human actor IDs in the triggering batch
+	BotOnlyTurn      bool     // true when the turn was triggered exclusively by another bot
+	TriggerEventID   string
+	SentCount        int
 }
 
 // Tool is a single callable capability exposed to the LLM.
