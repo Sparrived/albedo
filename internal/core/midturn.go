@@ -1,0 +1,243 @@
+package core
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/Sparrived/albedo/internal/llm"
+	"github.com/Sparrived/albedo/internal/memory"
+)
+
+// activeTurnInbox buffers same-channel chat events that arrive while a
+// multi-step ProcessBatch turn is running. Access is serialized by Being.activeMu.
+type activeTurnInbox struct {
+	channel         string
+	isGroup         bool
+	requesterActors map[string]bool
+	stash           []Event
+	flushPending    bool
+}
+
+func (b *Being) attachActiveTurn(channel string, isGroup bool, requesterActors []string) *activeTurnInbox {
+	if channel == "" || channel == "internal" {
+		return nil
+	}
+	req := make(map[string]bool, len(requesterActors))
+	for _, id := range requesterActors {
+		if id != "" {
+			req[id] = true
+		}
+	}
+	inbox := &activeTurnInbox{
+		channel:         channel,
+		isGroup:         isGroup,
+		requesterActors: req,
+	}
+	b.activeMu.Lock()
+	b.activeTurn = inbox
+	b.activeMu.Unlock()
+	return inbox
+}
+
+func (b *Being) detachActiveTurn(inbox *activeTurnInbox) []Event {
+	if inbox == nil {
+		return nil
+	}
+	b.activeMu.Lock()
+	if b.activeTurn == inbox {
+		b.activeTurn = nil
+	}
+	unflushed := inbox.stash
+	inbox.stash = nil
+	inbox.flushPending = false
+	b.activeMu.Unlock()
+	return unflushed
+}
+
+// tryInterceptActiveTurn captures incoming same-channel chat batches into the
+// currently running turn's inbox. Returns true if intercepted.
+func (b *Being) tryInterceptActiveTurn(batch []Event) bool {
+	if len(batch) == 0 {
+		return false
+	}
+	ch := batch[0].Channel
+	if ch == "" || ch == "internal" {
+		return false
+	}
+	for _, ev := range batch {
+		if ev.Channel != ch || (ev.Kind != "message" && ev.Kind != "poke") {
+			return false
+		}
+	}
+
+	b.activeMu.Lock()
+	defer b.activeMu.Unlock()
+	inbox := b.activeTurn
+	if inbox == nil || inbox.channel != ch {
+		return false
+	}
+	inbox.stash = append(inbox.stash, batch...)
+	if !inbox.isGroup {
+		inbox.flushPending = true
+		return true
+	}
+	if IsStickerOnlyBatch(batch) {
+		return true
+	}
+	for _, ev := range batch {
+		if ev.AddressedToSelf {
+			inbox.flushPending = true
+			break
+		}
+		if !ev.AddressedToOther && (ev.Actor.IsMaster || inbox.requesterActors[ev.Actor.ID]) {
+			inbox.flushPending = true
+			break
+		}
+	}
+	return true
+}
+
+func (b *Being) takeFlushedActiveTurn(inbox *activeTurnInbox) []Event {
+	if inbox == nil {
+		return nil
+	}
+	b.activeMu.Lock()
+	defer b.activeMu.Unlock()
+	if !inbox.flushPending || len(inbox.stash) == 0 {
+		return nil
+	}
+	flushed := inbox.stash
+	inbox.stash = nil
+	inbox.flushPending = false
+	return flushed
+}
+
+func (b *Being) persistEvents(batch []Event) {
+	for _, ev := range batch {
+		role := "event"
+		if ev.Kind == "message" || ev.Kind == "poke" {
+			role = "user"
+		}
+		_ = b.Store.AppendEvent(memory.HistoryEntry{
+			ID:        ev.ID,
+			Source:    ev.Source,
+			Channel:   ev.Channel,
+			Role:      role,
+			ActorID:   ev.Actor.ID,
+			ActorName: ev.Actor.Name,
+			Kind:      ev.Kind,
+			Content:   ev.Content,
+			MediaJSON: memory.EncodeMedia(ev.Media),
+			Timestamp: ev.Timestamp,
+		})
+	}
+}
+
+// injectMidTurnMessages drains any triggered mid-turn messages, persists them,
+// updates TurnContext trust/routing flags, and appends them as a single user
+// message at the tail of messages (preserving KV prompt cache on prior turns).
+func (b *Being) injectMidTurnMessages(
+	ctx context.Context,
+	inbox *activeTurnInbox,
+	tc *TurnContext,
+	messages *[]llm.Message,
+	seenActors map[string]bool,
+	pendingAssistantText string,
+) bool {
+	flushed := b.takeFlushedActiveTurn(inbox)
+	if len(flushed) == 0 {
+		return false
+	}
+	if strings.TrimSpace(pendingAssistantText) != "" {
+		*messages = append(*messages, llm.Message{Role: "assistant", Content: pendingAssistantText})
+	}
+	b.ensureStickerCaptions(ctx, flushed)
+	b.persistEvents(flushed)
+
+	for _, ev := range flushed {
+		if !ev.Actor.IsMaster {
+			// Prevent privilege escalation if a non-master injects into a master-started group turn.
+			tc.TriggerIsMaster = false
+		}
+		if ev.AddressedToSelf {
+			tc.AddressedTurn = true
+			tc.DirectTrigger = true
+		}
+		if ev.Actor.ID != "" && !ev.Actor.IsBot && !seenActors[ev.Actor.ID] {
+			seenActors[ev.Actor.ID] = true
+			tc.TriggerActors = append(tc.TriggerActors, ev.Actor.ID)
+		}
+	}
+
+	now := time.Now().In(b.Config.Location())
+	lines, imagePaths := formatEventLines(flushed, now)
+	header := fmt.Sprintf(
+		"[中途新消息 | 时间=%s | 通道=%s]\n（你正在处理手头任务时，当前通道新发来了以下消息。如果对方在补充要求、改主意、提供新线索或让你先停下，请顺势调整并回应；如果只是顺带的旁白，继续手头的事即可。）\n",
+		now.Format("2006-01-02 15:04 (Mon)"),
+		inbox.channel,
+	)
+	text := strings.TrimSpace(header + lines)
+	if len(imagePaths) > 0 {
+		parts := []llm.ContentPart{{Type: "text", Text: text}}
+		for _, p := range imagePaths {
+			parts = append(parts, llm.ContentPart{Type: "image_url", ImageURL: &llm.ImageURL{URL: p}})
+		}
+		*messages = append(*messages, llm.Message{Role: "user", Content: parts})
+	} else {
+		*messages = append(*messages, llm.Message{Role: "user", Content: text})
+	}
+	b.Logger.Info("mid-turn messages injected", "channel", inbox.channel, "count", len(flushed))
+	return true
+}
+
+func formatEventLines(batch []Event, now time.Time) (string, []string) {
+	var textBuf strings.Builder
+	var imagePaths []string
+	for _, ev := range batch {
+		ts := ev.Timestamp.In(now.Location()).Format("15:04:05")
+		who := ev.Actor.Name
+		if who == "" {
+			who = ev.Actor.ID
+		}
+		flags := ""
+		if ev.Actor.IsMaster {
+			flags += " [主人]"
+		}
+		if ev.AddressedToSelf {
+			flags += " [叫了你]"
+		}
+		if ev.PlatformMsgID != "" {
+			flags += fmt.Sprintf(" [msg_id=%s]", ev.PlatformMsgID)
+		}
+		if ev.ReplyToSummary != "" {
+			textBuf.WriteString(fmt.Sprintf("  (引用：%s)\n", ev.ReplyToSummary))
+		}
+		textBuf.WriteString(fmt.Sprintf("[%s] %s (id=%s)%s: %s\n", ts, who, ev.Actor.ID, flags, ev.Content))
+		for _, m := range ev.Media {
+			switch m.Kind {
+			case "sticker":
+				capText := strings.TrimSpace(m.Caption)
+				if capText == "" {
+					capText = "动画表情"
+				}
+				if m.Path != "" {
+					textBuf.WriteString(fmt.Sprintf("  [表情包: %s | 缓存位置: %s]\n", capText, m.Path))
+				} else {
+					textBuf.WriteString(fmt.Sprintf("  [表情包: %s]\n", capText))
+				}
+			case "image":
+				if m.Path != "" {
+					imagePaths = append(imagePaths, m.Path)
+					textBuf.WriteString(fmt.Sprintf("  [附带图片: %s]\n", m.Path))
+				}
+			default:
+				if m.Path != "" {
+					textBuf.WriteString(fmt.Sprintf("  [附带文件: %s (%s)]\n", m.Name, m.Path))
+				}
+			}
+		}
+	}
+	return textBuf.String(), imagePaths
+}

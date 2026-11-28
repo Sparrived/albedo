@@ -39,6 +39,10 @@ type Being struct {
 	batches    chan []Event
 	wakeNotify chan struct{}
 
+	// Active turn inbox for mid-turn same-channel message injection.
+	activeMu   sync.Mutex
+	activeTurn *activeTurnInbox
+
 	// Concurrency limiter for background shell jobs.
 	bgSem chan struct{}
 }
@@ -184,6 +188,9 @@ func (b *Being) flushChannel(chID string) {
 }
 
 func (b *Being) enqueueBatch(batch []Event) {
+	if b.tryInterceptActiveTurn(batch) {
+		return
+	}
 	select {
 	case b.batches <- batch:
 	default:
@@ -408,24 +415,7 @@ func (b *Being) ProcessBatch(ctx context.Context, batch []Event) {
 	b.ensureStickerCaptions(ctx, batch)
 
 	// Always persist incoming events first so history stays lossless even when lurking.
-	for _, ev := range batch {
-		role := "event"
-		if ev.Kind == "message" || ev.Kind == "poke" {
-			role = "user"
-		}
-		_ = b.Store.AppendEvent(memory.HistoryEntry{
-			ID:        ev.ID,
-			Source:    ev.Source,
-			Channel:   ev.Channel,
-			Role:      role,
-			ActorID:   ev.Actor.ID,
-			ActorName: ev.Actor.Name,
-			Kind:      ev.Kind,
-			Content:   ev.Content,
-			MediaJSON: memory.EncodeMedia(ev.Media),
-			Timestamp: ev.Timestamp,
-		})
-	}
+	b.persistEvents(batch)
 
 	directTrigger := false
 	botOnlyTurn := false
@@ -500,6 +490,13 @@ func (b *Being) ProcessBatch(ctx context.Context, batch []Event) {
 		maxSteps = 50
 	}
 
+	inbox := b.attachActiveTurn(primary.Channel, strings.Contains(primary.Channel, ":group:"), humanActors)
+	defer func() {
+		if unflushed := b.detachActiveTurn(inbox); len(unflushed) > 0 {
+			b.enqueueBatch(unflushed)
+		}
+	}()
+
 	var totalTokens int
 	var totalPrompt int
 	var totalCached int
@@ -524,6 +521,9 @@ func (b *Being) ProcessBatch(ctx context.Context, batch []Event) {
 			lastThought = strings.TrimSpace(res.Content)
 		}
 		if len(res.ToolCalls) == 0 {
+			if step < maxSteps-1 && b.injectMidTurnMessages(ctx, inbox, tc, &messages, seenActors, res.Content) {
+				continue
+			}
 			break
 		}
 
@@ -564,6 +564,9 @@ func (b *Being) ProcessBatch(ctx context.Context, batch []Event) {
 				parts = append(parts, llm.ContentPart{Type: "image_url", ImageURL: &llm.ImageURL{URL: p}})
 			}
 			messages = append(messages, llm.Message{Role: "user", Content: parts})
+		}
+		if step < maxSteps-1 && b.injectMidTurnMessages(ctx, inbox, tc, &messages, seenActors, "") {
+			allEndTurn = false
 		}
 		if allEndTurn {
 			break
@@ -798,50 +801,9 @@ func (b *Being) buildTurnMessages(batch []Event, now time.Time, partnerTurn bool
 		} else {
 			textBuf.WriteString(fmt.Sprintf("[新消息 | 时间=%s | 通道=%s]\n", nowStamp, primary.Channel))
 		}
-		for _, ev := range batch {
-			ts := ev.Timestamp.In(now.Location()).Format("15:04:05")
-			who := ev.Actor.Name
-			if who == "" {
-				who = ev.Actor.ID
-			}
-			flags := ""
-			if ev.Actor.IsMaster {
-				flags += " [主人]"
-			}
-			if ev.AddressedToSelf {
-				flags += " [叫了你]"
-			}
-			if ev.PlatformMsgID != "" {
-				flags += fmt.Sprintf(" [msg_id=%s]", ev.PlatformMsgID)
-			}
-			if ev.ReplyToSummary != "" {
-				textBuf.WriteString(fmt.Sprintf("  (引用：%s)\n", ev.ReplyToSummary))
-			}
-			textBuf.WriteString(fmt.Sprintf("[%s] %s (id=%s)%s: %s\n", ts, who, ev.Actor.ID, flags, ev.Content))
-			for _, m := range ev.Media {
-				switch m.Kind {
-				case "sticker":
-					capText := strings.TrimSpace(m.Caption)
-					if capText == "" {
-						capText = "动画表情"
-					}
-					if m.Path != "" {
-						textBuf.WriteString(fmt.Sprintf("  [表情包: %s | 缓存位置: %s]\n", capText, m.Path))
-					} else {
-						textBuf.WriteString(fmt.Sprintf("  [表情包: %s]\n", capText))
-					}
-				case "image":
-					if m.Path != "" {
-						imagePaths = append(imagePaths, m.Path)
-						textBuf.WriteString(fmt.Sprintf("  [附带图片: %s]\n", m.Path))
-					}
-				default:
-					if m.Path != "" {
-						textBuf.WriteString(fmt.Sprintf("  [附带文件: %s (%s)]\n", m.Name, m.Path))
-					}
-				}
-			}
-		}
+		lines, imgs := formatEventLines(batch, now)
+		textBuf.WriteString(lines)
+		imagePaths = append(imagePaths, imgs...)
 	}
 
 	if len(imagePaths) > 0 {
