@@ -69,7 +69,7 @@ loop:
   idle_wander_hours: 6
 
 guard:
-  max_tool_steps: 15
+  max_tool_steps: 50
   max_daily_wakes: 36
   group_proactive_per_hour: 2
   group_proactive_min_gap_seconds: 900

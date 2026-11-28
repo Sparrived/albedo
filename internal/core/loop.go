@@ -363,7 +363,7 @@ func (b *Being) ProcessBatch(ctx context.Context, batch []Event) {
 	toolDefs := b.Tools.Definitions()
 	maxSteps := b.Config.Guard.MaxToolSteps
 	if maxSteps <= 0 {
-		maxSteps = 15
+		maxSteps = 50
 	}
 
 	var totalTokens int
@@ -429,6 +429,12 @@ func (b *Being) ProcessBatch(ctx context.Context, batch []Event) {
 		}
 		if allEndTurn {
 			break
+		}
+		if maxSteps >= 6 && step == maxSteps-2 {
+			messages = append(messages, llm.Message{
+				Role:    "user",
+				Content: "（系统提示：本轮工具步数即将到达上限，还有最后 1 步。如果任务还没做完，请先用 send_message 汇报目前进度；若需要继续，可顺手用 schedule_wake 约个几秒后的自唤醒接着做。）",
+			})
 		}
 	}
 
