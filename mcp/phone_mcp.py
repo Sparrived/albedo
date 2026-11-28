@@ -1260,6 +1260,7 @@ class PhoneSession:
                 cmd = [
                     scrcpy_bin,
                     "--serial", self._serial,
+                    "--no-window",
                     "--no-playback",
                     "--video-source=display",
                     "--max-size=720",
@@ -1272,7 +1273,12 @@ class PhoneSession:
                     cmd += ["--audio-source=output", "--audio-bit-rate=48K"]
                 else:
                     cmd += ["--no-audio"]
-                env = {**os.environ, "ADB": self._adb_bin}
+                env = {
+                    **os.environ,
+                    "ADB": self._adb_bin,
+                    "SDL_VIDEODRIVER": "dummy",
+                    "SDL_AUDIODRIVER": "dummy",
+                }
                 try:
                     proc = subprocess.run(
                         cmd,
