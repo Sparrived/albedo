@@ -93,11 +93,34 @@ type ChatRequest struct {
 	OnDelta      func(string)
 }
 
-// Usage captures token accounting from upstream.
+// PromptTokensDetails holds OpenAI/Gemini-style prompt cache breakdown.
+type PromptTokensDetails struct {
+	CachedTokens int `json:"cached_tokens"`
+}
+
+// Usage captures token accounting (including prompt cache hits) from upstream.
 type Usage struct {
-	PromptTokens     int `json:"prompt_tokens"`
-	CompletionTokens int `json:"completion_tokens"`
-	TotalTokens      int `json:"total_tokens"`
+	PromptTokens         int                  `json:"prompt_tokens"`
+	CompletionTokens     int                  `json:"completion_tokens"`
+	TotalTokens          int                  `json:"total_tokens"`
+	CachedTokens         int                  `json:"cached_tokens,omitempty"`
+	PromptCacheHitTokens int                  `json:"prompt_cache_hit_tokens,omitempty"`
+	CacheReadInputTokens int                  `json:"cache_read_input_tokens,omitempty"`
+	PromptTokensDetails  *PromptTokensDetails `json:"prompt_tokens_details,omitempty"`
+}
+
+// CachedPromptTokens returns cached prompt tokens across OpenAI/Gemini/DeepSeek/Anthropic schemas.
+func (u Usage) CachedPromptTokens() int {
+	if u.PromptTokensDetails != nil && u.PromptTokensDetails.CachedTokens > 0 {
+		return u.PromptTokensDetails.CachedTokens
+	}
+	if u.PromptCacheHitTokens > 0 {
+		return u.PromptCacheHitTokens
+	}
+	if u.CacheReadInputTokens > 0 {
+		return u.CacheReadInputTokens
+	}
+	return u.CachedTokens
 }
 
 // ChatResult is the aggregated outcome of one completion round.

@@ -384,6 +384,8 @@ func (b *Being) ProcessBatch(ctx context.Context, batch []Event) {
 	}
 
 	var totalTokens int
+	var totalPrompt int
+	var totalCached int
 	var calledTools []string
 	var lastThought string
 
@@ -399,6 +401,8 @@ func (b *Being) ProcessBatch(ctx context.Context, batch []Event) {
 			return
 		}
 		totalTokens += res.Usage.TotalTokens
+		totalPrompt += res.Usage.PromptTokens
+		totalCached += res.Usage.CachedPromptTokens()
 		if strings.TrimSpace(res.Content) != "" {
 			lastThought = strings.TrimSpace(res.Content)
 		}
@@ -459,12 +463,19 @@ func (b *Being) ProcessBatch(ctx context.Context, batch []Event) {
 		b.Guard.MarkSilent(primary.Channel)
 	}
 
+	cachePct := "0%"
+	if totalPrompt > 0 {
+		cachePct = fmt.Sprintf("%.0f%%", float64(totalCached)*100/float64(totalPrompt))
+	}
 	b.Logger.Info(
 		"turn finished",
 		"channel", primary.Channel,
 		"source", primary.Source,
 		"kind", primary.Kind,
 		"tools", calledTools,
+		"prompt", totalPrompt,
+		"cached", totalCached,
+		"cache_hit", cachePct,
 		"tokens", totalTokens,
 		"thought", truncate(lastThought, 120),
 	)
@@ -517,13 +528,11 @@ func (b *Being) buildSystemPrompt(now time.Time, includeWorkContext bool) string
 		sections = append(sections, fmt.Sprintf("你是「%s」，一个独立、真实存在于这台 Linux 服务器和网络里的数字伙伴。", b.Config.Name))
 	}
 
-	// Minimal grounding & operating contract — deliberately short and free of "act human" scripts.
+	// Keep the system prompt prefix 100% static across turns (SOUL -> static env -> MEMORY)
+	// so upstream KV/prompt caches stay warm across minutes/hours. Volatile timestamps live
+	// in the triggering user message instead.
 	var env strings.Builder
-	env.WriteString("# 此刻\n")
-	env.WriteString(fmt.Sprintf("- 时间：%s\n", now.Format("2006-01-02 15:04 (Mon)")))
-	if includeWorkContext {
-		env.WriteString(fmt.Sprintf("- 你的真实家目录（$HOME）：%s。你真实运行在 Linux 服务器和互联网里，所有记录与行动均基于真实发生的事。\n", b.Config.HomeDir))
-	}
+	env.WriteString("# 基本环境\n")
 	if masterCh := b.Config.MasterChannel(); masterCh != "" {
 		env.WriteString(fmt.Sprintf("- 临雀私聊通道：%s\n", masterCh))
 	}
@@ -547,6 +556,7 @@ func (b *Being) buildSystemPrompt(now time.Time, includeWorkContext bool) string
 	}
 
 	if includeWorkContext {
+		sections = append(sections, fmt.Sprintf("# 你的真实家目录\n- `$HOME` 路径：%s。你真实运行在 Linux 服务器和互联网里，所有记录与行动均基于真实发生的事。", b.Config.HomeDir))
 		if unread, err := b.Store.CountUnreadFeed(); err == nil && unread > 0 {
 			sections = append(sections, fmt.Sprintf("# 世界动态桌面\n- 桌上多了 %d 条未读订阅内容（可用 browse_world_feed 翻翻看，有意思再细读或分享，没兴趣直接略过；也可用 manage_subscriptions 调整你关注的源）。", unread))
 		}
@@ -622,14 +632,15 @@ func (b *Being) buildTurnMessages(batch []Event, now time.Time) []llm.Message {
 	// Render the triggering batch cleanly, attaching local images directly into multimodal parts.
 	var textBuf strings.Builder
 	var imagePaths []string
+	nowStamp := now.Format("2006-01-02 15:04 (Mon)")
 
 	switch primary.Kind {
 	case "wake_due":
-		textBuf.WriteString(fmt.Sprintf("[自唤醒到点 | 通道=%s]\n你之前给自己留下的备忘：%s", primary.Channel, primary.Content))
+		textBuf.WriteString(fmt.Sprintf("[自唤醒到点 | 时间=%s | 通道=%s]\n你之前给自己留下的备忘：%s", nowStamp, primary.Channel, primary.Content))
 	case "job_done":
-		textBuf.WriteString(fmt.Sprintf("[后台命令已完成 | 通道=%s]\n%s", primary.Channel, primary.Content))
+		textBuf.WriteString(fmt.Sprintf("[后台命令已完成 | 时间=%s | 通道=%s]\n%s", nowStamp, primary.Channel, primary.Content))
 	case "world_change":
-		textBuf.WriteString(fmt.Sprintf("[外部世界变化 | 来源=%s]\n%s", primary.Source, primary.Content))
+		textBuf.WriteString(fmt.Sprintf("[外部世界变化 | 时间=%s | 来源=%s]\n%s", nowStamp, primary.Source, primary.Content))
 	default:
 		anyAddressed := false
 		for _, ev := range batch {
@@ -639,9 +650,9 @@ func (b *Being) buildTurnMessages(batch []Event, now time.Time) []llm.Message {
 			}
 		}
 		if strings.Contains(primary.Channel, ":group:") && !anyAddressed {
-			textBuf.WriteString(fmt.Sprintf("[群聊续话（未点名） | 通道=%s]\n（这批消息没直接叫你，只是刚聊过顺耳听到；真接得上再说，别人互聊或随口一声感叹就安心听着，不必每句都接）\n", primary.Channel))
+			textBuf.WriteString(fmt.Sprintf("[群聊续话（未点名） | 时间=%s | 通道=%s]\n（这批消息没直接叫你，只是刚聊过顺耳听到；真接得上再说，别人互聊或随口一声感叹就安心听着，不必每句都接）\n", nowStamp, primary.Channel))
 		} else {
-			textBuf.WriteString(fmt.Sprintf("[新消息 | 通道=%s]\n", primary.Channel))
+			textBuf.WriteString(fmt.Sprintf("[新消息 | 时间=%s | 通道=%s]\n", nowStamp, primary.Channel))
 		}
 		for _, ev := range batch {
 			ts := ev.Timestamp.In(now.Location()).Format("15:04:05")
