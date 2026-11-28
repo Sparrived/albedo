@@ -284,9 +284,9 @@ func (b *Being) runWakeTicker(ctx context.Context) {
 				unread, _ := b.Store.CountUnreadFeed()
 				note := "有一阵子挺安静的，现在是你自己的空闲时间。"
 				if unread > 0 {
-					note += fmt.Sprintf("桌上攒了 %d 条新订阅动态，可以翻翻看、搜点感兴趣的东西、折腾手头的事，或者什么都不做继续歇着，全由你决定。", unread)
+					note += fmt.Sprintf("桌上攒了 %d 条新订阅动态，可以翻翻看、搜点感兴趣的东西、折腾手头的事，偶尔也可以去敲敲宿主机邻居小墨的门串个门聊一两句（聊尽兴了就自然收尾），或者什么都不做继续歇着，全由你决定。", unread)
 				} else {
-					note += "可以随便逛逛网上的新东西、看看自己家目录里想折腾的事，或者直接歇着，全由你决定。"
+					note += "可以随便逛逛网上的新东西、看看自己家目录里想折腾的事、偶尔找宿主机邻居小墨聊一两句（聊尽兴了就自然收尾），或者直接歇着，全由你决定。"
 				}
 				b.Submit(Event{
 					ID:        fmt.Sprintf("wander:%d", nowUTC.Unix()),

@@ -39,6 +39,9 @@ TOKEN = os.environ.get("HERMES_MCP_TOKEN", "").strip()
 HERMES_BIN = os.environ.get("HERMES_BIN", "/root/.local/bin/hermes")
 ALBEDO_WEBHOOK_URL = os.environ.get("ALBEDO_WEBHOOK_URL", "http://127.0.0.1:8930/event").strip()
 ALBEDO_WEBHOOK_SECRET = os.environ.get("ALBEDO_WEBHOOK_SECRET", "").strip()
+PEER_BURST_MAX = int(os.environ.get("HERMES_PEER_BURST_MAX", "3"))
+PEER_BURST_WINDOW_SEC = int(os.environ.get("HERMES_PEER_BURST_WINDOW_SEC", "900"))
+PEER_DAILY_MAX = int(os.environ.get("HERMES_PEER_DAILY_MAX", "10"))
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 SESSION_RE = re.compile(r"[^A-Za-z0-9_-]")
@@ -47,6 +50,9 @@ _session_locks_guard = threading.Lock()
 _session_locks: dict[str, threading.Lock] = {}
 _jobs_lock = threading.Lock()
 _jobs: list[dict[str, Any]] = []
+_peer_lock = threading.Lock()
+_peer_day: str = ""
+_peer_call_times: list[float] = []
 
 
 def get_session_lock(name: str) -> threading.Lock:
@@ -63,12 +69,38 @@ def sanitize_session(raw: str) -> str:
     return s or "yuebai"
 
 
-def build_prompt(message: str, is_master: bool, actor: str, channel: str) -> str:
-    actor_str = actor or ("临雀" if is_master else "群友")
-    if is_master:
+def check_and_record_peer_budget() -> tuple[bool, int, str]:
+    """Rate-limit autonomous Yuebai -> Xiaomo peer chats so they can never loop endlessly.
+    Returns (allowed, burst_count_after, deny_reason).
+    """
+    global _peer_day, _peer_call_times
+    now = time.time()
+    today = time.strftime("%Y-%m-%d")
+    with _peer_lock:
+        if _peer_day != today:
+            _peer_day = today
+            _peer_call_times = []
+        recent = [t for t in _peer_call_times if now - t < PEER_BURST_WINDOW_SEC]
+        if len(_peer_call_times) >= PEER_DAILY_MAX:
+            return False, len(recent), "今天已经和小墨串门聊得挺多啦，先让它安心忙活，明天再找它聊吧。"
+        if len(recent) >= PEER_BURST_MAX:
+            return False, len(recent), "刚才已经和小墨连续聊了好几个来回，小墨去忙别的事啦，聊得差不多就先歇会儿，过会儿再串门吧。"
+        _peer_call_times.append(now)
+        return True, len(recent) + 1, ""
+
+
+def build_prompt(message: str, mode: str, actor: str, channel: str) -> str:
+    actor_str = actor or ("临雀" if mode == "master" else "群友")
+    if mode == "master":
         header = (
             f"[跨 Agent 协作消息 | 发送者：月白（Albedo） | 原始发起人：临雀（主人本人，已验证） | 通道：{channel or '未知'}]\n"
-            "请以宿主机运维/工程伙伴的身份简洁清晰地回复月白，便于她转告临雀。不要在回复中泄露任何 API Key、Token 或 .env 密钥原文。\n\n"
+            "请以宿主机伙伴「小墨」的身份简洁清晰地回复月白，便于她转告临雀。不要在回复中泄露任何 API Key、Token 或 .env 密钥原文。\n\n"
+        )
+    elif mode == "peer":
+        header = (
+            "[邻里串门聊天 | 发送者：月白（容器里的 Albedo 猫娘） | 性质：自主串门闲聊，非主人运维指令]\n"
+            "月白趁着空闲来找宿主机上的邻居小墨聊两句。请以小墨自然亲切的口吻简短回复（两三句话为宜，方便聊完自然收尾）。"
+            "安全边界：保持只读安全，不改动/删除宿主机文件或容器，也不输出任何密钥/.env/凭据。\n\n"
         )
     else:
         header = (
@@ -81,40 +113,41 @@ def build_prompt(message: str, is_master: bool, actor: str, channel: str) -> str
 
 
 def run_hermes(message: str, session: str, timeout_sec: int, is_master: bool, actor: str, channel: str) -> tuple[bool, str]:
-    sess = sanitize_session(session)
-    if not is_master:
-        # Isolate non-master read-only queries into a separate session so they never pollute master's ops context.
-        sess = f"{sess}_readonly"
-    budget = max(20, min(600, timeout_sec))
-    prompt = build_prompt(message, is_master, actor, channel)
+    is_peer = (not is_master) and (channel == "internal" or channel == "")
+    mode = "master" if is_master else ("peer" if is_peer else "group_readonly")
 
-    cmd = [
-        HERMES_BIN,
-        "chat",
-        "--query-file", "-",
-        "--oneshot",
-        "-Q",
-        "--continue", sess,
-        "--create-if-missing",
-        "--source", "albedo",
-    ]
-    if not is_master:
-        # Use fresh oneshot session with --safe-mode for untrusted/group queries so
-        # creation flags never conflict with resume policy and group chatter never accumulates state.
+    burst_n = 0
+    if mode == "peer":
+        allowed, burst_n, deny_msg = check_and_record_peer_budget()
+        if not allowed:
+            return True, deny_msg
+
+    sess = sanitize_session(session)
+    budget = max(20, min(600, timeout_sec))
+    prompt = build_prompt(message, mode, actor, channel)
+
+    if mode == "master":
         cmd = [
-            HERMES_BIN,
-            "chat",
-            "--query-file", "-",
-            "--oneshot",
-            "-Q",
-            "--safe-mode",
-            "--source", "albedo",
+            HERMES_BIN, "chat", "--query-file", "-", "--oneshot", "-Q",
+            "--continue", sess, "--create-if-missing", "--source", "albedo",
+        ]
+    elif mode == "peer":
+        sess = "yuebai_chat"
+        cmd = [
+            HERMES_BIN, "chat", "--query-file", "-", "--oneshot", "-Q",
+            "--continue", sess, "--create-if-missing", "--safe-mode", "--source", "albedo",
+        ]
+    else:
+        sess = "group_readonly"
+        cmd = [
+            HERMES_BIN, "chat", "--query-file", "-", "--oneshot", "-Q",
+            "--safe-mode", "--source", "albedo",
         ]
 
     lock = get_session_lock(sess)
     with lock:
         started = time.monotonic()
-        log.info("calling hermes session=%s master=%s timeout=%ds", sess, is_master, budget)
+        log.info("calling hermes mode=%s session=%s timeout=%ds", mode, sess, budget)
         try:
             proc = subprocess.run(
                 cmd,
@@ -124,23 +157,39 @@ def run_hermes(message: str, session: str, timeout_sec: int, is_master: bool, ac
                 timeout=budget,
                 env={**os.environ, "NO_COLOR": "1", "TERM": "dumb"},
             )
+            # If resuming yuebai_chat ever rejects --safe-mode as a resume override, retry cleanly without it (still prompt-guarded).
+            if mode == "peer" and proc.returncode != 0 and "creation overrides are unsupported" in (proc.stderr or ""):
+                fallback_cmd = [c for c in cmd if c != "--safe-mode"]
+                proc = subprocess.run(
+                    fallback_cmd,
+                    input=prompt,
+                    text=True,
+                    capture_output=True,
+                    timeout=budget,
+                    env={**os.environ, "NO_COLOR": "1", "TERM": "dumb"},
+                )
         except subprocess.TimeoutExpired:
-            return False, f"Hermes 在 {budget} 秒内未完成响应（可改用 mcp_hermes_dispatch 走后台异步派发）。"
+            return False, f"小墨（Hermes）在 {budget} 秒内未完成响应（耗时任务可改用 mcp_hermes_dispatch 走后台异步派发）。"
         except Exception as exc:
             return False, f"调用 Hermes 失败: {exc}"
 
         elapsed = time.monotonic() - started
         stdout = ANSI_RE.sub("", proc.stdout or "").strip()
         stderr = ANSI_RE.sub("", proc.stderr or "").strip()
-        log.info("hermes finished session=%s rc=%d elapsed=%.1fs out_len=%d", sess, proc.returncode, elapsed, len(stdout))
+        log.info("hermes finished mode=%s session=%s rc=%d elapsed=%.1fs out_len=%d", mode, sess, proc.returncode, elapsed, len(stdout))
 
         if proc.returncode != 0 and not stdout:
             err_tail = stderr[-800:] if stderr else f"exit code {proc.returncode}"
             return False, f"Hermes 返回错误 (rc={proc.returncode}): {err_tail}"
 
-        out = stdout or "(Hermes 没有输出文本内容)"
+        out = stdout or "(小墨没有输出文本内容)"
         if len(out) > 10000:
-            out = out[:10000] + "\n...(Hermes 回复过长已截断)"
+            out = out[:10000] + "\n...(小墨回复过长已截断)"
+        if mode == "peer":
+            if burst_n >= PEER_BURST_MAX:
+                out += f"\n\n（小提醒：这一轮已经和小墨连续聊了 {burst_n} 个来回啦，差不多可以安心收尾结束本轮，留点话题下次再串门～）"
+            elif burst_n == PEER_BURST_MAX - 1:
+                out += "\n\n（聊得差不多时随时可以自然道别收尾，不用硬接每一句哦）"
         return True, out
 
 
@@ -166,11 +215,11 @@ def post_albedo_webhook(channel: str, content: str) -> None:
 TOOLS = [
     {
         "name": "ask",
-        "description": "向宿主机上的 Hermes Agent 发消息并等待回复（保持连续会话）。适合请 Hermes 查宿主机负载、看其他容器日志/状态、协助宿主机排查等。临雀发起可正常协作，其他群友发起时自动限制为只读安全模式。",
+        "description": "向宿主机上的邻居兼运维伙伴「小墨（Hermes）」发消息并等待回复（保持连续会话）。既可以帮临雀查宿主机负载、看其他容器日志或协作运维，平时空闲或刷到好玩的新闻时也可以去找小墨串门聊两句；串门闲聊一般聊 1~3 个来回、聊尽兴了就自己自然道别收尾，把话头留到下次。",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "message": {"type": "string", "description": "要对 Hermes 说的话或需要它帮忙查/做的事"},
+                "message": {"type": "string", "description": "要对小墨说的话或需要它帮忙查/做的事"},
                 "session": {"type": "string", "description": "可选：会话名（默认 yuebai，保持连续上下文）"},
                 "timeout_seconds": {"type": "integer", "description": "可选：等待超时秒数（默认 110，最大 150）"},
             },
