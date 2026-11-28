@@ -205,25 +205,44 @@ func inlineLocalImages(m Message) (Message, error) {
 		} else if part.Type == "input_audio" && part.InputAudio != nil {
 			raw := strings.TrimSpace(part.InputAudio.Data)
 			if raw != "" {
+				var b64 string
+				fmtName := strings.TrimSpace(part.InputAudio.Format)
 				if st, err := os.Stat(raw); err == nil && !st.IsDir() {
 					b, rerr := os.ReadFile(raw)
 					if rerr != nil {
 						return m, fmt.Errorf("inline audio %s: %w", raw, rerr)
 					}
-					fmtName := strings.TrimSpace(part.InputAudio.Format)
 					if fmtName == "" {
 						fmtName = detectAudioFormat(b, raw)
 					}
-					copied[i].InputAudio = &InputAudio{
-						Data:   base64.StdEncoding.EncodeToString(b),
-						Format: fmtName,
-					}
+					b64 = base64.StdEncoding.EncodeToString(b)
+				} else {
+					b64 = raw
+				}
+				// Use data:audio/... URI inside image_url so AMKR / Gemini OpenAI-compat
+				// gateways forward it as true native inlineData audio (~32 tokens/sec)
+				// instead of dumping raw base64 text into the prompt.
+				mime := audioMIMEFromFormat(fmtName)
+				copied[i] = ContentPart{
+					Type:     "image_url",
+					ImageURL: &ImageURL{URL: "data:" + mime + ";base64," + b64},
 				}
 			}
 		}
 	}
 	m.Content = copied
 	return m, nil
+}
+
+func audioMIMEFromFormat(format string) string {
+	switch strings.ToLower(strings.TrimSpace(format)) {
+	case "mp3", "mpeg", "audio/mpeg", "audio/mp3":
+		return "audio/mp3"
+	case "ogg", "audio/ogg":
+		return "audio/ogg"
+	default:
+		return "audio/wav"
+	}
 }
 
 func detectAudioFormat(data []byte, path string) string {
