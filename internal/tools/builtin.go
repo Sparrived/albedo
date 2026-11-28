@@ -190,6 +190,7 @@ func (t *sendMessageTool) Execute(ctx context.Context, tc *core.TurnContext, raw
 		tc.Being.Guard.MarkSpoke(
 			target,
 			tc.BotOnlyTurn && target == tc.TriggerChannel,
+			tc.AddressedTurn && target == tc.TriggerChannel,
 			tc.PartnerTurn && target == tc.TriggerChannel,
 			tc.TriggerActors,
 			now,

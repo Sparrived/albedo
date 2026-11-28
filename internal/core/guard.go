@@ -35,9 +35,12 @@ type GuardOptions struct {
 	BotChainCooldown      time.Duration
 }
 
+const maxPartnerFollowUps = 3
+
 type groupState struct {
 	activeUntil        time.Time
 	partnerActiveUntil map[string]time.Time // actorID -> dedicated follow-up window so side-chatter never drops an active partner
+	partnerFollowUps   map[string]int       // actorID -> consecutive unaddressed follow-up replies (capped at maxPartnerFollowUps)
 	silentStreak       int
 	unaddressedReplies int
 	ambientCount       int
@@ -61,7 +64,7 @@ type Guard struct {
 // NewGuard creates a Guard with sane defaults.
 func NewGuard(opts GuardOptions) *Guard {
 	if opts.ActiveWindow <= 0 {
-		opts.ActiveWindow = 90 * time.Second
+		opts.ActiveWindow = 45 * time.Second
 	}
 	if opts.GlanceMinMessages <= 0 {
 		opts.GlanceMinMessages = 5
@@ -76,7 +79,7 @@ func NewGuard(opts GuardOptions) *Guard {
 		opts.HushDuration = 120 * time.Minute
 	}
 	if opts.MaxUnaddressedReplies <= 0 {
-		opts.MaxUnaddressedReplies = 2
+		opts.MaxUnaddressedReplies = 1
 	}
 	if opts.MaxBotChain <= 0 {
 		opts.MaxBotChain = 2
@@ -93,17 +96,20 @@ func NewGuard(opts GuardOptions) *Guard {
 func (g *Guard) stateLocked(ch string) *groupState {
 	st := g.grp[ch]
 	if st == nil {
-		st = &groupState{partnerActiveUntil: make(map[string]time.Time)}
+		st = &groupState{
+			partnerActiveUntil: make(map[string]time.Time),
+			partnerFollowUps:   make(map[string]int),
+		}
 		g.grp[ch] = st
 	}
 	return st
 }
 
 func (g *Guard) partnerWindow() time.Duration {
-	if g.opts.ActiveWindow > 120*time.Second {
+	if g.opts.ActiveWindow > 90*time.Second {
 		return g.opts.ActiveWindow
 	}
-	return 120 * time.Second
+	return 90 * time.Second
 }
 
 // NoteIncoming checks whether an addressed group message asks the agent to quiet down.
@@ -198,15 +204,17 @@ func (g *Guard) DecideGroupBatch(ch string, batch []Event, now time.Time) (decis
 		for _, ev := range batch {
 			if ev.Actor.ID != "" && !ev.Actor.IsBot {
 				st.partnerActiveUntil[ev.Actor.ID] = now.Add(pw)
+				st.partnerFollowUps[ev.Actor.ID] = 0
 			}
 		}
 		return DecisionRunMain, botOnly, true, true
 	}
 
-	// 2. Active conversation partner follow-up (isolated from other group members' side-chatter).
+	// 2. Active conversation partner follow-up (isolated from other group members' side-chatter,
+	// bounded to maxPartnerFollowUps unaddressed turns so she naturally steps back once a topic drifts).
 	for _, ev := range batch {
 		if ev.Actor.ID != "" && !ev.Actor.IsBot {
-			if until, ok := st.partnerActiveUntil[ev.Actor.ID]; ok && now.Before(until) {
+			if until, ok := st.partnerActiveUntil[ev.Actor.ID]; ok && now.Before(until) && st.partnerFollowUps[ev.Actor.ID] < maxPartnerFollowUps {
 				st.ambientCount = 0
 				st.silentStreak = 0
 				return DecisionRunMain, false, true, true
@@ -215,9 +223,19 @@ func (g *Guard) DecideGroupBatch(ch string, batch []Event, now time.Time) (decis
 	}
 
 	// 3. Currently in the sliding group Active Window (conversation continuity without needing @ every line).
+	// Skip if every actor in the batch already exhausted their unaddressed partner follow-up cap.
 	if now.Before(st.activeUntil) {
-		st.ambientCount = 0
-		return DecisionRunMain, botOnly, true, false
+		allExhausted := len(batch) > 0
+		for _, ev := range batch {
+			if ev.Actor.ID == "" || st.partnerFollowUps[ev.Actor.ID] < maxPartnerFollowUps {
+				allExhausted = false
+				break
+			}
+		}
+		if !allExhausted {
+			st.ambientCount = 0
+			return DecisionRunMain, botOnly, true, false
+		}
 	}
 
 	// 4. Ambient / lurking mode: accumulate messages with zero LLM calls; glance occasionally.
@@ -257,10 +275,11 @@ func IsStickerOnlyBatch(batch []Event) bool {
 	return true
 }
 
-// MarkSpoke updates group & partner Active Windows after the agent sends a message in a group,
-// caps consecutive unaddressed bystander replies to avoid infinite renewal,
-// and updates botChain when replying to a bot-only turn.
-func (g *Guard) MarkSpoke(ch string, botOnlyTurn bool, directPartner bool, partnerIDs []string, now time.Time) {
+// MarkSpoke updates group & partner Active Windows after the agent sends a message in a group.
+// Only explicit addressed turns renew the global group Active Window and reset bystander caps;
+// unaddressed partner follow-ups only renew that partner's bounded window (max 3 unaddressed turns)
+// so casual group chatter doesn't trigger endless replies to every line.
+func (g *Guard) MarkSpoke(ch string, botOnlyTurn bool, addressedTurn bool, partnerTurn bool, partnerIDs []string, now time.Time) {
 	if !strings.Contains(ch, ":group:") {
 		return
 	}
@@ -269,13 +288,29 @@ func (g *Guard) MarkSpoke(ch string, botOnlyTurn bool, directPartner bool, partn
 	st := g.stateLocked(ch)
 	st.silentStreak = 0
 	st.ambientCount = 0
-	if directPartner {
+	if addressedTurn {
 		st.unaddressedReplies = 0
 		st.activeUntil = now.Add(g.opts.ActiveWindow)
 		pw := g.partnerWindow()
 		for _, id := range partnerIDs {
 			if id != "" {
 				st.partnerActiveUntil[id] = now.Add(pw)
+				st.partnerFollowUps[id] = 0
+			}
+		}
+	} else if partnerTurn {
+		// Keep the direct partner's personal follow-up window bounded without re-opening the global bystander window.
+		tail := 75 * time.Second
+		for _, id := range partnerIDs {
+			if id == "" {
+				continue
+			}
+			st.partnerFollowUps[id]++
+			if st.partnerFollowUps[id] >= maxPartnerFollowUps {
+				delete(st.partnerActiveUntil, id)
+				st.activeUntil = time.Time{} // partner hit their cap; step back instead of falling through as a bystander
+			} else {
+				st.partnerActiveUntil[id] = now.Add(tail)
 			}
 		}
 	} else {

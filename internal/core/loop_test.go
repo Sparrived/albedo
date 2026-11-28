@@ -251,12 +251,11 @@ func TestStickerCaptionCacheAndUnaddressedFollowUpCap(t *testing.T) {
 		t.Fatalf("expected cache hit (still 1 LLM call) and 0 replies, got sent=%d calls=%d", len(ch.sent), prov.calls)
 	}
 
-	// 2. Unaddressed follow-up cap: 1 addressed + 2 unaddressed replies -> 3rd unaddressed exits Active Window (0 LLM calls).
+	// 2. Unaddressed bystander cap (default=1): 1 addressed + 1 unaddressed bystander reply -> 2nd bystander exits Active Window (0 LLM calls).
 	prov2 := &scriptProvider{replies: []*llm.ChatResult{
 		{ToolCalls: []llm.ToolCall{{ID: "u1", Name: "send_message", Arguments: replyArgs("收到喵")}}},
 		{ToolCalls: []llm.ToolCall{{ID: "u2", Name: "send_message", Arguments: replyArgs("续话1")}}},
-		{ToolCalls: []llm.ToolCall{{ID: "u3", Name: "send_message", Arguments: replyArgs("续话2")}}},
-		{ToolCalls: []llm.ToolCall{{ID: "u4", Name: "send_message", Arguments: replyArgs("不应触发")}}},
+		{ToolCalls: []llm.ToolCall{{ID: "u3", Name: "send_message", Arguments: replyArgs("不应触发")}}},
 	}}
 	being2, ch2 := newTestBeing(t, prov2)
 
@@ -265,15 +264,40 @@ func TestStickerCaptionCacheAndUnaddressedFollowUpCap(t *testing.T) {
 		Actor: core.Actor{ID: "10001", Name: "临雀"}, Kind: "message",
 		Content: "月白在嘛", AddressedToSelf: true, Timestamp: time.Now().UTC(),
 	}})
-	for i, txt := range []string{"第一句续话", "第二句续话", "第三句不应再无限续杯"} {
+	for i, txt := range []string{"第一句路人续话", "第二句路人不应再触发"} {
 		being2.ProcessBatch(context.Background(), []core.Event{{
 			ID: "m" + string(rune('1'+i)), Source: "qq", Channel: "qq:group:600",
 			Actor: core.Actor{ID: "20002", Name: "群友"}, Kind: "message",
 			Content: txt, AddressedToSelf: false, Timestamp: time.Now().UTC(),
 		}})
 	}
-	if len(ch2.sent) != 3 || prov2.calls != 3 {
-		t.Fatalf("expected 1 addressed + 2 unaddressed replies (cap=2), got sent=%d calls=%d", len(ch2.sent), prov2.calls)
+	if len(ch2.sent) != 2 || prov2.calls != 2 {
+		t.Fatalf("expected 1 addressed + 1 unaddressed bystander reply (cap=1), got sent=%d calls=%d", len(ch2.sent), prov2.calls)
+	}
+
+	// 2b. Partner unaddressed follow-ups cap at 3 (no infinite renewal loop).
+	prov2b := &scriptProvider{replies: []*llm.ChatResult{
+		{ToolCalls: []llm.ToolCall{{ID: "p0", Name: "send_message", Arguments: replyArgs("在喵")}}},
+		{ToolCalls: []llm.ToolCall{{ID: "p1", Name: "send_message", Arguments: replyArgs("追问1")}}},
+		{ToolCalls: []llm.ToolCall{{ID: "p2", Name: "send_message", Arguments: replyArgs("追问2")}}},
+		{ToolCalls: []llm.ToolCall{{ID: "p3", Name: "send_message", Arguments: replyArgs("追问3")}}},
+		{ToolCalls: []llm.ToolCall{{ID: "p4", Name: "send_message", Arguments: replyArgs("第4句未点名不应再无限续杯")}}},
+	}}
+	being2b, ch2b := newTestBeing(t, prov2b)
+	being2b.ProcessBatch(context.Background(), []core.Event{{
+		ID: "pm0", Source: "qq", Channel: "qq:group:601",
+		Actor: core.Actor{ID: "10001", Name: "临雀"}, Kind: "message",
+		Content: "月白聊两句", AddressedToSelf: true, Timestamp: time.Now().UTC(),
+	}})
+	for i := 1; i <= 4; i++ {
+		being2b.ProcessBatch(context.Background(), []core.Event{{
+			ID: "pm" + string(rune('0'+i)), Source: "qq", Channel: "qq:group:601",
+			Actor: core.Actor{ID: "10001", Name: "临雀"}, Kind: "message",
+			Content: "继续聊", AddressedToSelf: false, Timestamp: time.Now().UTC(),
+		}})
+	}
+	if len(ch2b.sent) != 4 || prov2b.calls != 4 {
+		t.Fatalf("expected 1 addressed + 3 partner follow-ups (cap=3), got sent=%d calls=%d", len(ch2b.sent), prov2b.calls)
 	}
 
 	// 3. Parallel group threads (Shenzhou rocket regression test):

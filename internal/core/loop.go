@@ -841,7 +841,7 @@ func (b *Being) buildTurnMessages(batch []Event, now time.Time, partnerTurn bool
 		}
 		if strings.Contains(primary.Channel, ":group:") && !anyAddressed {
 			if partnerTurn {
-				textBuf.WriteString(fmt.Sprintf("[群聊追问（刚在和你对话） | 时间=%s | 通道=%s]\n", nowStamp, primary.Channel))
+				textBuf.WriteString(fmt.Sprintf("[群聊续话（刚和你说过话，未点名） | 时间=%s | 通道=%s]\n（对方刚和你聊过，如果这句话是在接着和你聊就自然回应；要是已经转去跟别人聊、或只是随口一声感叹，不调 send_message 安静听着就好）\n", nowStamp, primary.Channel))
 			} else {
 				textBuf.WriteString(fmt.Sprintf("[群聊续话（未点名） | 时间=%s | 通道=%s]\n（这批消息没直接叫你，只是刚聊过顺耳听到；真接得上再说，别人互聊或随口一声感叹就安心听着，不必每句都接）\n", nowStamp, primary.Channel))
 			}
