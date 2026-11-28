@@ -21,6 +21,8 @@ type ToolResult struct {
 type TurnContext struct {
 	Being            *Being
 	TriggerChannel   string
+	TriggerActor     string
+	TriggerIsMaster  bool     // strictly true only when every triggering event in the batch came from Master
 	DirectTrigger    bool     // true when replying inside a direct or active conversation on TriggerChannel
 	AddressedTurn    bool     // true when at least one triggering event explicitly addressed the being
 	PartnerTurn      bool     // true when addressed OR continuing with an active conversation partner

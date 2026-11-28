@@ -461,11 +461,15 @@ func (b *Being) ProcessBatch(ctx context.Context, batch []Event) {
 	}
 
 	anyAddressed := false
+	allMaster := len(batch) > 0
 	var humanActors []string
 	seenActors := make(map[string]bool)
 	for _, ev := range batch {
 		if ev.AddressedToSelf {
 			anyAddressed = true
+		}
+		if !ev.Actor.IsMaster {
+			allMaster = false
 		}
 		if ev.Actor.ID != "" && !ev.Actor.IsBot && !seenActors[ev.Actor.ID] {
 			seenActors[ev.Actor.ID] = true
@@ -473,19 +477,21 @@ func (b *Being) ProcessBatch(ctx context.Context, batch []Event) {
 		}
 	}
 
-	includeWorkContext := primary.Source == "wake" || primary.Source == "job" || strings.HasPrefix(primary.Source, "sensor") || primary.Channel == "internal"
+	includeWorkContext := primary.Source == "wake" || primary.Source == "job" || primary.Source == "memory" || strings.HasPrefix(primary.Source, "sensor") || primary.Channel == "internal"
 	systemPrompt := b.buildSystemPrompt(now, includeWorkContext)
 	messages := b.buildTurnMessages(batch, now, partnerTurn)
 
 	tc := &TurnContext{
-		Being:          b,
-		TriggerChannel: primary.Channel,
-		DirectTrigger:  directTrigger,
-		AddressedTurn:  anyAddressed,
-		PartnerTurn:    partnerTurn,
-		TriggerActors:  humanActors,
-		BotOnlyTurn:    botOnlyTurn,
-		TriggerEventID: primary.ID,
+		Being:           b,
+		TriggerChannel:  primary.Channel,
+		TriggerActor:    primary.Actor.Name,
+		TriggerIsMaster: allMaster,
+		DirectTrigger:   directTrigger,
+		AddressedTurn:   anyAddressed,
+		PartnerTurn:     partnerTurn,
+		TriggerActors:   humanActors,
+		BotOnlyTurn:     botOnlyTurn,
+		TriggerEventID:  primary.ID,
 	}
 
 	toolDefs := b.Tools.Definitions()
@@ -770,7 +776,11 @@ func (b *Being) buildTurnMessages(batch []Event, now time.Time, partnerTurn bool
 	case "job_done":
 		textBuf.WriteString(fmt.Sprintf("[后台命令已完成 | 时间=%s | 通道=%s]\n%s", nowStamp, primary.Channel, primary.Content))
 	case "world_change":
-		textBuf.WriteString(fmt.Sprintf("[外部世界变化 | 时间=%s | 来源=%s]\n%s", nowStamp, primary.Source, primary.Content))
+		if primary.Source == "sensor:hermes" {
+			textBuf.WriteString(fmt.Sprintf("[宿主机 Hermes 协作回复 | 时间=%s | 关联通道=%s]\n%s", nowStamp, primary.Channel, primary.Content))
+		} else {
+			textBuf.WriteString(fmt.Sprintf("[外部世界变化 | 时间=%s | 来源=%s]\n%s", nowStamp, primary.Source, primary.Content))
+		}
 	default:
 		anyAddressed := false
 		for _, ev := range batch {

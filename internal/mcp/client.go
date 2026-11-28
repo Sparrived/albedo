@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -121,7 +122,7 @@ type Client struct {
 
 // Dial connects to one MCP server and completes the initialize handshake.
 func Dial(ctx context.Context, cfg config.MCPServer) (*Client, error) {
-	c := &Client{cfg: cfg, httpCli: &http.Client{Timeout: 65 * time.Second}}
+	c := &Client{cfg: cfg, httpCli: &http.Client{Timeout: 180 * time.Second}}
 	if strings.TrimSpace(cfg.URL) == "" {
 		if strings.TrimSpace(cfg.Command) == "" {
 			return nil, fmt.Errorf("mcp %q requires either command or url", cfg.Name)
@@ -190,10 +191,15 @@ type CallResult struct {
 
 // CallTool invokes a single MCP tool and extracts its text and image content blocks.
 func (c *Client) CallTool(ctx context.Context, name string, args map[string]any) (CallResult, error) {
-	raw, err := c.call(ctx, "tools/call", map[string]any{
+	return c.CallToolWithHeaders(ctx, name, args, nil)
+}
+
+// CallToolWithHeaders invokes a single MCP tool with optional per-call trusted HTTP headers.
+func (c *Client) CallToolWithHeaders(ctx context.Context, name string, args map[string]any, extraHeaders map[string]string) (CallResult, error) {
+	raw, err := c.callWithHeaders(ctx, "tools/call", map[string]any{
 		"name":      name,
 		"arguments": args,
-	})
+	}, extraHeaders)
 	if err != nil {
 		return CallResult{IsError: true}, err
 	}
@@ -257,6 +263,10 @@ func (c *Client) Close() error {
 }
 
 func (c *Client) call(ctx context.Context, method string, params any) (json.RawMessage, error) {
+	return c.callWithHeaders(ctx, method, params, nil)
+}
+
+func (c *Client) callWithHeaders(ctx context.Context, method string, params any, extraHeaders map[string]string) (json.RawMessage, error) {
 	id := c.reqSeq.Add(1)
 	reqBody, _ := json.Marshal(map[string]any{
 		"jsonrpc": "2.0",
@@ -266,7 +276,7 @@ func (c *Client) call(ctx context.Context, method string, params any) (json.RawM
 	})
 
 	if strings.TrimSpace(c.cfg.URL) != "" {
-		return c.callHTTP(ctx, reqBody)
+		return c.callHTTP(ctx, reqBody, extraHeaders)
 	}
 
 	c.mu.Lock()
@@ -307,7 +317,7 @@ func (c *Client) notify(ctx context.Context, method string, params any) error {
 		"params":  params,
 	})
 	if strings.TrimSpace(c.cfg.URL) != "" {
-		_, err := c.callHTTP(ctx, body)
+		_, err := c.callHTTP(ctx, body, nil)
 		return err
 	}
 	c.mu.Lock()
@@ -316,7 +326,7 @@ func (c *Client) notify(ctx context.Context, method string, params any) error {
 	return err
 }
 
-func (c *Client) callHTTP(ctx context.Context, body []byte) (json.RawMessage, error) {
+func (c *Client) callHTTP(ctx context.Context, body []byte, extraHeaders map[string]string) (json.RawMessage, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.cfg.URL, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
@@ -328,6 +338,11 @@ func (c *Client) callHTTP(ctx context.Context, body []byte) (json.RawMessage, er
 	}
 	for k, v := range c.cfg.Headers {
 		req.Header.Set(k, v)
+	}
+	for k, v := range extraHeaders {
+		if strings.TrimSpace(v) != "" {
+			req.Header.Set(k, v)
+		}
 	}
 	resp, err := c.httpCli.Do(req)
 	if err != nil {
@@ -399,7 +414,19 @@ func (a *mcpToolAdapter) Execute(ctx context.Context, tc *core.TurnContext, raw 
 	if err := json.Unmarshal(raw, &args); err != nil {
 		args = map[string]any{}
 	}
-	res, err := a.client.CallTool(ctx, a.tool.Name, args)
+	var extraHeaders map[string]string
+	if tc != nil {
+		masterFlag := "false"
+		if tc.TriggerIsMaster {
+			masterFlag = "true"
+		}
+		extraHeaders = map[string]string{
+			"X-Albedo-Master":  masterFlag,
+			"X-Albedo-Channel": tc.TriggerChannel,
+			"X-Albedo-Actor":   url.QueryEscape(tc.TriggerActor),
+		}
+	}
+	res, err := a.client.CallToolWithHeaders(ctx, a.tool.Name, args, extraHeaders)
 	if err != nil {
 		return core.ToolResult{Output: err.Error(), IsError: true}
 	}
