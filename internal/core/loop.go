@@ -574,6 +574,7 @@ func (b *Being) ProcessBatch(ctx context.Context, batch []Event) {
 		})
 
 		var visionPaths []string
+		var audioPaths []string
 		allEndTurn := true
 		for _, call := range res.ToolCalls {
 			calledTools = append(calledTools, call.Name)
@@ -592,12 +593,22 @@ func (b *Being) ProcessBatch(ctx context.Context, batch []Event) {
 				Content:    out,
 			})
 			visionPaths = append(visionPaths, result.ImagePaths...)
+			audioPaths = append(audioPaths, result.AudioPaths...)
 		}
-		if len(visionPaths) > 0 {
+		if len(visionPaths) > 0 || len(audioPaths) > 0 {
 			allEndTurn = false
-			parts := []llm.ContentPart{{Type: "text", Text: "（以下是工具返回的图片内容，请直接查看）"}}
+			promptText := "（以下是工具返回的图片内容，请直接查看）"
+			if len(visionPaths) > 0 && len(audioPaths) > 0 {
+				promptText = "（以下是工具返回的画面与同步音频，请直接观看画面并聆听原声）"
+			} else if len(audioPaths) > 0 {
+				promptText = "（以下是工具返回的音频内容，请直接聆听）"
+			}
+			parts := []llm.ContentPart{{Type: "text", Text: promptText}}
 			for _, p := range visionPaths {
 				parts = append(parts, llm.ContentPart{Type: "image_url", ImageURL: &llm.ImageURL{URL: p}})
+			}
+			for _, p := range audioPaths {
+				parts = append(parts, llm.ContentPart{Type: "input_audio", InputAudio: &llm.InputAudio{Data: p}})
 			}
 			messages = append(messages, llm.Message{Role: "user", Content: parts})
 		}

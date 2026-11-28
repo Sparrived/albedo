@@ -202,10 +202,43 @@ func inlineLocalImages(m Message) (Message, error) {
 				}
 				copied[i].ImageURL = &ImageURL{URL: dataURL}
 			}
+		} else if part.Type == "input_audio" && part.InputAudio != nil {
+			raw := strings.TrimSpace(part.InputAudio.Data)
+			if raw != "" {
+				if st, err := os.Stat(raw); err == nil && !st.IsDir() {
+					b, rerr := os.ReadFile(raw)
+					if rerr != nil {
+						return m, fmt.Errorf("inline audio %s: %w", raw, rerr)
+					}
+					fmtName := strings.TrimSpace(part.InputAudio.Format)
+					if fmtName == "" {
+						fmtName = detectAudioFormat(b, raw)
+					}
+					copied[i].InputAudio = &InputAudio{
+						Data:   base64.StdEncoding.EncodeToString(b),
+						Format: fmtName,
+					}
+				}
+			}
 		}
 	}
 	m.Content = copied
 	return m, nil
+}
+
+func detectAudioFormat(data []byte, path string) string {
+	if len(data) >= 12 && bytes.HasPrefix(data, []byte("RIFF")) && bytes.Equal(data[8:12], []byte("WAVE")) {
+		return "wav"
+	}
+	if len(data) >= 3 && (bytes.HasPrefix(data, []byte("ID3")) || (data[0] == 0xFF && (data[1]&0xE0) == 0xE0)) {
+		return "mp3"
+	}
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".mp3":
+		return "mp3"
+	default:
+		return "wav"
+	}
 }
 
 func fileToDataURL(path string) (string, error) {

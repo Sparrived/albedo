@@ -136,23 +136,42 @@ class TestPhoneMCPHelpers(unittest.TestCase):
             self.assertEqual(code, 200)
             self.assertEqual(body["result"]["serverInfo"]["name"], "albedo-phone-mcp")
 
-            # Tools list -> 9 tools (including bidirectional file transfer)
+            # Tools list -> 10 tools (including file & watch)
             code, body = call({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, headers)
             self.assertEqual(code, 200)
             names = [t["name"] for t in body["result"]["tools"]]
-            self.assertEqual(names, ["screen", "tap", "swipe", "type", "key", "app", "batch", "notifications", "file"])
+            self.assertEqual(names, ["screen", "tap", "swipe", "type", "key", "app", "batch", "notifications", "file", "watch"])
 
-            # Group non-master tap & file -> rejected by permission guard before touching ADB
-            for tname, targs in [("tap", {"ref": "e1"}), ("file", {"action": "list"})]:
+            # Group non-master tap / file / watch -> rejected by permission guard before touching ADB
+            for tname, targs in [("tap", {"ref": "e1"}), ("file", {"action": "list"}), ("watch", {"seconds": 10})]:
                 code, body = call(
                     {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": tname, "arguments": targs}},
-                    {**headers, "X-Albedo-Master": "0", "X-Albedo-Channel": "qq:group:999"},
+                    {**headers, "X-Albedo-Master": "false", "X-Albedo-Channel": "qq:group:999"},
                 )
                 self.assertEqual(code, 200)
                 self.assertTrue(body["result"]["isError"])
                 self.assertIn("私人手机", body["result"]["content"][0]["text"])
+
+            # X-Albedo-Master: true (Albedo Go's actual header value) must pass permission guard!
+            self.assertTrue(pm.caller_has_write_access(True, "qq:group:999"))
         finally:
             pm.TOKEN = orig_token
+
+    def test_storyboard_3x4_portrait_and_4x3_landscape(self):
+        # 12 portrait frames -> 3x4 grid
+        portrait_frames = [(i * 1.2, Image.new("RGB", (540, 1200), color=(20 * i, 100, 180))) for i in range(12)]
+        jpeg, cols, rows = pm.build_storyboard_jpeg(portrait_frames)
+        self.assertEqual((cols, rows), (3, 4))
+        self.assertTrue(jpeg.startswith(b"\xff\xd8"))
+        out = Image.open(pm.io.BytesIO(jpeg))
+        self.assertGreater(out.height, out.width)
+
+        # 12 landscape frames -> 4x3 grid
+        land_frames = [(i * 1.2, Image.new("RGB", (1280, 720), color=(180, 20 * i, 100))) for i in range(12)]
+        jpeg2, cols2, rows2 = pm.build_storyboard_jpeg(land_frames)
+        self.assertEqual((cols2, rows2), (4, 3))
+        out2 = Image.open(pm.io.BytesIO(jpeg2))
+        self.assertGreater(out2.width, out2.height)
 
     def test_file_transfer_path_sandboxes_and_routing(self):
         import tempfile

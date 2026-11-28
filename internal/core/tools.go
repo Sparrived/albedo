@@ -13,6 +13,7 @@ import (
 type ToolResult struct {
 	Output     string
 	ImagePaths []string // optional local image paths to attach into the next vision round
+	AudioPaths []string // optional local audio paths to attach into the next audio-capable round
 	IsError    bool
 	EndTurn    bool // true when this tool cleanly concludes the turn if no other work remains in the round
 }

@@ -182,10 +182,17 @@ type MCPImage struct {
 	MIMEType string
 }
 
-// CallResult holds structured text and image blocks returned by MCP tools/call.
+// MCPAudio holds a base64-encoded audio clip returned in an MCP tool result.
+type MCPAudio struct {
+	Data     string
+	MIMEType string
+}
+
+// CallResult holds structured text, image, and audio blocks returned by MCP tools/call.
 type CallResult struct {
 	Text    string
 	Images  []MCPImage
+	Audios  []MCPAudio
 	IsError bool
 }
 
@@ -220,11 +227,19 @@ func (c *Client) CallToolWithHeaders(ctx context.Context, name string, args map[
 	}
 	var parts []string
 	var images []MCPImage
+	var audios []MCPAudio
 	for _, block := range out.Content {
 		switch strings.ToLower(strings.TrimSpace(block.Type)) {
 		case "image":
 			if strings.TrimSpace(block.Data) != "" {
 				images = append(images, MCPImage{
+					Data:     strings.TrimSpace(block.Data),
+					MIMEType: strings.TrimSpace(block.MIMEType),
+				})
+			}
+		case "audio":
+			if strings.TrimSpace(block.Data) != "" {
+				audios = append(audios, MCPAudio{
 					Data:     strings.TrimSpace(block.Data),
 					MIMEType: strings.TrimSpace(block.MIMEType),
 				})
@@ -240,12 +255,13 @@ func (c *Client) CallToolWithHeaders(ctx context.Context, name string, args map[
 		}
 	}
 	text := strings.Join(parts, "\n")
-	if text == "" && len(images) == 0 {
+	if text == "" && len(images) == 0 && len(audios) == 0 {
 		text = string(raw)
 	}
 	return CallResult{
 		Text:    text,
 		Images:  images,
+		Audios:  audios,
 		IsError: out.IsError,
 	}, nil
 }
@@ -432,8 +448,9 @@ func (a *mcpToolAdapter) Execute(ctx context.Context, tc *core.TurnContext, raw 
 	}
 
 	var imagePaths []string
+	var audioPaths []string
 	var savedNotes []string
-	if len(res.Images) > 0 {
+	if len(res.Images) > 0 || len(res.Audios) > 0 {
 		baseDir := os.TempDir()
 		inHome := false
 		if tc != nil && tc.Being != nil && tc.Being.Workspace != nil && tc.Being.Workspace.HomeDir != "" {
@@ -467,6 +484,31 @@ func (a *mcpToolAdapter) Execute(ctx context.Context, tc *core.TurnContext, raw 
 				savedNotes = append(savedNotes, fmt.Sprintf("[已保存图片: %s]", fullPath))
 			}
 		}
+		for i, aud := range res.Audios {
+			rawB64 := aud.Data
+			if idx := strings.Index(rawB64, ","); strings.HasPrefix(rawB64, "data:") && idx >= 0 {
+				rawB64 = rawB64[idx+1:]
+			}
+			decoded, derr := base64.StdEncoding.DecodeString(rawB64)
+			if derr != nil {
+				decoded, derr = base64.RawStdEncoding.DecodeString(rawB64)
+			}
+			if derr != nil || len(decoded) == 0 {
+				continue
+			}
+			ext := audioExtFromMIME(aud.MIMEType)
+			filename := fmt.Sprintf("%s_%d_a%d.%s", sanitizeName(a.serverName), ts, i, ext)
+			fullPath := filepath.Join(baseDir, filename)
+			if werr := os.WriteFile(fullPath, decoded, 0o644); werr != nil {
+				continue
+			}
+			audioPaths = append(audioPaths, fullPath)
+			if inHome {
+				savedNotes = append(savedNotes, fmt.Sprintf("[已保存音频: ~/mcp_media/%s]", filename))
+			} else {
+				savedNotes = append(savedNotes, fmt.Sprintf("[已保存音频: %s]", fullPath))
+			}
+		}
 		if inHome {
 			pruneOldFiles(baseDir, 40)
 		}
@@ -482,6 +524,7 @@ func (a *mcpToolAdapter) Execute(ctx context.Context, tc *core.TurnContext, raw 
 	return core.ToolResult{
 		Output:     out,
 		ImagePaths: imagePaths,
+		AudioPaths: audioPaths,
 		IsError:    res.IsError,
 	}
 }
@@ -496,6 +539,17 @@ func extFromMIME(mime string) string {
 		return "gif"
 	default:
 		return "png"
+	}
+}
+
+func audioExtFromMIME(mime string) string {
+	switch strings.ToLower(strings.TrimSpace(mime)) {
+	case "audio/mpeg", "audio/mp3":
+		return "mp3"
+	case "audio/ogg":
+		return "ogg"
+	default:
+		return "wav"
 	}
 }
 

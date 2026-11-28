@@ -28,6 +28,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import tempfile
 import time
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
@@ -36,7 +37,7 @@ from pathlib import Path
 from typing import Any
 
 import uvicorn
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -451,6 +452,63 @@ def compress_screenshot_jpeg(img: Image.Image, max_width: int = IMAGE_MAX_WIDTH,
     buf = io.BytesIO()
     rgb.save(buf, format="JPEG", quality=quality, optimize=True)
     return buf.getvalue()
+
+
+def pick_storyboard_grid(num_frames: int, is_portrait: bool) -> tuple[int, int]:
+    """Choose (cols, rows) for a crisp contact sheet (default 3x4 portrait / 4x3 landscape)."""
+    n = max(1, num_frames)
+    if n >= 10:
+        return (3, 4) if is_portrait else (4, 3)
+    if n >= 7:
+        return (3, 3)
+    if n >= 5:
+        return (3, 2) if is_portrait else (2, 3)
+    if n >= 3:
+        return (2, 2)
+    return (n, 1)
+
+
+def build_storyboard_jpeg(
+    frames: list[tuple[float, Image.Image]],
+    *,
+    cell_width: int = 320,
+    quality: int = 76,
+) -> tuple[bytes, int, int]:
+    """Stitch timestamped frames into a single grid JPEG. Returns (jpeg_bytes, cols, rows)."""
+    if not frames:
+        raise RuntimeError("没有可用视频帧用于拼接故事板。")
+    first = frames[0][1]
+    is_portrait = first.height >= first.width
+    cols, rows = pick_storyboard_grid(len(frames), is_portrait)
+    if cols >= 4:
+        cell_width = min(cell_width, 300)
+    cell_height = max(1, int(round(cell_width * (first.height / max(1, first.width)))))
+    pad = 4
+    canvas_w = cols * cell_width + (cols + 1) * pad
+    canvas_h = rows * cell_height + (rows + 1) * pad
+    canvas = Image.new("RGB", (canvas_w, canvas_h), color=(18, 18, 22))
+    draw = ImageDraw.Draw(canvas)
+    font = ImageFont.load_default()
+
+    for idx, (ts_sec, raw_img) in enumerate(frames[: cols * rows]):
+        r = idx // cols
+        c = idx % cols
+        x0 = pad + c * (cell_width + pad)
+        y0 = pad + r * (cell_height + pad)
+        tile = raw_img.convert("RGB").resize((cell_width, cell_height), Image.Resampling.LANCZOS)
+        canvas.paste(tile, (x0, y0))
+        mins = int(ts_sec) // 60
+        secs = int(ts_sec) % 60
+        label = f"#{idx + 1:02d} {mins:02d}:{secs:02d}"
+        bbox = draw.textbbox((0, 0), label, font=font)
+        tw = (bbox[2] - bbox[0]) + 10
+        th = (bbox[3] - bbox[1]) + 6
+        draw.rectangle([x0 + 4, y0 + 4, x0 + 4 + tw, y0 + 4 + th], fill=(0, 0, 0))
+        draw.text((x0 + 9, y0 + 6), label, fill=(255, 255, 255), font=font)
+
+    buf = io.BytesIO()
+    canvas.save(buf, format="JPEG", quality=quality, optimize=True)
+    return buf.getvalue(), cols, rows
 
 
 def resolve_app_package(query: str, installed_packages: list[str]) -> str | None:
@@ -1162,6 +1220,185 @@ class PhoneSession:
 
         raise RuntimeError(f"不支持的 file action: {action}（可选: push / pull / list / delete）")
 
+    def _do_watch_sync(self, args: dict[str, Any]) -> dict[str, Any]:
+        """Record synchronized screen video + Android internal audio, stitch a 3x4/4x3
+        timestamped storyboard JPEG, and attach compressed MP3 audio for native listening.
+        """
+        self._ensure_connected_sync()
+        self._ensure_awake_sync()
+        pkg = self._guard_foreground_sync()
+
+        seconds = max(5, min(30, int(args.get("seconds") or 15)))
+        num_frames = max(4, min(12, int(args.get("frames") or 12)))
+        include_audio = bool(args.get("include_audio", True))
+
+        ffmpeg_bin = shutil.which("ffmpeg")
+        if not ffmpeg_bin:
+            raise RuntimeError("容器内未安装 ffmpeg，无法抽取视频帧与音频。")
+        ffprobe_bin = shutil.which("ffprobe")
+        scrcpy_bin = shutil.which("scrcpy")
+
+        with tempfile.TemporaryDirectory(prefix="phone_watch_") as tmpdir:
+            tmp = Path(tmpdir)
+            rec_path = tmp / "watch.mkv"
+            audio_captured = False
+            capture_method = "scrcpy"
+
+            def run_scrcpy(with_audio: bool) -> bool:
+                if not scrcpy_bin:
+                    return False
+                if rec_path.exists():
+                    rec_path.unlink()
+                cmd = [
+                    scrcpy_bin,
+                    "--serial", self._serial,
+                    "--no-playback",
+                    "--video-source=display",
+                    "--max-size=720",
+                    "--max-fps=10",
+                    "--video-bit-rate=2M",
+                    f"--time-limit={seconds}",
+                    f"--record={rec_path}",
+                ]
+                if with_audio:
+                    cmd += ["--audio-source=output", "--audio-bit-rate=48K"]
+                else:
+                    cmd += ["--no-audio"]
+                env = {**os.environ, "ADB": self._adb_bin}
+                try:
+                    proc = subprocess.run(
+                        cmd,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=seconds + 20,
+                        env=env,
+                    )
+                    if rec_path.is_file() and rec_path.stat().st_size > 4096:
+                        return True
+                    log.warning("scrcpy (audio=%s) failed rc=%d: %s", with_audio, proc.returncode, (proc.stderr or proc.stdout)[-300:])
+                except Exception as exc:
+                    log.warning("scrcpy (audio=%s) exception: %s", with_audio, exc)
+                return False
+
+            ok = False
+            if include_audio and run_scrcpy(with_audio=True):
+                ok = True
+                audio_captured = True
+            elif run_scrcpy(with_audio=False):
+                ok = True
+                audio_captured = False
+
+            if not ok:
+                # Fallback to adb shell screenrecord (video-only)
+                capture_method = "screenrecord"
+                rec_path = tmp / "watch.mp4"
+                remote_tmp = "/sdcard/Download/Albedo/_watch_tmp.mp4"
+                self._run_adb(["shell", "mkdir", "-p", "/sdcard/Download/Albedo"], timeout=6)
+                self._run_adb(
+                    ["shell", "screenrecord", "--time-limit", str(seconds), "--bit-rate", "2000000", remote_tmp],
+                    timeout=seconds + 15,
+                )
+                pull = self._run_adb(["pull", remote_tmp, str(rec_path)], timeout=30)
+                self._run_adb(["shell", "rm", "-f", remote_tmp], timeout=6)
+                if pull.returncode != 0 or not rec_path.is_file() or rec_path.stat().st_size < 4096:
+                    raise RuntimeError("录屏失败，未能获取到有效视频片段。")
+
+            # Determine actual recorded duration via ffprobe
+            duration = float(seconds)
+            if ffprobe_bin:
+                try:
+                    pr = subprocess.run(
+                        [
+                            ffprobe_bin, "-v", "error",
+                            "-show_entries", "format=duration",
+                            "-of", "default=noprint_wrappers=1:nokey=1",
+                            str(rec_path),
+                        ],
+                        capture_output=True, text=True, timeout=8,
+                    )
+                    val = float(pr.stdout.strip())
+                    if val > 0.5:
+                        duration = val
+                except Exception:
+                    pass
+
+            # Extract evenly-spaced frames across [0.4s, duration - 0.3s]
+            frame_imgs: list[tuple[float, Image.Image]] = []
+            start_t = min(0.4, duration * 0.05)
+            end_t = max(start_t + 0.1, duration - 0.3)
+            timestamps = [
+                start_t + (end_t - start_t) * (i / max(1, num_frames - 1))
+                for i in range(num_frames)
+            ]
+            # Fast single-pass fps extraction into numbered PNGs
+            fps = num_frames / max(1.0, duration)
+            frame_pattern = str(tmp / "f_%03d.png")
+            subprocess.run(
+                [
+                    ffmpeg_bin, "-y", "-v", "error",
+                    "-i", str(rec_path),
+                    "-vf", f"fps={fps:.4f}",
+                    "-vframes", str(num_frames),
+                    frame_pattern,
+                ],
+                capture_output=True, timeout=25,
+            )
+            extracted = sorted(tmp.glob("f_*.png"))
+            if not extracted:
+                raise RuntimeError("视频帧抽取失败（画面可能完全静止或被防录屏保护）。")
+            for idx, fp in enumerate(extracted[:num_frames]):
+                ts = timestamps[idx] if idx < len(timestamps) else duration * (idx / max(1, len(extracted)))
+                with Image.open(fp) as im:
+                    frame_imgs.append((ts, im.copy()))
+
+            jpeg_bytes, cols, rows = build_storyboard_jpeg(frame_imgs)
+
+            audio_bytes: bytes | None = None
+            if include_audio and audio_captured:
+                mp3_path = tmp / "watch.mp3"
+                ar = subprocess.run(
+                    [
+                        ffmpeg_bin, "-y", "-v", "error",
+                        "-i", str(rec_path),
+                        "-vn", "-ac", "1", "-ar", "16000", "-b:a", "32k",
+                        str(mp3_path),
+                    ],
+                    capture_output=True, timeout=20,
+                )
+                if ar.returncode == 0 and mp3_path.is_file() and mp3_path.stat().st_size > 1024:
+                    audio_bytes = mp3_path.read_bytes()
+
+        self._last_verified_ok = time.monotonic()
+        alias = REVERSE_APP_ALIASES.get(pkg, "")
+        app_disp = f"{alias} ({pkg})" if alias else (pkg or "unknown")
+        audio_note = (
+            f"已附带 {duration:.1f} 秒同步原声音频（{len(audio_bytes) // 1024} KB MP3，可直接聆听台词、语气、BGM 与音效）"
+            if audio_bytes
+            else "本次未捕获到音频（可能处于静音或当前应用限制内录），请结合画面字幕查看"
+        )
+        text = (
+            f"已连续观看手机画面 {duration:.1f} 秒（应用: {app_disp} | 采集: {capture_method} | "
+            f"故事板: {cols}x{rows} 共 {len(frame_imgs)} 帧，每格左上角标有 #序号 与时间点）。\n"
+            f"声音：{audio_note}。"
+        )
+        content: list[dict[str, Any]] = [
+            {"type": "text", "text": text},
+            {
+                "type": "image",
+                "data": base64.b64encode(jpeg_bytes).decode("ascii"),
+                "mimeType": "image/jpeg",
+            },
+        ]
+        if audio_bytes:
+            content.append({
+                "type": "audio",
+                "data": base64.b64encode(audio_bytes).decode("ascii"),
+                "mimeType": "audio/mpeg",
+            })
+        return {"content": content}
+
     def _call_tool_sync(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         self._last_activity = time.monotonic()
 
@@ -1202,6 +1439,8 @@ class PhoneSession:
             return self._do_notifications_sync(args)
         if name == "file":
             return self._do_file_sync(args)
+        if name == "watch":
+            return self._do_watch_sync(args)
         if name == "batch":
             actions = args.get("actions")
             if not isinstance(actions, list) or not actions:
@@ -1431,6 +1670,18 @@ TOOLS: list[dict[str, Any]] = [
             "required": ["action"],
         },
     },
+    {
+        "name": "watch",
+        "description": "真正「看+听」手机正在播放的视频（B站/抖音/快手/小红书等）：连续同步录制 5~30 秒画面与手机内部原声，自动生成一张 3x4（横屏 4x3）12 帧带时间戳故事板图，并附带原声音频直传给你亲眼看、亲耳听（保留台词、语气、笑声、BGM 与音效）",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "seconds": {"type": "integer", "description": "连续观看录制秒数，5~30（默认 15）"},
+                "frames": {"type": "integer", "description": "故事板抽帧数量，4~12（默认 12，即 3x4 / 4x3 十二宫格）"},
+                "include_audio": {"type": "boolean", "description": "是否附带手机内录原声音频（默认 true）"},
+            },
+        },
+    },
 ]
 
 session = PhoneSession()
@@ -1477,7 +1728,7 @@ async def handle_mcp(request: Request) -> JSONResponse:
     if method == "tools/call":
         name = str(params.get("name") or "")
         args = params.get("arguments") or {}
-        is_master = (request.headers.get("x-albedo-master") or "").strip() == "1"
+        is_master = (request.headers.get("x-albedo-master") or "").strip().lower() in ("1", "true", "yes")
         channel = (request.headers.get("x-albedo-channel") or "").strip()
         try:
             result = await session.call_tool(name, args, is_master=is_master, channel=channel)

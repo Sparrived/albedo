@@ -21,16 +21,23 @@ type Message struct {
 	Name       string          `json:"name,omitempty"`
 }
 
-// ContentPart represents a multimodal content block (text or image_url).
+// ContentPart represents a multimodal content block (text, image_url, or input_audio).
 type ContentPart struct {
-	Type     string    `json:"type"`
-	Text     string    `json:"text,omitempty"`
-	ImageURL *ImageURL `json:"image_url,omitempty"`
+	Type       string      `json:"type"`
+	Text       string      `json:"text,omitempty"`
+	ImageURL   *ImageURL   `json:"image_url,omitempty"`
+	InputAudio *InputAudio `json:"input_audio,omitempty"`
 }
 
 // ImageURL wraps an image URL or local file path (auto-inlined as data URL by Client).
 type ImageURL struct {
 	URL string `json:"url"`
+}
+
+// InputAudio wraps base64 audio bytes or a local file path (auto-inlined by Client).
+type InputAudio struct {
+	Data   string `json:"data"`
+	Format string `json:"format"` // "wav" or "mp3"
 }
 
 // ToolDefinition declares an OpenAI function tool.

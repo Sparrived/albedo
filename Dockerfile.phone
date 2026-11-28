@@ -3,6 +3,18 @@ FROM ${BASE_IMAGE}
 USER root
 WORKDIR /app
 
+# Install ffmpeg (storyboard + MP3 extraction), scrcpy runtime libs, and scrcpy v5.0.1 headless recorder
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ffmpeg curl ca-certificates libsdl2-2.0-0 libusb-1.0-0 \
+    && rm -rf /var/lib/apt/lists/*
+
+ARG SCRCPY_VERSION=5.0.1
+RUN curl -fsSL "https://github.com/Genymobile/scrcpy/releases/download/v${SCRCPY_VERSION}/scrcpy-linux-x86_64-v${SCRCPY_VERSION}.tar.gz" \
+    | tar -xz -C /opt \
+    && mv /opt/scrcpy-linux-x86_64-v${SCRCPY_VERSION} /opt/scrcpy \
+    && ln -s /opt/scrcpy/scrcpy /usr/local/bin/scrcpy \
+    && scrcpy --version
+
 # Install uiautomator2 >= 3.2 (u2.jar direct mode, Android 16 compatible) + adbutils (bundles Linux adb)
 RUN uv pip install --python /app/.venv/bin/python3 --no-cache "uiautomator2>=3.2.0" "adbutils>=2.10.0"
 

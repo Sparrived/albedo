@@ -48,12 +48,14 @@ func TestMCPHTTPClientDiscoveryAndToolCall(t *testing.T) {
 		case "tools/call":
 			if req.Params["name"] == "snap" {
 				imgBytes := []byte("\x89PNG\r\n\x1a\nfake-png-bytes")
+				audBytes := []byte("ID3fake-mp3-bytes")
 				_ = json.NewEncoder(w).Encode(map[string]any{
 					"jsonrpc": "2.0", "id": req.ID,
 					"result": map[string]any{
 						"content": []map[string]any{
 							{"type": "text", "text": "page: example"},
 							{"type": "image", "mimeType": "image/png", "data": base64.StdEncoding.EncodeToString(imgBytes)},
+							{"type": "audio", "mimeType": "audio/mpeg", "data": base64.StdEncoding.EncodeToString(audBytes)},
 						},
 					},
 				})
@@ -96,14 +98,18 @@ func TestMCPHTTPClientDiscoveryAndToolCall(t *testing.T) {
 	}
 
 	snapRes := being.Tools.Execute(context.Background(), &core.TurnContext{Being: being}, "mcp_demo_snap", `{}`)
-	if snapRes.IsError || len(snapRes.ImagePaths) != 1 {
-		t.Fatalf("expected 1 saved image from MCP snap, got %+v", snapRes)
+	if snapRes.IsError || len(snapRes.ImagePaths) != 1 || len(snapRes.AudioPaths) != 1 {
+		t.Fatalf("expected 1 saved image and 1 saved audio from MCP snap, got %+v", snapRes)
 	}
-	if !strings.Contains(snapRes.Output, "page: example") || !strings.Contains(snapRes.Output, "~/mcp_media/") {
-		t.Fatalf("expected output to include text and ~/mcp_media/ hint, got %q", snapRes.Output)
+	if !strings.Contains(snapRes.Output, "page: example") || !strings.Contains(snapRes.Output, "~/mcp_media/") || !strings.Contains(snapRes.Output, "[已保存音频:") {
+		t.Fatalf("expected output to include text, image, and audio ~/mcp_media/ hints, got %q", snapRes.Output)
 	}
 	saved, err := os.ReadFile(snapRes.ImagePaths[0])
 	if err != nil || !bytes.Equal(saved, []byte("\x89PNG\r\n\x1a\nfake-png-bytes")) {
 		t.Fatalf("saved image mismatch: err=%v len=%d", err, len(saved))
+	}
+	savedAud, err := os.ReadFile(snapRes.AudioPaths[0])
+	if err != nil || !bytes.Equal(savedAud, []byte("ID3fake-mp3-bytes")) {
+		t.Fatalf("saved audio mismatch: err=%v len=%d", err, len(savedAud))
 	}
 }
