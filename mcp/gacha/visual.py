@@ -23,19 +23,27 @@ _ART_LIFT = 120
 #: 被画的人看自己那张卡时，底部"谁收藏了你"那一条的高度。
 _FANS_H = 40
 
-_NIGHT_TOP = (22, 30, 56)
-_NIGHT_BOTTOM = (46, 58, 99)
-_SILVER = (214, 222, 242)
-_SOFT = (168, 180, 214)
-_FAINT = (118, 130, 168)
-_GOLD = (242, 212, 138)
-_PANEL = (255, 255, 255, 22)
+_NIGHT_TOP = (15, 22, 46)
+_NIGHT_BOTTOM = (34, 46, 84)
+_SILVER = (232, 238, 252)
+_SOFT = (182, 194, 226)
+_FAINT = (130, 144, 182)
+_GOLD = (248, 218, 138)
+_PANEL = (12, 18, 38, 128)
+_GLASS = (255, 255, 255, 18)
 
 RARITY_COLORS = {
-    "R": (159, 180, 224),
-    "SR": (196, 158, 238),
-    "SSR": (242, 196, 102),
-    "UR": (255, 128, 160),
+    "R": (132, 184, 248),
+    "SR": (196, 152, 250),
+    "SSR": (248, 204, 108),
+    "UR": (255, 126, 178),
+}
+
+_RARITY_PALETTES = {
+    "R": ((13, 22, 48), (28, 46, 88), (82, 156, 240), (146, 206, 255)),
+    "SR": ((22, 16, 52), (46, 30, 92), (168, 118, 245), (224, 178, 255)),
+    "SSR": ((24, 20, 42), (54, 40, 62), (242, 188, 86), (255, 232, 162)),
+    "UR": ((30, 14, 46), (62, 26, 68), (255, 108, 168), (255, 204, 148)),
 }
 
 
@@ -210,21 +218,161 @@ def _centered(
     draw.text((x, y), text, font=font, fill=fill)
 
 
-def _night(size: tuple[int, int], seed: str) -> Image.Image:
+def _draw_sparkle(draw: ImageDraw.ImageDraw, cx: float, cy: float, r: float, fill: tuple) -> None:
+    """Draw a crisp 4-point celestial star sparkle."""
+    inner = max(1.0, r * 0.28)
+    pts = [
+        (cx, cy - r),
+        (cx + inner, cy - inner),
+        (cx + r, cy),
+        (cx + inner, cy + inner),
+        (cx, cy + r),
+        (cx - inner, cy + inner),
+        (cx - r, cy),
+        (cx - inner, cy - inner),
+    ]
+    draw.polygon(pts, fill=fill)
+
+
+def _draw_ornate_frame(
+    draw: ImageDraw.ImageDraw,
+    width: int,
+    height: int,
+    accent: tuple[int, int, int],
+    *,
+    extra_ring: bool = False,
+) -> None:
+    """Luxury collector card border: metallic outer bevel, glass hairline, corner filigree & diamonds."""
+    # Outer metallic border
+    draw.rounded_rectangle([10, 10, width - 11, height - 11], radius=28, outline=(*accent, 230), width=3)
+    # Soft inner specular ring
+    draw.rounded_rectangle([18, 18, width - 19, height - 19], radius=22, outline=(255, 255, 255, 58), width=1)
+    if extra_ring:
+        draw.rounded_rectangle([14, 14, width - 15, height - 15], radius=25, outline=(*accent, 130), width=2)
+    # Inner dark-bordered frame
+    draw.rounded_rectangle([24, 24, width - 25, height - 25], radius=18, outline=(*accent, 110), width=1)
+
+    # Corner L-filigree brackets + tiny corner diamonds
+    arm = 24
+    pad = 28
+    corners = [
+        (pad, pad, 1, 1),
+        (width - 1 - pad, pad, -1, 1),
+        (pad, height - 1 - pad, 1, -1),
+        (width - 1 - pad, height - 1 - pad, -1, -1),
+    ]
+    for cx, cy, dx, dy in corners:
+        draw.line([(cx, cy), (cx + dx * arm, cy)], fill=(*accent, 210), width=2)
+        draw.line([(cx, cy), (cx, cy + dy * arm)], fill=(*accent, 210), width=2)
+        _draw_sparkle(draw, cx + dx * 6, cy + dy * 6, 4.5, (*_GOLD, 215))
+
+
+def _draw_glass_panel(
+    draw: ImageDraw.ImageDraw,
+    box: list[float],
+    *,
+    radius: int = 16,
+    accent: tuple[int, int, int] = _SILVER,
+    fill: tuple[int, int, int, int] = _PANEL,
+    left_bar: bool = False,
+) -> None:
+    """Frosted glass card panel with crisp top highlight edge and optional glowing left accent bar."""
+    x0, y0, x1, y1 = box
+    draw.rounded_rectangle(box, radius=radius, fill=fill, outline=(*accent, 95), width=1)
+    # Subtle top-edge specular sheen
+    draw.line([(x0 + radius, y0 + 1), (x1 - radius, y0 + 1)], fill=(255, 255, 255, 64), width=1)
+    if left_bar:
+        draw.rounded_rectangle(
+            [x0 + 2, y0 + 12, x0 + 7, y1 - 12],
+            radius=3,
+            fill=(*accent, 235),
+        )
+
+
+def _draw_gradient_bar(
+    base_overlay: Image.Image,
+    x0: int,
+    y0: int,
+    x1: int,
+    y1: int,
+    color_a: tuple[int, int, int],
+    color_b: tuple[int, int, int],
+) -> None:
+    """Paint a smooth horizontal metallic gradient pill bar."""
+    w = max(2, int(x1 - x0))
+    h = max(2, int(y1 - y0))
+    bar = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    bd = ImageDraw.Draw(bar)
+    for dx in range(w):
+        t = dx / max(1, w - 1)
+        c = tuple(round(a + (b - a) * t) for a, b in zip(color_a, color_b))
+        bd.line([(dx, 0), (dx, h - 1)], fill=(*c, 240))
+    # Top glass highlight inside bar
+    bd.line([(2, 1), (w - 3, 1)], fill=(255, 255, 255, 110), width=1)
+    mask = Image.new("L", (w, h), 0)
+    ImageDraw.Draw(mask).rounded_rectangle([0, 0, w - 1, h - 1], radius=h // 2, fill=255)
+    base_overlay.paste(bar, (int(x0), int(y0)), mask)
+
+
+def _night(size: tuple[int, int], seed: str, rarity: str = "R") -> Image.Image:
+    """Celestial luxury background: rarity-tinted velvet gradient, nebula aura, holo foil sheen, and stars."""
     width, height = size
-    image = Image.new("RGB", size, _NIGHT_TOP)
-    draw = ImageDraw.Draw(image)
+    top_c, bot_c, glow_a, glow_b = _RARITY_PALETTES.get(rarity, _RARITY_PALETTES["R"])
+
+    # Fast vertical gradient (1px wide strip stretched horizontally)
+    grad = Image.new("RGB", (1, height), top_c)
+    gpx = grad.load()
     for y in range(height):
         t = y / max(1, height - 1)
-        color = tuple(round(a + (b - a) * t) for a, b in zip(_NIGHT_TOP, _NIGHT_BOTTOM))
-        draw.line([(0, y), (width, y)], fill=color)
+        # Smooth ease curve for deeper rich top
+        e = t * t * (3 - 2 * t)
+        gpx[0, y] = tuple(round(a + (b - a) * e) for a, b in zip(top_c, bot_c))
+    image = grad.resize((width, height), Image.Resampling.BILINEAR).convert("RGBA")
+
+    # Soft multi-point nebula aura blooms
+    aurora = Image.new("RGBA", size, (0, 0, 0, 0))
+    ad = ImageDraw.Draw(aurora)
+    ad.ellipse([-width * 0.15, -height * 0.08, width * 0.85, height * 0.44], fill=(*glow_a, 54))
+    ad.ellipse([width * 0.25, height * 0.48, width * 1.18, height * 1.05], fill=(*glow_b, 38))
+    if rarity in ("SSR", "UR"):
+        ad.ellipse([width * 0.1, height * 0.12, width * 0.9, height * 0.56], fill=(*glow_b, 42))
+    image = Image.alpha_composite(image, aurora.filter(ImageFilter.GaussianBlur(max(24, width // 10))))
+
+    # Subtle diagonal holographic foil sheen bands
+    foil = Image.new("RGBA", size, (0, 0, 0, 0))
+    fd = ImageDraw.Draw(foil)
+    sheen_alpha = 22 if rarity in ("SSR", "UR") else 14
+    for offset, band_w in ((0.18, 72), (0.48, 34), (0.76, 56)):
+        x_start = int(width * offset) - height // 3
+        fd.polygon(
+            [
+                (x_start, 0),
+                (x_start + band_w, 0),
+                (x_start + band_w + height // 2, height),
+                (x_start + height // 2, height),
+            ],
+            fill=(255, 255, 255, sheen_alpha),
+        )
+    image = Image.alpha_composite(image, foil.filter(ImageFilter.GaussianBlur(10)))
+
+    # Subtle starry sky + 4-point sparkles + faint vignette
+    stars_layer = Image.new("RGBA", size, (0, 0, 0, 0))
+    sd = ImageDraw.Draw(stars_layer)
     rng = random.Random(seed)
-    for _ in range(width * height // 6000):
+    for _ in range(max(24, width * height // 7500)):
         x, y = rng.randrange(width), rng.randrange(height)
         r = rng.choice((1, 1, 1, 2))
-        shade = rng.randrange(150, 235)
-        draw.ellipse([x - r, y - r, x + r, y + r], fill=(shade, shade, min(255, shade + 20)))
-    return image
+        alpha = rng.randrange(70, 175)
+        sd.ellipse([x - r, y - r, x + r, y + r], fill=(230, 238, 255, alpha))
+    sparkle_count = 10 if rarity in ("SSR", "UR") else 6
+    for _ in range(sparkle_count):
+        sx = rng.randrange(36, max(37, width - 36))
+        sy = rng.randrange(36, max(37, height - 36))
+        sr = rng.uniform(4.0, 8.0)
+        sc = glow_b if rng.random() < 0.5 else (245, 248, 255)
+        _draw_sparkle(sd, sx, sy, sr, (*sc, rng.randrange(110, 200)))
+    image = Image.alpha_composite(image, stars_layer)
+    return image.convert("RGB")
 
 
 def _avatar(avatar: bytes | None, name: str, size: int) -> Image.Image:
@@ -303,102 +451,131 @@ def render_card(
     fans_h = _FANS_H if fans_text else 0
     height = CARD_H + 30 * len(extra_lines) + lift + fans_h
 
-    base = _night((CARD_W, height), card.card_id).convert("RGBA")
+    base = _night((CARD_W, height), card.card_id, rarity=card.rarity).convert("RGBA")
     overlay = Image.new("RGBA", base.size, (0, 0, 0, 0))
     draw = _FallbackDraw(ImageDraw.Draw(overlay))
 
-    # 外框与内框；UR 多一圈
-    draw.rounded_rectangle(
-        [10, 10, CARD_W - 11, height - 11], radius=28, outline=rarity_color, width=4
-    )
-    draw.rounded_rectangle(
-        [22, 22, CARD_W - 23, height - 23], radius=20, outline=(*_SILVER, 90), width=1
-    )
-    if card.kind == KIND_MOMENT:
-        draw.rounded_rectangle(
-            [16, 16, CARD_W - 17, height - 17], radius=24, outline=(*rarity_color, 140), width=2
-        )
+    # 奢华收藏卡外框与四角星芒纹饰
+    _draw_ornate_frame(draw, CARD_W, height, rarity_color, extra_ring=card.rarity in ("SSR", "UR"))
 
-    # 顶栏：编号与星级、版本、稀有度
-    small = _font(20)
-    draw.text((44, 40), card.label, font=_font(22, bold=True), fill=_SILVER)
+    # 顶栏：编号与星级、版本、稀有度金属徽章
+    small = _font(19)
+    draw.text((46, 40), card.label, font=_font(22, bold=True), fill=_SILVER)
     if stars > 1:
-        draw.text((44, 68), _stars(stars), font=_font(18, bold=True), fill=_GOLD)
-    badge = _font(22, bold=True)
-    badge_w = draw.textlength(card.rarity, font=badge) + 28
-    draw.rounded_rectangle(
-        [CARD_W - 44 - badge_w, 36, CARD_W - 44, 72], radius=18, fill=(*rarity_color, 230)
-    )
-    draw.text((CARD_W - 44 - badge_w + 14, 40), card.rarity, font=badge, fill=_NIGHT_TOP)
-    _centered(draw, 44, _version(card), small, _FAINT)
+        draw.text((46, 68), _stars(stars), font=_font(18, bold=True), fill=_GOLD)
+
+    rarity_label = f"★ {card.rarity}" if card.rarity in ("SR", "SSR", "UR") else card.rarity
+    badge = _font(21, bold=True)
+    badge_w = int(draw.textlength(rarity_label, font=badge)) + 30
+    bx0, by0, bx1, by1 = CARD_W - 46 - badge_w, 36, CARD_W - 46, 72
+    _, _, pal_a, pal_b = _RARITY_PALETTES.get(card.rarity, _RARITY_PALETTES["R"])
+    _draw_gradient_bar(overlay, bx0, by0, bx1, by1, pal_a, pal_b)
+    draw.rounded_rectangle([bx0, by0, bx1, by1], radius=18, outline=(255, 255, 255, 160), width=1)
+    draw.text((bx0 + 15, by0 + 5), rarity_label, font=badge, fill=(16, 20, 38))
+
+    _centered(draw, 44, _version(card), small, _SOFT)
     if card.supply and card.kind != KIND_AWAKENED:
         _centered(draw, 70, f"限量 {card.issued}/{card.supply}", _font(17), rarity_color)
 
-    size = 160 if card.kind == KIND_MOMENT else 240
-    cx, top = CARD_W // 2, 100 if card.kind == KIND_MOMENT else 96
-    painting = _art_panel(art, size=(CARD_W - 80, size + 6 + lift)) if art else None
+    size = 160 if card.kind == KIND_MOMENT else 236
+    cx, top = CARD_W // 2, 102 if card.kind == KIND_MOMENT else 98
+    painting = _art_panel(art, size=(CARD_W - 84, size + 8 + lift)) if art else None
     glow = Image.new("RGBA", base.size, (0, 0, 0, 0))
     if painting is not None:
-        # 插画卡：头像换成她画的那张图，四周一圈稀有度的光。
         ImageDraw.Draw(glow).rounded_rectangle(
-            [32, top - 12, CARD_W - 32, top + painting.height + 8],
-            radius=22,
-            fill=(*rarity_color, 150),
+            [32, top - 12, CARD_W - 32, top + painting.height + 10],
+            radius=24,
+            fill=(*rarity_color, 165),
         )
     else:
         ImageDraw.Draw(glow).ellipse(
-            [cx - size // 2 - 18, top - 18, cx + size // 2 + 18, top + size + 18],
-            fill=(*rarity_color, 120),
+            [cx - size // 2 - 22, top - 22, cx + size // 2 + 22, top + size + 22],
+            fill=(*rarity_color, 135),
         )
-    base = Image.alpha_composite(base, glow.filter(ImageFilter.GaussianBlur(16)))
+    base = Image.alpha_composite(base, glow.filter(ImageFilter.GaussianBlur(20)))
     if painting is not None:
         draw.rounded_rectangle(
-            [38, top - 6, CARD_W - 38, top + painting.height + 2],
-            radius=18,
-            outline=_SILVER,
+            [38, top - 8, CARD_W - 38, top + painting.height + 4],
+            radius=20,
+            outline=(*rarity_color, 230),
             width=3,
         )
+        draw.rounded_rectangle(
+            [41, top - 5, CARD_W - 41, top + painting.height + 1],
+            radius=18,
+            outline=(255, 255, 255, 165),
+            width=1,
+        )
     else:
+        # 天球星环 + 双层金属头像框
+        ring_r = size // 2 + 16
+        cy = top + size // 2
         draw.ellipse(
-            [cx - size // 2 - 5, top - 5, cx + size // 2 + 5, top + size + 5],
-            outline=_SILVER,
+            [cx - ring_r, cy - ring_r, cx + ring_r, cy + ring_r],
+            outline=(*rarity_color, 95),
+            width=1,
+        )
+        _draw_sparkle(draw, cx - ring_r, cy, 6.0, (*_GOLD, 210))
+        _draw_sparkle(draw, cx + ring_r, cy, 6.0, (*_GOLD, 210))
+        _draw_sparkle(draw, cx, cy - ring_r, 5.0, (*rarity_color, 220))
+        draw.ellipse(
+            [cx - size // 2 - 7, top - 7, cx + size // 2 + 7, top + size + 7],
+            outline=(*rarity_color, 225),
             width=3,
+        )
+        draw.ellipse(
+            [cx - size // 2 - 3, top - 3, cx + size // 2 + 3, top + size + 3],
+            outline=(255, 255, 255, 200),
+            width=1,
         )
 
     if card.kind == KIND_MOMENT:
         y = _moment_body(draw, card, rarity_color, dy=lift if painting is not None else 0)
     else:
-        y = _member_body(draw, card, rarity_color, dy=lift if painting is not None else 0)
+        y = _member_body(draw, overlay, card, rarity_color, dy=lift if painting is not None else 0)
 
-    # 技能
+    # 技能毛玻璃卡片（带发光左侧强调条）
     skill_top = y + 14
-    skill_font = _font(21)
-    skill_lines = _wrap(draw, _clean_text(card.skill_text), skill_font, CARD_W - 140)[:3]
-    skill_bottom = skill_top + 48 + 30 * len(skill_lines)
-    draw.rounded_rectangle([48, skill_top, CARD_W - 48, skill_bottom], radius=16, fill=_PANEL)
+    skill_font = _font(20)
+    skill_lines = _wrap(draw, _clean_text(card.skill_text), skill_font, CARD_W - 148)[:3]
+    skill_bottom = skill_top + 50 + 29 * len(skill_lines)
+    _draw_glass_panel(
+        draw,
+        [46, skill_top, CARD_W - 46, skill_bottom],
+        radius=16,
+        accent=rarity_color,
+        left_bar=True,
+    )
+    skill_title = f"技能 · {_clean_text(card.skill_name)}"
     draw.text(
-        (70, skill_top + 12),
-        f"技能【{_clean_text(card.skill_name)}】",
-        font=_font(23, bold=True),
+        (68, skill_top + 11),
+        skill_title,
+        font=_font_for(skill_title, 23, cute=True),
         fill=_GOLD,
     )
     for index, line in enumerate(skill_lines):
-        draw.text((70, skill_top + 46 + 30 * index), line, font=skill_font, fill=_SILVER)
+        draw.text((68, skill_top + 46 + 29 * index), line, font=skill_font, fill=_SILVER)
 
-    # 她的批注，以及升星后只写给这位收藏者的话
-    note_top = height - 50 - fans_h - 30 * (len(note_lines) + len(extra_lines))
+    # 分隔星线 + 她的批注与升星悄悄话
+    note_top = height - 48 - fans_h - 30 * (len(note_lines) + len(extra_lines))
+    div_y = note_top - 16
+    if div_y > skill_bottom + 8:
+        draw.line([(72, div_y), (CARD_W // 2 - 22, div_y)], fill=(*rarity_color, 90), width=1)
+        draw.line([(CARD_W // 2 + 22, div_y), (CARD_W - 72, div_y)], fill=(*rarity_color, 90), width=1)
+        _draw_sparkle(draw, CARD_W // 2, div_y, 6.0, (*_GOLD, 210))
+
     if fans_text:
         fans_font = _font(18)
-        width = min(CARD_W - 96, draw.textlength(fans_text, font=fans_font) + 40)
-        left = (CARD_W - width) / 2
+        fwidth = min(CARD_W - 96, draw.textlength(fans_text, font=fans_font) + 40)
+        left = (CARD_W - fwidth) / 2
         draw.rounded_rectangle(
-            [left, height - 50 - fans_h + 6, left + width, height - 50 - 4],
+            [left, height - 48 - fans_h + 6, left + fwidth, height - 48 - 4],
             radius=15,
             fill=(*rarity_color, 46),
-            outline=(*rarity_color, 160),
+            outline=(*rarity_color, 175),
             width=1,
         )
-        _centered(draw, height - 50 - fans_h + 10, fans_text, fans_font, _GOLD)
+        _centered(draw, height - 48 - fans_h + 10, fans_text, fans_font, _GOLD)
     for index, line in enumerate(note_lines):
         draw.text((60, note_top + 30 * index), line, font=note_font, fill=_SOFT)
     for index, line in enumerate(extra_lines):
@@ -406,7 +583,7 @@ def render_card(
 
     base = Image.alpha_composite(base, overlay)
     if painting is not None:
-        base.alpha_composite(painting, (40, top - 4))
+        base.alpha_composite(painting, (42, top - 4))
     else:
         base.alpha_composite(_avatar(avatar, subject_name, size), (cx - size // 2, top))
     out = io.BytesIO()
@@ -414,32 +591,50 @@ def render_card(
     return out.getvalue()
 
 
-def _member_body(draw: ImageDraw.ImageDraw, card: Card, rarity_color, *, dy: int = 0) -> int:
-    """人物卡：名字、称号、五项属性。返回下一块的起点。"""
+def _member_body(
+    draw: ImageDraw.ImageDraw,
+    overlay: Image.Image,
+    card: Card,
+    rarity_color,
+    *,
+    dy: int = 0,
+) -> int:
+    """人物卡：名字、称号、磨砂玻璃五维属性槽（渐变进度条）。返回下一块的起点。"""
+    name_text = _clean_text(card.subject_name)[:14]
     title_text = f"「{_clean_text(card.title)}」"
-    _centered(draw, 360 + dy, _clean_text(card.subject_name)[:14], _font(36, bold=True), _SILVER)
-    _centered(draw, 410 + dy, title_text, _font_for(title_text, 30, cute=True), _GOLD)
-    y = 470 + dy
-    label_font, value_font = _font(21), _font(21, bold=True)
+    _centered(draw, 356 + dy, name_text, _font(36, bold=True), _SILVER)
+    _centered(draw, 404 + dy, title_text, _font_for(title_text, 29, cute=True), _GOLD)
+
+    panel_top = 452 + dy
+    panel_bot = panel_top + len(STAT_KEYS) * 34 + 22
+    _draw_glass_panel(draw, [46, panel_top, CARD_W - 46, panel_bot], radius=16, accent=rarity_color)
+
+    _, _, pal_a, pal_b = _RARITY_PALETTES.get(card.rarity, _RARITY_PALETTES["R"])
+    y = panel_top + 13
+    label_font, value_font = _font(20), _font(20, bold=True)
     for key in STAT_KEYS:
         value = card.stats.get(key)
-        draw.text((64, y), key, font=label_font, fill=_SOFT)
-        left, right = 130, CARD_W - 120
-        draw.rounded_rectangle([left, y + 9, right, y + 21], radius=6, fill=(255, 255, 255, 28))
-        if isinstance(value, int):
-            filled = left + (right - left) * value / 99
-            draw.rounded_rectangle(
-                [left, y + 9, filled, y + 21], radius=6, fill=(*rarity_color, 235)
-            )
+        draw.text((66, y), key, font=label_font, fill=_SOFT)
+        left, right = 132, CARD_W - 118
+        draw.rounded_rectangle(
+            [left, y + 8, right, y + 20],
+            radius=6,
+            fill=(255, 255, 255, 22),
+            outline=(255, 255, 255, 34),
+            width=1,
+        )
+        if isinstance(value, int) and value > 0:
+            filled = max(left + 12, int(left + (right - left) * value / 99))
+            _draw_gradient_bar(overlay, left, y + 8, filled, y + 20, pal_a, pal_b)
         text = "??" if value is None else str(value)
         draw.text(
-            (CARD_W - 64 - draw.textlength(text, font=value_font), y),
+            (CARD_W - 66 - draw.textlength(text, font=value_font), y),
             text,
             font=value_font,
             fill=_SILVER,
         )
-        y += 36
-    return y
+        y += 34
+    return panel_bot
 
 
 def _moment_body(draw: ImageDraw.ImageDraw, card: Card, rarity_color, *, dy: int = 0) -> int:
@@ -483,73 +678,102 @@ def render_collection(
     width = _COLS * _CELL_W + (_COLS + 1) * _GAP
     badge_list = [b for b in (badges or []) if b][:3]
     bond_list = list(unlocked_bonds or [])
-    header_h = 156 if not badge_list else 188
+    header_h = 166 if not badge_list else 200
     bonds_h = 0
     if total_bonds > 0 or bond_list:
         bond_rows = max(1, -(-len(bond_list) // 2)) if bond_list else 1
-        bonds_h = 56 + bond_rows * 44 + 20
-    height = header_h + rows * (_CELL_H + _GAP) + bonds_h + 36
-    base = _night((width, height), owner_name).convert("RGBA")
+        bonds_h = 56 + bond_rows * 44 + 26
+    pad_x = 34
+    width = _COLS * _CELL_W + (_COLS - 1) * _GAP + pad_x * 2
+    height = header_h + rows * (_CELL_H + _GAP) + bonds_h + 44
+    base = _night((width, height), owner_name, rarity="SR").convert("RGBA")
     overlay = Image.new("RGBA", base.size, (0, 0, 0, 0))
     draw = _FallbackDraw(ImageDraw.Draw(overlay))
 
+    _draw_ornate_frame(draw, width, height, _GOLD)
+
     owner = _clean_text(owner_name)
     persona = _clean_text(persona_name)
-    draw.text((_GAP + 8, 28), f"{owner[:12]}的图鉴", font=_font(38, bold=True, cute=True), fill=_SILVER)
+    draw.text((pad_x + 4, 34), f"{owner[:12]}的图鉴", font=_font(38, bold=True, cute=True), fill=_SILVER)
     progress = f"已收集 {len(have)}/{len(pool)}"
-    draw.text((_GAP + 10, 82), progress, font=_font(22), fill=_GOLD)
+    draw.text((pad_x + 6, 86), progress, font=_font(22), fill=_GOLD)
+
+    # 顶栏精致收集进度条
+    bar_x0 = pad_x + 178
+    bar_x1 = min(width - pad_x - 220, bar_x0 + 260)
+    if bar_x1 - bar_x0 >= 80:
+        draw.rounded_rectangle(
+            [bar_x0, 94, bar_x1, 106],
+            radius=6,
+            fill=(255, 255, 255, 24),
+            outline=(255, 255, 255, 45),
+            width=1,
+        )
+        ratio = len(have) / max(1, len(pool))
+        if ratio > 0:
+            filled = max(bar_x0 + 12, int(bar_x0 + (bar_x1 - bar_x0) * ratio))
+            _draw_gradient_bar(overlay, bar_x0, 94, filled, 106, RARITY_COLORS["SR"], _GOLD)
+
     sign = f"—— {persona}画的卡"
     small = _font_for(sign, 19, cute=True)
     draw.text(
-        (width - _GAP - 8 - draw.textlength(sign, font=small), 88), sign, font=small, fill=_FAINT
+        (width - pad_x - 6 - draw.textlength(sign, font=small), 90), sign, font=small, fill=_SOFT
     )
 
     if badge_list:
-        bx = _GAP + 10
-        by = 124
+        bx = pad_x + 6
+        by = 132
         bfont = _font(17, bold=True)
         for idx, badge in enumerate(badge_list):
             label = f"★ {_clean_text(badge)}"
-            bw = int(draw.textlength(label, font=bfont)) + 24
+            bw = int(draw.textlength(label, font=bfont)) + 26
             accent = _GOLD if idx == 0 else RARITY_COLORS["SR"] if idx == 1 else RARITY_COLORS["R"]
             draw.rounded_rectangle(
                 [bx, by, bx + bw, by + 32],
                 radius=16,
-                fill=(*accent, 34),
-                outline=(*accent, 210),
+                fill=(*accent, 42),
+                outline=(*accent, 220),
                 width=2,
             )
-            draw.text((bx + 12, by + 6), label, font=bfont, fill=accent)
+            draw.line([(bx + 14, by + 1), (bx + bw - 14, by + 1)], fill=(255, 255, 255, 110), width=1)
+            draw.text((bx + 13, by + 5), label, font=bfont, fill=accent)
             bx += bw + 12
 
     for index, card in enumerate(pool):
         col, row = index % _COLS, index // _COLS
-        x = _GAP + col * (_CELL_W + _GAP)
+        x = pad_x + col * (_CELL_W + _GAP)
         y = header_h + row * (_CELL_H + _GAP)
         color = RARITY_COLORS.get(card.rarity, RARITY_COLORS["R"])
         item = have.get(card.card_id)
         if item:
             draw.rounded_rectangle(
                 [x, y, x + _CELL_W, y + _CELL_H],
-                radius=14,
-                fill=(255, 255, 255, 30),
-                outline=color,
+                radius=15,
+                fill=(12, 18, 38, 155),
+                outline=(*color, 215),
                 width=2,
             )
-            draw.text((x + 14, y + 10), f"{card.label} · {card.rarity}", font=_font(17), fill=color)
+            # 顶部稀有度色带高光
+            draw.rounded_rectangle(
+                [x + 2, y + 2, x + _CELL_W - 2, y + 32],
+                radius=13,
+                fill=(*color, 34),
+            )
+            draw.line([(x + 14, y + 1), (x + _CELL_W - 14, y + 1)], fill=(255, 255, 255, 95), width=1)
+            draw.text((x + 14, y + 7), f"{card.label} · {card.rarity}", font=_font(16, bold=True), fill=color)
             if item.stars > 1:
                 mark = _stars(item.stars)
-                font = _font(16, bold=True)
+                font = _font(15, bold=True)
                 draw.text(
-                    (x + _CELL_W - 14 - draw.textlength(mark, font=font), y + 12),
+                    (x + _CELL_W - 12 - draw.textlength(mark, font=font), y + 8),
                     mark,
                     font=font,
                     fill=_GOLD,
                 )
             draw.text(
-                (x + 14, y + 38),
+                (x + 14, y + 40),
                 _clean_text(card.name)[:8],
-                font=_font(24, bold=True),
+                font=_font(23, bold=True),
                 fill=_SILVER,
             )
             subtitle = card.subject_name if card.kind == KIND_MOMENT else card.title
@@ -562,57 +786,53 @@ def render_collection(
             )
             if item.copies > 1:
                 mark = f"×{item.copies}"
-                font = _font(18, bold=True)
-                draw.text(
-                    (x + _CELL_W - 14 - draw.textlength(mark, font=font), y + 100),
-                    mark,
-                    font=font,
-                    fill=_SOFT,
+                font = _font(15, bold=True)
+                mw = int(draw.textlength(mark, font=font)) + 14
+                draw.rounded_rectangle(
+                    [x + _CELL_W - 10 - mw, y + 100, x + _CELL_W - 10, y + 122],
+                    radius=10,
+                    fill=(*color, 44),
+                    outline=(*color, 130),
+                    width=1,
                 )
+                draw.text((x + _CELL_W - 10 - mw + 7, y + 101), mark, font=font, fill=_SILVER)
         else:
             draw.rounded_rectangle(
                 [x, y, x + _CELL_W, y + _CELL_H],
-                radius=14,
-                fill=(255, 255, 255, 10),
-                outline=(*_FAINT, 120),
+                radius=15,
+                fill=(10, 14, 30, 105),
+                outline=(*_FAINT, 95),
                 width=1,
             )
-            draw.text((x + 14, y + 10), card.label, font=_font(17), fill=_FAINT)
-            _centered_in(draw, x, y + 40, _CELL_W, "？？？", _font(30, bold=True), _FAINT)
+            draw.text((x + 14, y + 9), card.label, font=_font(16), fill=_FAINT)
+            _centered_in(draw, x, y + 42, _CELL_W, "？？？", _font(28, bold=True), _FAINT)
             if card.supply:
-                # 没抽到的限量卡也让人知道它还剩几份：这是交换的筹码。
                 hint = "已发完" if card.sold_out else f"限量 {card.issued}/{card.supply}"
-                _centered_in(draw, x, y + 92, _CELL_W, hint, _font(16), color)
+                _centered_in(draw, x, y + 92, _CELL_W, hint, _font(15), color)
 
     if total_bonds > 0 or bond_list:
         by = header_h + rows * (_CELL_H + _GAP) + 14
-        draw.line([(_GAP + 6, by), (width - _GAP - 6, by)], fill=(*_FAINT, 90), width=1)
+        draw.line([(pad_x + 4, by), (width - pad_x - 4, by)], fill=(*_GOLD, 95), width=1)
         by += 14
         locked_cnt = max(0, total_bonds - len(bond_list))
         title_line = f"群友羁绊 · 已点亮 {len(bond_list)}/{max(total_bonds, len(bond_list))}"
-        draw.text((_GAP + 10, by), title_line, font=_font(20, bold=True), fill=_GOLD)
+        draw.text((pad_x + 6, by), title_line, font=_font(20, bold=True), fill=_GOLD)
         if locked_cnt > 0:
             hint_b = f"还有 {locked_cnt} 组隐藏羁绊待集齐"
             hf = _font(16)
-            draw.text((width - _GAP - 10 - draw.textlength(hint_b, font=hf), by + 4), hint_b, font=hf, fill=_FAINT)
+            draw.text((width - pad_x - 6 - draw.textlength(hint_b, font=hf), by + 4), hint_b, font=hf, fill=_FAINT)
         by += 36
         if bond_list:
-            col_w = (width - _GAP * 3) // 2
+            col_w = (width - pad_x * 2 - _GAP) // 2
             for idx, (pair_lbl, btitle) in enumerate(bond_list):
                 col, brow = idx % 2, idx // 2
-                bx = _GAP + col * (col_w + _GAP)
+                bx = pad_x + col * (col_w + _GAP)
                 ry = by + brow * 44
-                draw.rounded_rectangle(
-                    [bx, ry, bx + col_w, ry + 36],
-                    radius=12,
-                    fill=(242, 212, 138, 28),
-                    outline=(*_GOLD, 180),
-                    width=1,
-                )
+                _draw_glass_panel(draw, [bx, ry, bx + col_w, ry + 36], radius=12, accent=_GOLD, left_bar=False)
                 txt = f"★ {_clean_text(pair_lbl)[:14]} · {_clean_text(btitle)[:10]}"
-                draw.text((bx + 12, ry + 8), txt, font=_font(17, bold=True), fill=_SILVER)
+                draw.text((bx + 12, ry + 7), txt, font=_font(17, bold=True), fill=_SILVER)
         else:
-            draw.text((_GAP + 10, by + 6), "同时集齐一对搭档的卡即可点亮隐藏羁绊～", font=_font(17), fill=_SOFT)
+            draw.text((pad_x + 6, by + 6), "同时集齐一对搭档的卡即可点亮隐藏羁绊～", font=_font(17), fill=_SOFT)
 
     base = Image.alpha_composite(base, overlay)
     out = io.BytesIO()
@@ -628,48 +848,44 @@ def render_bonds(
     persona_name: str,
 ) -> bytes:
     """群友羁绊卡：展示已点亮的搭档羁绊与隐藏数量。"""
-    width = 660
-    pad = 24
-    item_h = 98
+    width = 680
+    pad = 38
+    item_h = 102
     gap = 14
     body_h = max(1, len(unlocked)) * (item_h + gap) if unlocked else 110
-    height = 148 + body_h + 64
-    base = _night((width, height), f"bonds:{owner_name}").convert("RGBA")
+    height = 156 + body_h + 72
+    base = _night((width, height), f"bonds:{owner_name}", rarity="SSR").convert("RGBA")
     overlay = Image.new("RGBA", base.size, (0, 0, 0, 0))
     draw = _FallbackDraw(ImageDraw.Draw(overlay))
 
+    _draw_ornate_frame(draw, width, height, _GOLD, extra_ring=True)
+
     owner = _clean_text(owner_name)
     persona = _clean_text(persona_name)
-    draw.text((pad, 28), f"{owner[:12]}的群友羁绊", font=_font(36, bold=True, cute=True), fill=_SILVER)
+    draw.text((pad, 36), f"{owner[:12]}的群友羁绊", font=_font(36, bold=True, cute=True), fill=_SILVER)
     draw.text(
-        (pad, 80),
+        (pad, 88),
         f"已点亮 {len(unlocked)}/{max(total_bonds, len(unlocked))} 组",
         font=_font(22),
         fill=_GOLD,
     )
     sign = f"—— {persona}的图鉴"
     sf = _font_for(sign, 19, cute=True)
-    draw.text((width - pad - draw.textlength(sign, font=sf), 86), sign, font=sf, fill=_FAINT)
+    draw.text((width - pad - draw.textlength(sign, font=sf), 94), sign, font=sf, fill=_SOFT)
 
-    y = 136
+    y = 144
     if unlocked:
         for pair_lbl, title, desc in unlocked:
-            draw.rounded_rectangle(
-                [pad, y, width - pad, y + item_h],
-                radius=14,
-                fill=(255, 255, 255, 24),
-                outline=(*_GOLD, 185),
-                width=2,
-            )
+            _draw_glass_panel(draw, [pad, y, width - pad, y + item_h], radius=15, accent=_GOLD, left_bar=True)
             header = f"★ {_clean_text(pair_lbl)[:24]}"
-            draw.text((pad + 16, y + 12), header, font=_font(21, bold=True), fill=_SILVER)
+            draw.text((pad + 20, y + 12), header, font=_font(21, bold=True), fill=_SILVER)
             tag = f"「{_clean_text(title)[:12]}」"
             tf = _font_for(tag, 20, cute=True)
             draw.text((width - pad - 16 - draw.textlength(tag, font=tf), y + 14), tag, font=tf, fill=_GOLD)
             dline = _clean_text(desc) or "经常在群里互相接话的默契搭档"
             df = _font(17)
-            for idx, ln in enumerate(_wrap(draw, dline, df, width - pad * 2 - 36)[:2]):
-                draw.text((pad + 16, y + 48 + idx * 22), ln, font=df, fill=_SOFT)
+            for idx, ln in enumerate(_wrap(draw, dline, df, width - pad * 2 - 42)[:2]):
+                draw.text((pad + 20, y + 48 + idx * 23), ln, font=df, fill=_SOFT)
             y += item_h + gap
     else:
         draw.rounded_rectangle(
