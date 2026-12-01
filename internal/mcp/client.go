@@ -90,6 +90,9 @@ func (m *Manager) ConnectAll(ctx context.Context, servers []config.MCPServer, be
 			registered++
 		}
 		m.clients = append(m.clients, client)
+		if strings.TrimSpace(srv.SlashURL) != "" && len(srv.SlashPrefixes) > 0 {
+			being.RegisterSlashRoute(srv.SlashPrefixes, srv.SlashURL, srv.Headers)
+		}
 		m.logger.Info("mcp server connected", "server", srv.Name, "tools", registered)
 	}
 }

@@ -276,6 +276,34 @@ class TestGachaMCP(unittest.TestCase):
                 self.assertIn("满星大师", ctxt)
                 self.assertIn("羁绊达人", ctxt)
                 self.assertIn("已点亮 1/1", ctxt)
+
+                # Direct /slash fast-path returns pure image for image commands and clean text for quota-exhausted
+                def call_slash(cmd: str, hdrs: dict[str, str]):
+                    resp = asyncio.run(server.handle_slash(_FakeRequest({"text": cmd}, hdrs)))
+                    return resp.status_code, json.loads(resp.body.decode("utf-8"))
+
+                code, sres = call_slash("/图鉴", master_h)
+                self.assertEqual(code, 200)
+                self.assertTrue(sres["handled"])
+                self.assertEqual(sres["text"], "")
+                self.assertEqual(len(sres["images"]), 1)
+                self.assertTrue(sres["images"][0].startswith("~/gacha_renders/collection_"))
+
+                code, sres = call_slash("/羁绊", master_h)
+                self.assertEqual(code, 200)
+                self.assertTrue(sres["handled"])
+                self.assertEqual(sres["text"], "")
+                self.assertEqual(len(sres["images"]), 1)
+                self.assertTrue(sres["images"][0].startswith("~/gacha_renders/bonds_"))
+
+                code, sres = call_slash("/抽卡 帮助", master_h)
+                self.assertEqual(code, 200)
+                self.assertEqual(sres["text"], "")
+                self.assertTrue(sres["images"][0].startswith("~/gacha_renders/help_"))
+
+                code, sres = call_slash("/不是图鉴命令", master_h)
+                self.assertEqual(code, 200)
+                self.assertFalse(sres["handled"])
             finally:
                 server.service = orig_svc
                 server.TOKEN = orig_tok

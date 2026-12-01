@@ -100,14 +100,16 @@ type NapCatConfig struct {
 
 // MCPServer configures an external Model Context Protocol server.
 type MCPServer struct {
-	Name    string            `yaml:"name"`
-	Command string            `yaml:"command"`
-	Args    []string          `yaml:"args"`
-	Env     map[string]string `yaml:"env"`
-	URL     string            `yaml:"url"`
-	Headers map[string]string `yaml:"headers"`
-	Allow   []string          `yaml:"allow"`
-	Deny    []string          `yaml:"deny"`
+	Name          string            `yaml:"name"`
+	Command       string            `yaml:"command"`
+	Args          []string          `yaml:"args"`
+	Env           map[string]string `yaml:"env"`
+	URL           string            `yaml:"url"`
+	SlashURL      string            `yaml:"slash_url"`      // optional zero-LLM direct HTTP fast-path for slash commands
+	SlashPrefixes []string          `yaml:"slash_prefixes"` // slash prefixes routed directly to SlashURL
+	Headers       map[string]string `yaml:"headers"`
+	Allow         []string          `yaml:"allow"`
+	Deny          []string          `yaml:"deny"`
 }
 
 // SensorsConfig configures lightweight external world event inputs and RSS/Atom feeds.

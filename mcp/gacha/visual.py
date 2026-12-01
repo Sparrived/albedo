@@ -524,6 +524,86 @@ def render_collection(
     return out.getvalue()
 
 
+def render_bonds(
+    *,
+    owner_name: str,
+    unlocked: list[tuple[str, str, str]],
+    total_bonds: int,
+    persona_name: str,
+) -> bytes:
+    """群友羁绊卡：展示已点亮的搭档羁绊与隐藏数量。"""
+    width = 660
+    pad = 24
+    item_h = 98
+    gap = 14
+    body_h = max(1, len(unlocked)) * (item_h + gap) if unlocked else 110
+    height = 148 + body_h + 64
+    base = _night((width, height), f"bonds:{owner_name}").convert("RGBA")
+    overlay = Image.new("RGBA", base.size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+
+    owner = _clean_text(owner_name)
+    persona = _clean_text(persona_name)
+    draw.text((pad, 28), f"{owner[:12]}的群友羁绊", font=_font(34, bold=True), fill=_SILVER)
+    draw.text(
+        (pad, 80),
+        f"已点亮 {len(unlocked)}/{max(total_bonds, len(unlocked))} 组",
+        font=_font(22),
+        fill=_GOLD,
+    )
+    sign = f"—— {persona}的图鉴"
+    sf = _font_for(sign, 19, cute=True)
+    draw.text((width - pad - draw.textlength(sign, font=sf), 86), sign, font=sf, fill=_FAINT)
+
+    y = 136
+    if unlocked:
+        for pair_lbl, title, desc in unlocked:
+            draw.rounded_rectangle(
+                [pad, y, width - pad, y + item_h],
+                radius=14,
+                fill=(255, 255, 255, 24),
+                outline=(*_GOLD, 185),
+                width=2,
+            )
+            header = f"✦ {_clean_text(pair_lbl)[:24]}"
+            draw.text((pad + 16, y + 12), header, font=_font(21, bold=True), fill=_SILVER)
+            tag = f"「{_clean_text(title)[:12]}」"
+            tf = _font_for(tag, 20, cute=True)
+            draw.text((width - pad - 16 - draw.textlength(tag, font=tf), y + 14), tag, font=tf, fill=_GOLD)
+            dline = _clean_text(desc) or "经常在群里互相接话的默契搭档"
+            df = _font(17)
+            for idx, ln in enumerate(_wrap(draw, dline, df, width - pad * 2 - 36)[:2]):
+                draw.text((pad + 16, y + 48 + idx * 22), ln, font=df, fill=_SOFT)
+            y += item_h + gap
+    else:
+        draw.rounded_rectangle(
+            [pad, y, width - pad, y + 86],
+            radius=14,
+            fill=(255, 255, 255, 14),
+            outline=(*_FAINT, 120),
+            width=1,
+        )
+        _centered_in(
+            draw,
+            pad,
+            y + 30,
+            width - pad * 2,
+            "同时集齐一对搭档的卡，即可点亮隐藏羁绊～",
+            _font(20),
+            _SOFT,
+        )
+        y += 100
+
+    locked = max(0, total_bonds - len(unlocked))
+    foot = f"还有 {locked} 组隐藏羁绊等你发现" if locked > 0 else "本群全部隐藏羁绊已点亮！"
+    _centered_in(draw, pad, height - 44, width - pad * 2, foot, _font(18), _FAINT)
+
+    base = Image.alpha_composite(base, overlay)
+    out = io.BytesIO()
+    base.convert("RGB").save(out, format="PNG", optimize=True)
+    return out.getvalue()
+
+
 def _centered_in(
     draw: ImageDraw.ImageDraw, x: int, y: int, width: int, text: str, font, fill
 ) -> None:

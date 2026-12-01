@@ -71,7 +71,7 @@ from .store import (
     Owned,
     SoldOut,
 )
-from .visual import render_card, render_collection, render_help
+from .visual import render_bonds, render_card, render_collection, render_help
 from .writer import (
     build_awaken_prompt,
     build_bond_prompt,
@@ -1089,6 +1089,14 @@ class GachaService:
             return _ok("本群目前还在积累互动数据，等大家多互相搭几句话就会诞生隐藏羁绊啦！")
         owned = self.store.collection(group_id, owner_id)
         unlocked, _ = self._unlocked_bonds_for(group_id, owned)
+        png = await asyncio.to_thread(
+            render_bonds,
+            owner_name=speaker,
+            unlocked=[(b.pair_label, b.title, b.desc) for b in unlocked],
+            total_bonds=len(all_bonds),
+            persona_name=self.persona_name,
+        )
+        rel = self._save_render(png, prefix="bonds")
         lines = [f"【群友羁绊】{speaker} 已点亮 {len(unlocked)}/{len(all_bonds)} 组隐藏羁绊："]
         if unlocked:
             for b in unlocked:
@@ -1098,6 +1106,8 @@ class GachaService:
             lines.append("目前还没点亮任何一组，同时集齐一对默契搭档的两张卡就会自动点亮哦！")
         if len(unlocked) < len(all_bonds):
             lines.append(f"（还有 {len(all_bonds) - len(unlocked)} 组隐藏羁绊等你发现～）")
+        lines.append(f"图片路径：{rel}")
+        lines.append(f"请调用 send_message(images=[\"{rel}\"]) 发羁绊总览图给群友。")
         return _ok("\n".join(lines))
 
     # ── Background Minting & Awakening Art Loops ──────────────────────
@@ -1599,8 +1609,151 @@ async def lifespan(_app: Starlette):
         _bg_tasks.clear()
 
 
+def parse_slash_command(text: str) -> dict[str, Any] | None:
+    """Parse an explicit `/...` gacha command into `gacha` tool arguments, or None if not a gacha command."""
+    raw = str(text or "").strip()
+    if not raw.startswith("/"):
+        return None
+    parts = raw.split()
+    cmd = parts[0].lower()
+    rest = parts[1:]
+
+    if cmd == "/抽卡":
+        if not rest:
+            return {"action": "draw"}
+        sub = rest[0].lower()
+        if sub in {"帮助", "help", "?"}:
+            return {"action": "help"}
+        if sub == "刷新":
+            return {"action": "refresh_now"}
+        if sub == "刷新时间":
+            return {"action": "refresh_times", "times": " ".join(rest[1:])}
+        return {"action": "draw"}
+    if cmd == "/图鉴":
+        return {"action": "collection"}
+    if cmd == "/卡":
+        return {"action": "view", "card": " ".join(rest)}
+    if cmd == "/我的卡":
+        if not rest:
+            return {"action": "mine"}
+        sub = rest[0].lower()
+        if sub == "收藏家":
+            return {"action": "fans"}
+        if sub == "重铸":
+            return {"action": "remint"}
+        if sub == "画我":
+            return {"action": "likeness_on"}
+        if sub == "不画我":
+            return {"action": "likeness_off"}
+        if sub in {"退出", "不要", "删除"}:
+            return {"action": "opt_out"}
+        if sub == "加入":
+            return {"action": "opt_in"}
+        if sub == "别叫我":
+            return {"action": "quiet"}
+        if sub == "叫我":
+            return {"action": "unquiet"}
+        return {"action": "mine"}
+    if cmd == "/送卡":
+        if len(rest) >= 2:
+            return {"action": "gift", "target": rest[0], "card": " ".join(rest[1:])}
+        return {"action": "gift"}
+    if cmd == "/交换":
+        filtered = [a for a in rest if a != "换"]
+        if len(filtered) >= 3:
+            return {"action": "trade", "target": filtered[0], "card": filtered[1], "want_card": " ".join(filtered[2:])}
+        return {"action": "trade"}
+    if cmd == "/同意交换":
+        return {"action": "accept"}
+    if cmd == "/拒绝交换":
+        return {"action": "reject"}
+    if cmd == "/升星":
+        return {"action": "star", "card": " ".join(rest)}
+    if cmd == "/觉醒":
+        return {"action": "awaken", "card": " ".join(rest)}
+    if cmd == "/重铸":
+        return {"action": "remint", "card": " ".join(rest)}
+    if cmd == "/羁绊":
+        return {"action": "bonds"}
+    return None
+
+
+def _format_slash_reply(raw_text: str) -> dict[str, Any]:
+    """Convert internal tool text into a crisp direct reply: image-only when a card PNG exists."""
+    images: list[str] = []
+    bond_notes: list[str] = []
+    clean_lines: list[str] = []
+    for line in (raw_text or "").splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        if s.startswith("图片路径："):
+            img = s[len("图片路径：") :].strip()
+            if img:
+                images.append(img)
+            continue
+        if s.startswith(("请调用 send_message", "请用你自己的语气")):
+            continue
+        if s.startswith("点亮新羁绊"):
+            bond_notes.append("✦ " + s)
+        clean_lines.append(s)
+
+    summary = " | ".join(clean_lines[:3])
+    if images:
+        # Direct image output; attach only a short 1-line note if a brand-new bond just unlocked.
+        return {
+            "handled": True,
+            "text": "\n".join(bond_notes),
+            "images": images,
+            "history_summary": f"{summary} [发了 {len(images)} 张图]".strip(),
+        }
+    return {
+        "handled": True,
+        "text": "\n".join(clean_lines),
+        "images": [],
+        "history_summary": summary,
+    }
+
+
+async def handle_slash(request: Request) -> JSONResponse:
+    if not check_bearer(request):
+        return JSONResponse({"handled": False, "error": "unauthorized"}, status_code=401)
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"handled": False, "error": "invalid json"}, status_code=400)
+
+    text = str(body.get("text") or "").strip()
+    args = parse_slash_command(text)
+    if args is None:
+        return JSONResponse({"handled": False})
+
+    channel = (request.headers.get("x-albedo-channel") or "").strip()
+    actor_id = (request.headers.get("x-albedo-actor-id") or "").strip()
+    actor_name = urllib.parse.unquote((request.headers.get("x-albedo-actor") or "").strip())
+    is_master = (request.headers.get("x-albedo-master") or "").strip().lower() in ("1", "true", "yes")
+    try:
+        res = await service.handle_action(
+            args,
+            channel=channel,
+            actor_id=actor_id,
+            actor_name=actor_name,
+            is_master=is_master,
+        )
+        raw_text = ""
+        if res.get("content") and isinstance(res["content"], list):
+            raw_text = str(res["content"][0].get("text") or "")
+        return JSONResponse(_format_slash_reply(raw_text))
+    except Exception as exc:
+        log.exception("gacha slash failed")
+        return JSONResponse({"handled": True, "text": f"群友图鉴处理失败：{exc}", "images": []})
+
+
 app = Starlette(
-    routes=[Route("/mcp", handle_mcp, methods=["POST"])],
+    routes=[
+        Route("/mcp", handle_mcp, methods=["POST"]),
+        Route("/slash", handle_slash, methods=["POST"]),
+    ],
     lifespan=lifespan,
 )
 

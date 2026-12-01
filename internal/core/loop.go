@@ -43,6 +43,10 @@ type Being struct {
 	activeMu   sync.Mutex
 	activeTurn *activeTurnInbox
 
+	// Optional zero-LLM fast-path slash routes registered by sidecar MCP servers.
+	slashMu     sync.RWMutex
+	slashRoutes []slashRoute
+
 	// Concurrency limiter for background shell jobs.
 	bgSem chan struct{}
 }
@@ -147,6 +151,10 @@ func (b *Being) Submit(ev Event) {
 	b.Guard.NoteIncoming(ev)
 
 	if ev.Kind != "message" || ev.Source == "cli" {
+		b.enqueueBatch([]Event{ev})
+		return
+	}
+	if _, matched := b.matchSlashRoute(ev.Content); matched {
 		b.enqueueBatch([]Event{ev})
 		return
 	}
@@ -452,6 +460,11 @@ func (b *Being) ProcessBatch(ctx context.Context, batch []Event) {
 
 	// Always persist incoming events first so history stays lossless even when lurking.
 	b.persistEvents(batch)
+
+	// Zero-LLM direct fast-path for explicit slash commands registered by sidecar MCP services.
+	if len(batch) == 1 && primary.Kind == "message" && b.tryHandleSlash(ctx, primary) {
+		return
+	}
 
 	directTrigger := false
 	botOnlyTurn := false
