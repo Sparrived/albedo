@@ -68,16 +68,107 @@ def _clean_text(text: object) -> str:
     return _INVISIBLE_RE.sub("", str(text or ""))
 
 
-def _glyph_supported(font: ImageFont.FreeTypeFont, char: str) -> bool:
-    """字体缺字时会画 .notdef 方框；用私用区字符的掩码当基准判断。"""
+@lru_cache(maxsize=32)
+def _fallback_fonts(size: int) -> tuple[ImageFont.FreeTypeFont, ...]:
+    """Symbol/kaomoji/SMP fallback fonts for characters missing from CJK main fonts."""
+    windows = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts"
+    paths = [
+        Path("/usr/share/fonts/truetype/freefont/FreeSans.ttf"),
+        Path("/usr/share/fonts/opentype/unifont/unifont.otf"),
+        Path("/usr/share/fonts/opentype/unifont/unifont_upper.otf"),
+        windows / "seguisym.ttf",
+        windows / "arialuni.ttf",
+    ]
+    loaded: list[ImageFont.FreeTypeFont] = []
+    for p in paths:
+        if p.is_file():
+            try:
+                loaded.append(ImageFont.truetype(str(p), size))
+            except OSError:
+                pass
+    return tuple(loaded)
+
+
+@lru_cache(maxsize=4096)
+def _glyph_supported_cached(font_path: str, size: int, char: str) -> bool:
     if char.isspace():
         return True
+    try:
+        font = ImageFont.truetype(font_path, size)
+        missing = Image.Image()._new(font.getmask("\ue000"))
+        current = Image.Image()._new(font.getmask(char))
+        return not (current.size == missing.size and current.tobytes() == missing.tobytes())
+    except Exception:
+        return True
+
+
+def _glyph_supported(font: ImageFont.FreeTypeFont, char: str) -> bool:
+    """字体缺字时会画 .notdef 方框；用私用区字符的掩码当基准判断（带缓存）。"""
+    if char.isspace():
+        return True
+    path = getattr(font, "path", "")
+    size = getattr(font, "size", 0)
+    if path and size:
+        return _glyph_supported_cached(str(path), int(size), char)
     try:
         missing = Image.Image()._new(font.getmask("\ue000"))
         current = Image.Image()._new(font.getmask(char))
     except Exception:
         return True
     return not (current.size == missing.size and current.tobytes() == missing.tobytes())
+
+
+class _FallbackDraw:
+    """Thin ImageDraw wrapper providing per-character font fallback so tofu boxes never appear."""
+
+    def __init__(self, raw: ImageDraw.ImageDraw) -> None:
+        self._raw = raw
+
+    def __getattr__(self, name: str):
+        return getattr(self._raw, name)
+
+    def _runs(self, text: str, font: ImageFont.FreeTypeFont) -> list[tuple[str, ImageFont.FreeTypeFont]]:
+        if not text or all(_glyph_supported(font, ch) for ch in text):
+            return [(text, font)]
+        size = int(getattr(font, "size", 20) or 20)
+        fallbacks = _fallback_fonts(size)
+        runs: list[tuple[str, ImageFont.FreeTypeFont]] = []
+        for ch in text:
+            chosen: ImageFont.FreeTypeFont | None = font if _glyph_supported(font, ch) else None
+            if chosen is None:
+                for fb in fallbacks:
+                    if _glyph_supported(fb, ch):
+                        chosen = fb
+                        break
+            if chosen is None:
+                # Skip unrenderable orphan symbols/emoji rather than drawing a tofu box.
+                continue
+            if runs and runs[-1][1] is chosen:
+                runs[-1] = (runs[-1][0] + ch, chosen)
+            else:
+                runs.append((ch, chosen))
+        return runs
+
+    def textlength(self, text: str, font: ImageFont.FreeTypeFont | None = None, **kwargs) -> float:
+        if font is None or not text:
+            return self._raw.textlength(text, font=font, **kwargs)
+        runs = self._runs(text, font)
+        if len(runs) == 1 and runs[0][1] is font:
+            return self._raw.textlength(runs[0][0], font=font, **kwargs)
+        return sum(self._raw.textlength(seg, font=f, **kwargs) for seg, f in runs)
+
+    def text(self, xy: tuple[float, float], text: str, fill=None, font: ImageFont.FreeTypeFont | None = None, **kwargs) -> None:
+        if font is None or not text:
+            self._raw.text(xy, text, fill=fill, font=font, **kwargs)
+            return
+        runs = self._runs(text, font)
+        if len(runs) == 1 and runs[0][1] is font:
+            self._raw.text(xy, runs[0][0], fill=fill, font=font, **kwargs)
+            return
+        x, y = xy
+        for seg, f in runs:
+            self._raw.text((x, y), seg, fill=fill, font=f, **kwargs)
+            x += self._raw.textlength(seg, font=f)
 
 
 def _font_for(
@@ -209,7 +300,7 @@ def render_card(
 
     base = _night((CARD_W, height), card.card_id).convert("RGBA")
     overlay = Image.new("RGBA", base.size, (0, 0, 0, 0))
-    draw = ImageDraw.Draw(overlay)
+    draw = _FallbackDraw(ImageDraw.Draw(overlay))
 
     # 外框与内框；UR 多一圈
     draw.rounded_rectangle(
@@ -395,7 +486,7 @@ def render_collection(
     height = header_h + rows * (_CELL_H + _GAP) + bonds_h + 36
     base = _night((width, height), owner_name).convert("RGBA")
     overlay = Image.new("RGBA", base.size, (0, 0, 0, 0))
-    draw = ImageDraw.Draw(overlay)
+    draw = _FallbackDraw(ImageDraw.Draw(overlay))
 
     owner = _clean_text(owner_name)
     persona = _clean_text(persona_name)
@@ -413,7 +504,7 @@ def render_collection(
         by = 124
         bfont = _font(17, bold=True)
         for idx, badge in enumerate(badge_list):
-            label = f"✦ {_clean_text(badge)}"
+            label = f"★ {_clean_text(badge)}"
             bw = int(draw.textlength(label, font=bfont)) + 24
             accent = _GOLD if idx == 0 else RARITY_COLORS["SR"] if idx == 1 else RARITY_COLORS["R"]
             draw.rounded_rectangle(
@@ -513,7 +604,7 @@ def render_collection(
                     outline=(*_GOLD, 180),
                     width=1,
                 )
-                txt = f"✦ {_clean_text(pair_lbl)[:14]} · {_clean_text(btitle)[:10]}"
+                txt = f"★ {_clean_text(pair_lbl)[:14]} · {_clean_text(btitle)[:10]}"
                 draw.text((bx + 12, ry + 8), txt, font=_font(17, bold=True), fill=_SILVER)
         else:
             draw.text((_GAP + 10, by + 6), "同时集齐一对搭档的卡即可点亮隐藏羁绊～", font=_font(17), fill=_SOFT)
@@ -540,7 +631,7 @@ def render_bonds(
     height = 148 + body_h + 64
     base = _night((width, height), f"bonds:{owner_name}").convert("RGBA")
     overlay = Image.new("RGBA", base.size, (0, 0, 0, 0))
-    draw = ImageDraw.Draw(overlay)
+    draw = _FallbackDraw(ImageDraw.Draw(overlay))
 
     owner = _clean_text(owner_name)
     persona = _clean_text(persona_name)
@@ -565,7 +656,7 @@ def render_bonds(
                 outline=(*_GOLD, 185),
                 width=2,
             )
-            header = f"✦ {_clean_text(pair_lbl)[:24]}"
+            header = f"★ {_clean_text(pair_lbl)[:24]}"
             draw.text((pad + 16, y + 12), header, font=_font(21, bold=True), fill=_SILVER)
             tag = f"「{_clean_text(title)[:12]}」"
             tf = _font_for(tag, 20, cute=True)
@@ -716,7 +807,7 @@ def render_help(
 
     base = _night((HELP_W, height), "gacha-help").convert("RGBA")
     overlay = Image.new("RGBA", base.size, (0, 0, 0, 0))
-    draw = ImageDraw.Draw(overlay)
+    draw = _FallbackDraw(ImageDraw.Draw(overlay))
     draw.rounded_rectangle([10, 10, HELP_W - 11, height - 11], radius=28, outline=_GOLD, width=3)
     draw.rounded_rectangle(
         [22, 22, HELP_W - 23, height - 23], radius=20, outline=(*_SILVER, 90), width=1
