@@ -145,6 +145,20 @@ CREATE TABLE IF NOT EXISTS offers (
     want_card  TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS bonds (
+    bond_id    TEXT PRIMARY KEY,
+    group_id   TEXT NOT NULL,
+    user_a     TEXT NOT NULL,
+    name_a     TEXT NOT NULL,
+    user_b     TEXT NOT NULL,
+    name_b     TEXT NOT NULL,
+    title      TEXT NOT NULL,
+    desc       TEXT NOT NULL DEFAULT '',
+    score      INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    UNIQUE (group_id, user_a, user_b)
+);
 """
 
 # 第一期之后加的列：老库打开时补上，已有的卡保持原样（都是 member）。
@@ -312,6 +326,39 @@ class Offer:
     created_at: str
 
 
+@dataclass(slots=True)
+class Bond:
+    bond_id: str
+    group_id: str
+    user_a: str
+    name_a: str
+    user_b: str
+    name_b: str
+    title: str
+    desc: str = ""
+    score: int = 0
+    created_at: str = ""
+
+    @property
+    def pair_label(self) -> str:
+        return f"{self.name_a} × {self.name_b}"
+
+    @classmethod
+    def from_row(cls, row: sqlite3.Row) -> "Bond":
+        return cls(
+            bond_id=str(row["bond_id"]),
+            group_id=str(row["group_id"]),
+            user_a=str(row["user_a"]),
+            name_a=str(row["name_a"]),
+            user_b=str(row["user_b"]),
+            name_b=str(row["name_b"]),
+            title=str(row["title"]),
+            desc=str(row["desc"]),
+            score=int(row["score"]),
+            created_at=str(row["created_at"]),
+        )
+
+
 class GachaStore:
     """一个人格的卡池、收藏与抽卡记录。所有写入都在锁内的事务里完成。"""
 
@@ -477,6 +524,111 @@ class GachaStore:
                 (group_id, subject_id),
             )
         return cursor.rowcount > 0
+
+    def set_likeness_denied(self, group_id: str, subject_id: str, now: str) -> None:
+        self.set_likeness_consent(group_id, subject_id, "__denied__", now)
+
+    def likeness_denied(self, group_id: str, subject_id: str) -> bool:
+        return self.likeness_consent(group_id, subject_id) == "__denied__"
+
+    def update_card_copy(
+        self,
+        card_id: str,
+        *,
+        subject_name: str,
+        title: str,
+        skill_name: str,
+        skill_text: str,
+        note: str,
+        stats: dict[str, Any],
+        now: str,
+    ) -> None:
+        """Refresh an existing card's text & stats in place while preserving its number, copies, and stars."""
+        with self._connect() as conn:
+            conn.execute(
+                """UPDATE cards
+                SET subject_name = ?, title = ?, skill_name = ?, skill_text = ?, note = ?, stats = ?, minted_at = ?
+                WHERE card_id = ?""",
+                (
+                    subject_name,
+                    title,
+                    skill_name,
+                    skill_text,
+                    note,
+                    json.dumps(stats, ensure_ascii=False),
+                    now,
+                    card_id,
+                ),
+            )
+
+    def upsert_bond(
+        self,
+        *,
+        group_id: str,
+        user_a: str,
+        name_a: str,
+        user_b: str,
+        name_b: str,
+        title: str,
+        desc: str,
+        score: int,
+        now: str,
+    ) -> Bond:
+        if user_b < user_a:
+            user_a, user_b = user_b, user_a
+            name_a, name_b = name_b, name_a
+        with self._connect() as conn:
+            existing = conn.execute(
+                "SELECT * FROM bonds WHERE group_id = ? AND user_a = ? AND user_b = ?",
+                (group_id, user_a, user_b),
+            ).fetchone()
+            if existing is not None:
+                conn.execute(
+                    "UPDATE bonds SET name_a = ?, name_b = ?, score = ? WHERE bond_id = ?",
+                    (name_a, name_b, max(int(existing["score"]), score), existing["bond_id"]),
+                )
+                row = conn.execute(
+                    "SELECT * FROM bonds WHERE bond_id = ?", (existing["bond_id"],)
+                ).fetchone()
+                return Bond.from_row(row)
+            bond_id = uuid.uuid4().hex
+            conn.execute(
+                """INSERT INTO bonds (bond_id, group_id, user_a, name_a, user_b, name_b, title, desc, score, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (bond_id, group_id, user_a, name_a, user_b, name_b, title, desc, score, now),
+            )
+            row = conn.execute("SELECT * FROM bonds WHERE bond_id = ?", (bond_id,)).fetchone()
+            return Bond.from_row(row)
+
+    def bonds(self, group_id: str) -> list[Bond]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM bonds WHERE group_id = ? ORDER BY score DESC, created_at ASC",
+                (group_id,),
+            ).fetchall()
+        return [Bond.from_row(row) for row in rows]
+
+    def delete_bonds_involving(self, group_id: str, user_id: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "DELETE FROM bonds WHERE group_id = ? AND (user_a = ? OR user_b = ?)",
+                (group_id, user_id, user_id),
+            )
+
+    def is_top_collector(self, group_id: str, owner_id: str, *, min_cards: int = 3) -> bool:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """SELECT owner_id, COUNT(DISTINCT card_id) AS cnt
+                FROM owned WHERE group_id = ? AND copies > 0
+                GROUP BY owner_id ORDER BY cnt DESC""",
+                (group_id,),
+            ).fetchall()
+        if not rows:
+            return False
+        top_cnt = int(rows[0]["cnt"])
+        if top_cnt < min_cards:
+            return False
+        return any(str(r["owner_id"]) == owner_id and int(r["cnt"]) == top_cnt for r in rows)
 
     def grant(self, *, group_id: str, owner_id: str, card_id: str, now: str) -> None:
         """直接把一份卡放进某人的收藏（觉醒卡生来就是他的）。"""

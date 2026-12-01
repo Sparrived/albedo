@@ -92,6 +92,16 @@ class Moment:
         return seen
 
 
+@dataclass(frozen=True, slots=True)
+class BondCandidate:
+    user_a: str
+    name_a: str
+    user_b: str
+    name_b: str
+    score: int
+    snippets: list[str]
+
+
 def _parse_time(value: str) -> datetime | None:
     if not value:
         return None
@@ -359,6 +369,98 @@ def find_moment(
         return None
     assert best_slice[0].at is not None and best_slice[-1].at is not None
     return Moment(lines=best_slice[:40], start=best_slice[0].at, end=best_slice[-1].at)
+
+
+def find_bonds(
+    state_db: Path | None,
+    group_id: str,
+    now: datetime,
+    *,
+    eligible_ids: set[str] | None = None,
+    opted_out: set[str] | None = None,
+    limit: int = 6,
+) -> list[BondCandidate]:
+    """Detect top recurring back-and-forth partner pairs in one group over the past 30 days."""
+    conn = _open_state_ro(state_db)
+    if conn is None:
+        return []
+    channel = _channel_for(group_id)
+    cutoff = (now - timedelta(days=30)).astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    try:
+        rows = conn.execute(
+            """
+            SELECT actor_id, actor_name, content, ts
+            FROM events
+            WHERE channel = ? AND role = 'user' AND kind = 'message' AND ts >= ?
+            ORDER BY seq ASC
+            """,
+            (channel, cutoff),
+        ).fetchall()
+    except sqlite3.Error:
+        return []
+    finally:
+        conn.close()
+
+    excluded = opted_out or set()
+    names: dict[str, str] = {}
+    directed: dict[tuple[str, str], int] = {}
+    pair_snippets: dict[tuple[str, str], list[str]] = {}
+
+    prev_uid = ""
+    prev_text = ""
+    prev_dt: datetime | None = None
+
+    for actor_id, actor_name, content, ts in rows:
+        raw_id = str(actor_id or "").strip()
+        if not raw_id or raw_id in {"self", "assistant", "system"}:
+            continue
+        uid = canonical_user_id(raw_id)
+        if uid in excluded:
+            continue
+        if eligible_ids is not None and uid not in eligible_ids:
+            continue
+        dt = _parse_time(str(ts or ""))
+        if dt is None:
+            continue
+        name = str(actor_name or raw_id).strip()
+        if name:
+            names[uid] = name
+        text = " ".join(str(content or "").split())
+        if not text or text.startswith(_COMMAND_PREFIXES) or (text.startswith("[") and text.endswith("]")):
+            prev_uid, prev_text, prev_dt = uid, "", dt
+            continue
+        if prev_uid and prev_uid != uid and prev_dt is not None and 0 <= (dt - prev_dt).total_seconds() <= 180:
+            directed[(prev_uid, uid)] = directed.get((prev_uid, uid), 0) + 1
+            key = (prev_uid, uid) if prev_uid < uid else (uid, prev_uid)
+            buf = pair_snippets.setdefault(key, [])
+            if prev_text and len(buf) < 10:
+                buf.append(f"{names.get(prev_uid, prev_uid)}: {prev_text[:45]} -> {name}: {text[:45]}")
+        prev_uid, prev_text, prev_dt = uid, text, dt
+
+    scored: list[BondCandidate] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    for a, b in directed:
+        pair = (a, b) if a < b else (b, a)
+        if pair in seen_pairs:
+            continue
+        seen_pairs.add(pair)
+        ab = directed.get((pair[0], pair[1]), 0)
+        ba = directed.get((pair[1], pair[0]), 0)
+        if ab < 2 or ba < 2 or (ab + ba) < 6:
+            continue
+        score = min(ab, ba) * 3 + (ab + ba)
+        scored.append(
+            BondCandidate(
+                user_a=pair[0],
+                name_a=names.get(pair[0], pair[0]),
+                user_b=pair[1],
+                name_b=names.get(pair[1], pair[1]),
+                score=score,
+                snippets=pair_snippets.get(pair, [])[-6:],
+            )
+        )
+    scored.sort(key=lambda item: item.score, reverse=True)
+    return scored[:limit]
 
 
 def familiarity(member: Member) -> float:

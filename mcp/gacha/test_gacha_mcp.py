@@ -244,6 +244,38 @@ class TestGachaMCP(unittest.TestCase):
                 )
                 self.assertIn("觉醒任务已排入画板", res["result"]["content"][0]["text"])
                 self.assertIsNotNone(svc.store.next_art_job())
+
+                # Default portrait likeness is allowed unless likeness_off is called
+                self.assertFalse(svc.store.likeness_denied("1057020972", "qq_2388389247"))
+                _, res = call(
+                    {"jsonrpc": "2.0", "id": 15, "method": "tools/call", "params": {"name": "gacha", "arguments": {"action": "likeness_off"}}},
+                    master_h,
+                )
+                self.assertTrue(svc.store.likeness_denied("1057020972", "qq_2388389247"))
+                _, res = call(
+                    {"jsonrpc": "2.0", "id": 16, "method": "tools/call", "params": {"name": "gacha", "arguments": {"action": "likeness_on"}}},
+                    master_h,
+                )
+                self.assertFalse(svc.store.likeness_denied("1057020972", "qq_2388389247"))
+
+                # Bonds auto-detection from state.db + unlocked bond & collection badges
+                svc.store.grant(group_id="1057020972", owner_id="qq_2388389247", card_id=c1.card_id, now=now_iso)
+                _, res = call(
+                    {"jsonrpc": "2.0", "id": 17, "method": "tools/call", "params": {"name": "gacha", "arguments": {"action": "bonds"}}},
+                    master_h,
+                )
+                btxt = res["result"]["content"][0]["text"]
+                self.assertIn("群友羁绊", btxt)
+                self.assertIn("1/1", btxt)
+
+                _, res = call(
+                    {"jsonrpc": "2.0", "id": 18, "method": "tools/call", "params": {"name": "gacha", "arguments": {"action": "collection"}}},
+                    master_h,
+                )
+                ctxt = res["result"]["content"][0]["text"]
+                self.assertIn("满星大师", ctxt)
+                self.assertIn("羁绊达人", ctxt)
+                self.assertIn("已点亮 1/1", ctxt)
             finally:
                 server.service = orig_svc
                 server.TOKEN = orig_tok

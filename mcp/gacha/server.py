@@ -37,6 +37,7 @@ from .members import (
     bare_qq_uid,
     canonical_user_id,
     compute_stats,
+    find_bonds,
     find_moment,
     gather_members,
     recent_lines,
@@ -64,6 +65,7 @@ from .store import (
     KIND_MOMENT,
     KIND_MOOD,
     MAX_STARS,
+    Bond,
     Card,
     GachaStore,
     Owned,
@@ -72,12 +74,14 @@ from .store import (
 from .visual import render_card, render_collection, render_help
 from .writer import (
     build_awaken_prompt,
+    build_bond_prompt,
     build_moment_prompt,
     build_prompt,
     build_scene_prompt,
     build_star_prompt,
     image_prompt,
     parse_awaken,
+    parse_bond_text,
     parse_card_text,
     parse_line,
     parse_moment,
@@ -121,7 +125,8 @@ ART_INTERVAL_SEC = max(30, int(os.environ.get("GACHA_ART_INTERVAL_SECONDS", "120
 
 _OFFER_TTL = timedelta(minutes=10)
 _SOLD_OUT_RETRIES = 6
-_MOOD_COOLDOWN = timedelta(days=30)
+_MOOD_COOLDOWN = timedelta(days=14)
+_REMINT_COOLDOWN = timedelta(days=7)
 _MOMENT_COOLDOWN = timedelta(days=7)
 _FAN_MILESTONES = (3, 5, 10, 20)
 
@@ -353,6 +358,93 @@ class GachaService:
 
         return news
 
+    def _unlocked_bonds_for(self, group_id: str, owned: list[Owned]) -> tuple[list[Bond], list[Bond]]:
+        """Return (unlocked_bonds, all_group_bonds) for a collector based on owned subject IDs."""
+        all_bonds = self.store.bonds(group_id)
+        if not all_bonds:
+            return [], []
+        owned_subjects = {
+            item.card.subject_id
+            for item in owned
+            if item.copies > 0 and item.card.subject_id
+        }
+        unlocked = [b for b in all_bonds if b.user_a in owned_subjects and b.user_b in owned_subjects]
+        return unlocked, all_bonds
+
+    def _newly_unlocked_bonds(self, group_id: str, owner_id: str, new_subject_id: str) -> list[Bond]:
+        if not new_subject_id:
+            return []
+        owned = self.store.collection(group_id, owner_id)
+        unlocked, _ = self._unlocked_bonds_for(group_id, owned)
+        fresh: list[Bond] = []
+        now_iso = _now().isoformat()
+        for b in unlocked:
+            if new_subject_id in (b.user_a, b.user_b):
+                if self.store.claim_mark(group_id, owner_id, f"bond:{b.bond_id}", now_iso):
+                    fresh.append(b)
+        return fresh
+
+    def _compute_badges(
+        self,
+        group_id: str,
+        owner_id: str,
+        owned: list[Owned],
+        pool: list[Card],
+        unlocked_bonds: list[Bond],
+    ) -> list[str]:
+        badges: list[str] = []
+        got, total = len(owned), len(pool)
+        if self.store.is_top_collector(group_id, owner_id, min_cards=3):
+            badges.append("全群图鉴王")
+        if total >= 5 and got >= total:
+            badges.append("全图鉴制霸")
+        elif total >= 4 and got * 2 >= total:
+            badges.append("图鉴过半")
+        if any(item.card.kind == KIND_AWAKENED for item in owned):
+            badges.append("觉醒见证者")
+        if any(item.stars >= MAX_STARS for item in owned):
+            badges.append("满星大师")
+        if any(item.card.kind == KIND_MOMENT for item in owned):
+            badges.append("名场面收藏家")
+        if unlocked_bonds:
+            badges.append("羁绊达人")
+        return badges[:3]
+
+    async def _ensure_bonds(self, group_id: str, *, force_refresh: bool = False) -> list[Bond]:
+        existing = self.store.bonds(group_id)
+        if existing and not force_refresh:
+            return existing
+        eligible = self.store.subjects_with_cards(group_id)
+        if len(eligible) < 2:
+            return existing
+        opted = self.store.opted_out(group_id)
+        candidates = find_bonds(self.state_db, group_id, _now(), eligible_ids=eligible, opted_out=opted, limit=6)
+        if not candidates:
+            return existing
+        existing_pairs = {(b.user_a, b.user_b) for b in existing}
+        now_iso = _now().isoformat()
+        for cand in candidates:
+            pair = (cand.user_a, cand.user_b) if cand.user_a < cand.user_b else (cand.user_b, cand.user_a)
+            title = "默契搭档"
+            desc = "经常在群里互相接话的好搭档"
+            if pair not in existing_pairs and self.amkr.configured:
+                sys_p, usr_p = build_bond_prompt(cand.name_a, cand.name_b, cand.snippets)
+                parsed = parse_bond_text(await self.amkr.chat(sys_p, usr_p))
+                if parsed is not None:
+                    title, desc = parsed.title, parsed.desc
+            self.store.upsert_bond(
+                group_id=group_id,
+                user_a=cand.user_a,
+                name_a=cand.name_a,
+                user_b=cand.user_b,
+                name_b=cand.name_b,
+                title=title,
+                desc=desc,
+                score=cand.score,
+                now=now_iso,
+            )
+        return self.store.bonds(group_id)
+
     def _card_summary(self, card: Card, owned: Owned | None = None) -> str:
         lines = [
             f"编号：{card.label} | 稀有度：{card.rarity} | 类型：{card.kind}",
@@ -429,6 +521,10 @@ class GachaService:
             )
         if action == "awaken":
             return self._act_awaken(group_id, owner_id, speaker, str(args.get("card") or ""))
+        if action == "remint":
+            return await self._act_remint(group_id, owner_id, speaker, str(args.get("card") or ""), is_master)
+        if action == "bonds":
+            return await self._act_bonds(group_id, owner_id, speaker)
         if action == "refresh_times":
             return self._act_refresh_times(group_id, str(args.get("times") or ""), is_master)
         if action == "refresh_now":
@@ -464,10 +560,12 @@ class GachaService:
                 ("/交换 <人> <我的> <他的>", "发起换卡（10 分钟内 /同意交换 或 /拒绝交换）"),
                 ("/升星 <编号>", "消耗重复卡升星（最高 3 星）解锁专属悄悄话"),
                 ("/觉醒 <编号>", "满星卡觉醒成专属 SSR 插画超级卡"),
+                ("/羁绊", "查看已点亮的群友搭档羁绊与隐藏羁绊数"),
             ]),
             ("我的卡与隐私", [
                 ("/我的卡", "看画着你的卡与头号收藏家（/我的卡 收藏家）"),
-                ("/我的卡 画我 / 不画我", "授权或撤回觉醒插画按你本人立绘绘制"),
+                ("/我的卡 重铸", "按最近聊天与新梗重画自己的卡面（保留星级）"),
+                ("/我的卡 不画我 / 画我", "已登记立绘默认可画觉醒图，随时可关闭或恢复"),
                 ("/我的卡 退出 / 加入", "退出并清理自己的卡 / 重新加入图鉴"),
             ]),
         ]
@@ -554,6 +652,10 @@ class GachaService:
             lines.append(f"保底进度：距离保底还有 {PITY_AT - result.pity_after} 抽")
         if news.facts:
             lines.append("里程碑喜报：" + "；".join(news.facts))
+        new_bonds = self._newly_unlocked_bonds(group_id, owner_id, card.subject_id)
+        if new_bonds:
+            btxt = "、".join(f"【{b.pair_label} · {b.title}】" for b in new_bonds)
+            lines.append(f"点亮新羁绊！{btxt}")
         lines.append(f"图片路径：{rel}")
         lines.append(
             f"请调用 send_message(images=[\"{rel}\"]) 把卡面发给群友，并结合卡面内容用你自己的语气自然点评一两句（不要 @ 卡上被画的群友）！"
@@ -565,17 +667,29 @@ class GachaService:
         if not pool:
             return _ok("本群图鉴还是空的，让群友先发 /抽卡 试试吧！")
         owned = self.store.collection(group_id, owner_id)
+        await self._ensure_bonds(group_id)
+        unlocked_bonds, all_bonds = self._unlocked_bonds_for(group_id, owned)
+        badges = self._compute_badges(group_id, owner_id, owned, pool, unlocked_bonds)
         png = await asyncio.to_thread(
             render_collection,
             owner_name=speaker,
             owned=owned,
             pool=pool,
             persona_name=self.persona_name,
+            badges=badges,
+            unlocked_bonds=[(b.pair_label, b.title) for b in unlocked_bonds],
+            total_bonds=len(all_bonds),
         )
         rel = self._save_render(png, prefix="collection")
         got, total = len(owned), len(pool)
+        extra = []
+        if badges:
+            extra.append("收集徽章：" + " / ".join(badges))
+        if all_bonds:
+            extra.append(f"群友羁绊：已点亮 {len(unlocked_bonds)}/{len(all_bonds)}")
+        extra_str = ("\n" + "\n".join(extra)) if extra else ""
         return _ok(
-            f"【图鉴进度】{speaker} 已收集 {got}/{total} 张。\n"
+            f"【图鉴进度】{speaker} 已收集 {got}/{total} 张。{extra_str}\n"
             f"图片路径：{rel}\n"
             f"请调用 send_message(images=[\"{rel}\"]) 发图鉴总览图，顺口提一句当前收集进度 {got}/{total}。"
         )
@@ -654,6 +768,10 @@ class GachaService:
         lines = [f"【送卡成功】{speaker} 把 {item.card.label}（{item.card.name}「{item.card.title}」）送给了 {target[1]}！"]
         if news.facts:
             lines.append("里程碑喜报：" + "；".join(news.facts))
+        new_bonds = self._newly_unlocked_bonds(group_id, target[0], item.card.subject_id)
+        if new_bonds:
+            btxt = "、".join(f"【{b.pair_label} · {b.title}】" for b in new_bonds)
+            lines.append(f"{target[1]} 顺带点亮了新羁绊：{btxt}")
         return _ok("\n".join(lines))
 
     def _act_trade(
@@ -706,7 +824,14 @@ class GachaService:
         want = self.store.card(group_id, offer.want_card)
         if give is None or want is None or not self.store.swap(offer, _now().isoformat()):
             return _ok("换卡失败（有一方的卡片已不在手里了）。")
-        return _ok(f"【换卡成功】你和 {offer.from_name} 完成了交换：{give.label}({give.name}) ⇄ {want.label}({want.name})！")
+        lines = [f"【换卡成功】你和 {offer.from_name} 完成了交换：{give.label}({give.name}) ⇄ {want.label}({want.name})！"]
+        b1 = self._newly_unlocked_bonds(group_id, owner_id, give.subject_id)
+        b2 = self._newly_unlocked_bonds(group_id, offer.from_id, want.subject_id)
+        if b1:
+            lines.append("你点亮了新羁绊：" + "、".join(f"【{b.pair_label} · {b.title}】" for b in b1))
+        if b2:
+            lines.append(f"{offer.from_name} 点亮了新羁绊：" + "、".join(f"【{b.pair_label} · {b.title}】" for b in b2))
+        return _ok("\n".join(lines))
 
     def _act_reject(self, group_id: str, owner_id: str) -> dict[str, Any]:
         offer = self.store.pending_offer(group_id, owner_id, now=_now(), ttl=_OFFER_TTL)
@@ -838,31 +963,130 @@ class GachaService:
     def _act_opt_out(self, group_id: str, owner_id: str) -> dict[str, Any]:
         doomed = [c for c in self.store.cards(group_id) if c.involves(owner_id)]
         self.store.opt_out(group_id, owner_id, _now().isoformat())
+        self.store.delete_bonds_involving(group_id, owner_id)
         self._forget_art_files(doomed)
-        return _ok("已帮你退出本群图鉴：与你相关的卡和插画都已清理干净，以后也不会再画你（想回来随时发 /我的卡 加入）。")
+        return _ok("已帮你退出本群图鉴：与你相关的卡、羁绊和插画都已清理干净，以后也不会再画你（想回来随时发 /我的卡 加入）。")
 
     def _act_opt_in(self, group_id: str, owner_id: str) -> dict[str, Any]:
         self.store.opt_in(group_id, owner_id)
         return _ok("欢迎回到本群图鉴！以后聊天活跃时就会重新为你画卡啦。")
 
     def _act_likeness_on(self, group_id: str, owner_id: str, speaker: str) -> dict[str, Any]:
-        self.store.set_likeness_consent(group_id, owner_id, f"group:{group_id}", _now().isoformat())
+        self.store.clear_likeness_consent(group_id, owner_id)
         portrait = self.amkr.find_portrait(speaker)
         if portrait is None:
             card = self.store.card_of(group_id, owner_id)
             if card:
                 portrait = self.amkr.find_portrait(card.subject_name)
         if portrait is not None:
-            return _ok(f"已开启「画我」授权！立绘库里已找到你的参考图（{portrait.parent.name}/{portrait.name}），以后你的卡觉醒时会照你的形象来画。")
-        return _ok("已记录你的「画我」授权，不过立绘库里还没登记你的形象图，发一张设图让月白用 manage_portraits 存起来后就能照着画啦。")
+            return _ok(f"已恢复「画我」权限！立绘库里已有你的参考图（{portrait.parent.name}/{portrait.name}），以后你的卡觉醒时会直接照你的形象来画。")
+        return _ok("已恢复「画我」权限（只要在立绘库里登记了你的设图，以后觉醒时就会默认照着画啦）。")
 
     def _act_likeness_off(self, group_id: str, owner_id: str) -> dict[str, Any]:
-        self.store.clear_likeness_consent(group_id, owner_id)
+        self.store.set_likeness_denied(group_id, owner_id, _now().isoformat())
         art_cards = self.store.likeness_art(group_id, owner_id)
         self._forget_art_files(art_cards)
         for c in art_cards:
             self.store.set_art(c.card_id, "", likeness=False)
-        return _ok("已撤回「画我」授权，并清除了之前照你本人形象画的觉醒插画（卡片本身保留）。")
+        return _ok("已关闭你的「画我」权限，并清除了之前照你本人形象画的觉醒插画（卡片本身保留，以后觉醒只画象征物）。")
+
+    async def _act_remint(
+        self,
+        group_id: str,
+        owner_id: str,
+        speaker: str,
+        card_q: str,
+        is_master: bool,
+    ) -> dict[str, Any]:
+        target_card: Card | None = None
+        if card_q.strip():
+            if not is_master:
+                mine = self.store.card_of(group_id, owner_id)
+                if mine and card_matches(mine, card_q):
+                    target_card = mine
+                else:
+                    return _ok("普通群友只能重铸画着自己的常驻卡（发 /我的卡 重铸），重铸其他群友的卡仅限临雀操作哦。")
+            else:
+                for c in self.store.cards(group_id):
+                    if c.kind == KIND_MEMBER and card_matches(c, card_q):
+                        target_card = c
+                        break
+                if target_card is None:
+                    person = resolve_person(self.store, self.state_db, group_id, card_q)
+                    if person:
+                        target_card = self.store.card_of(group_id, person[0])
+        else:
+            target_card = self.store.card_of(group_id, owner_id)
+
+        if target_card is None:
+            return _ok("还没找到对应的常驻群友卡可以重铸哦。")
+
+        now = _now()
+        if not is_master:
+            last_dt = _parse_iso(target_card.minted_at)
+            if last_dt and (now - last_dt) < _REMINT_COOLDOWN:
+                days_left = max(1, int((_REMINT_COOLDOWN - (now - last_dt)).total_seconds() // 86400) + 1)
+                return _ok(f"这张卡刚更新没多久，每 7 天可以重铸一次（大约 {days_left} 天后再来找本猫重画新版吧～）。")
+
+        if not self.amkr.configured:
+            return _ok("当前未配置 AMKR 写卡模型，暂时无法重铸新文案。")
+
+        everyone = gather_members(self.state_db, group_id, min_messages=1)
+        member = next((m for m in everyone if m.user_id == target_card.subject_id), None)
+        if member is None:
+            member = Member(
+                user_id=target_card.subject_id,
+                name=target_card.subject_name,
+                uid=target_card.subject_uid or bare_qq_uid(target_card.subject_id),
+                messages=20,
+                engagement=0.5,
+                first_at=target_card.minted_at,
+            )
+            everyone = everyone + [member]
+        recent_lines(self.state_db, group_id, member)
+        stats = compute_stats(member, everyone, now)
+        sys_p, usr_p = build_prompt(member, stats, previous_title=target_card.title)
+        parsed = parse_card_text(await self.amkr.chat(sys_p, usr_p))
+        if parsed is None:
+            return _ok("刚才灵感稍微卡壳了，重铸没写成，等会儿再试试吧。")
+
+        old_title = target_card.title
+        self.store.update_card_copy(
+            target_card.card_id,
+            subject_name=member.name or target_card.subject_name,
+            title=parsed.title,
+            skill_name=parsed.skill_name,
+            skill_text=parsed.skill_text,
+            note=parsed.note,
+            stats=stats,
+            now=now.isoformat(),
+        )
+        updated = self.store.card(group_id, target_card.card_id) or target_card
+        owned = self.store.owned(group_id, owner_id, updated.card_id)
+        rel = await self._render_card_to_home(updated, owned, prefix="remint")
+        return _ok(
+            f"【卡面重铸成功】{updated.label}({updated.name}) 已按近期新梗更新（旧称号「{old_title}」→ 新称号「{updated.title}」），大家手里的星级和张数全部保留！\n"
+            f"{self._card_summary(updated, owned)}\n"
+            f"图片路径：{rel}\n"
+            f"请调用 send_message(images=[\"{rel}\"]) 把焕然一新的卡面发到群里！"
+        )
+
+    async def _act_bonds(self, group_id: str, owner_id: str, speaker: str) -> dict[str, Any]:
+        all_bonds = await self._ensure_bonds(group_id)
+        if not all_bonds:
+            return _ok("本群目前还在积累互动数据，等大家多互相搭几句话就会诞生隐藏羁绊啦！")
+        owned = self.store.collection(group_id, owner_id)
+        unlocked, _ = self._unlocked_bonds_for(group_id, owned)
+        lines = [f"【群友羁绊】{speaker} 已点亮 {len(unlocked)}/{len(all_bonds)} 组隐藏羁绊："]
+        if unlocked:
+            for b in unlocked:
+                desc = f" — {b.desc}" if b.desc else ""
+                lines.append(f"- ✦ {b.pair_label} · 「{b.title}」{desc}")
+        else:
+            lines.append("目前还没点亮任何一组，同时集齐一对默契搭档的两张卡就会自动点亮哦！")
+        if len(unlocked) < len(all_bonds):
+            lines.append(f"（还有 {len(all_bonds) - len(unlocked)} 组隐藏羁绊等你发现～）")
+        return _ok("\n".join(lines))
 
     # ── Background Minting & Awakening Art Loops ──────────────────────
 
@@ -875,6 +1099,7 @@ class GachaService:
                     await self._mint_some(group_id, limit=CARDS_PER_BEAT)
                     await self._mint_mood(group_id)
                     await self._mint_moment(group_id)
+                    await self._ensure_bonds(group_id, force_refresh=True)
 
     async def _mint_some(self, group_id: str, *, limit: int) -> int:
         if not self.amkr.configured:
@@ -1040,9 +1265,10 @@ class GachaService:
         if base is None:
             return True
 
-        # Check likeness consent + portrait availability
+        # Any character with a registered portrait in assets/portraits/ is allowed by default,
+        # unless the member explicitly opted out via `/我的卡 不画我`.
         likeness_portrait: Path | None = None
-        if base.subject_id and self.store.likeness_consent(group_id, base.subject_id):
+        if base.subject_id and not self.store.likeness_denied(group_id, base.subject_id):
             likeness_portrait = self.amkr.find_portrait(base.subject_name)
         uses_likeness = likeness_portrait is not None
 
@@ -1065,11 +1291,16 @@ class GachaService:
         self_portrait = self.amkr.find_portrait(self.persona_name)
         if self_portrait:
             refs.append(self_portrait)
-        if likeness_portrait:
+        if likeness_portrait and likeness_portrait not in refs:
             refs.append(likeness_portrait)
 
         art_bytes = await self.amkr.generate_image(
-            image_prompt(aw.scene, likeness=uses_likeness),
+            image_prompt(
+                aw.scene,
+                persona_name=self.persona_name,
+                has_reference=self_portrait is not None,
+                likeness_name=base.subject_name if uses_likeness else "",
+            ),
             reference_paths=refs,
         )
         if not art_bytes:
@@ -1122,7 +1353,7 @@ class GachaService:
             return True
         scene = parse_scene(
             await self.amkr.chat(
-                build_scene_prompt(title=card.title, quote=card.quote, note=card.note),
+                build_scene_prompt(title=card.title, quote=card.quote, cast=len(card.cast_ids) or 3),
                 "（请输出画面描述）",
             )
         )
@@ -1132,7 +1363,15 @@ class GachaService:
         self_portrait = self.amkr.find_portrait(self.persona_name)
         if self_portrait:
             refs.append(self_portrait)
-        art_bytes = await self.amkr.generate_image(image_prompt(scene, likeness=False), reference_paths=refs)
+        art_bytes = await self.amkr.generate_image(
+            image_prompt(
+                scene,
+                persona_name=self.persona_name,
+                has_reference=self_portrait is not None,
+                likeness_name="",
+            ),
+            reference_paths=refs,
+        )
         if not art_bytes:
             return False
         art_name = f"moment_{card.card_id[:8]}_{int(time.time())}.png"
@@ -1210,6 +1449,8 @@ TOOLS: list[dict[str, Any]] = [
                         "reject",
                         "star",
                         "awaken",
+                        "remint",
+                        "bonds",
                         "help",
                         "refresh_times",
                         "refresh_now",
@@ -1223,8 +1464,8 @@ TOOLS: list[dict[str, Any]] = [
                     "description": (
                         "操作类型：draw(抽卡)/collection(看图鉴)/view(看某张卡)/mine(看画自己的卡)/fans(看收藏家)/"
                         "gift(送卡)/trade(提议换卡)/accept(同意交换)/reject(拒绝交换)/star(升星)/awaken(满星觉醒SSR)/"
-                        "help(玩法卡)/refresh_times(查或改刷新时间)/refresh_now(主人立即刷新)/"
-                        "opt_out(退出图鉴)/opt_in(重新加入)/quiet(别@我)/unquiet(恢复@我)/likeness_on(画我)/likeness_off(不画我)"
+                        "remint(按近期聊天重铸新版卡)/bonds(查看群友羁绊)/help(玩法卡)/refresh_times(查或改刷新时间)/refresh_now(主人立即刷新)/"
+                        "opt_out(退出图鉴)/opt_in(重新加入)/likeness_on(恢复画我)/likeness_off(关闭画我)"
                     ),
                 },
                 "card": {"type": "string", "description": "卡编号（如 '3'）或群友名/称号（view/gift/star/awaken/trade 时必填）"},

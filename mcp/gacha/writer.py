@@ -300,3 +300,34 @@ def image_prompt(
             "除此之外不要出现别的真实人物，也不要出现任何文字、号码或链接。"
         )
     return f"{scene}\n{style}{her}卡上的那位群友只用象征物表示，" "画面中不要出现任何文字、真实人物的脸、号码或链接。"
+
+
+@dataclass(frozen=True, slots=True)
+class BondText:
+    title: str
+    desc: str
+
+
+def build_bond_prompt(name_a: str, name_b: str, snippets: list[str]) -> tuple[str, str]:
+    system = (
+        "【群友羁绊】\n"
+        "你在给「群友图鉴」里一对经常互动的群友搭档起一个「羁绊称号」和一句极短的羁绊说明。\n"
+        + _HER_VOICE
+        + "- title：羁绊名，10 字以内，有画面感和默契感（如「深夜排坑搭档」「嘴硬心软冤家」）；\n"
+        + "- desc：一句话羁绊说明，28 字以内，轻松有趣不冒犯。\n"
+        + _BOUNDS
+        + '只输出一个 JSON 对象：{"title": "", "desc": ""}\n\n'
+        + _SAFETY
+    )
+    sample = "\n".join(f"- {s}" for s in snippets) or "（经常在群里互相接话互动）"
+    user = f"搭档：{name_a} × {name_b}\n近期互动片段：\n{sample}"
+    return system, user
+
+
+def parse_bond_text(text: str) -> BondText | None:
+    data = _first_object(text)
+    if data is None:
+        return None
+    title = _clip(data.get("title"), 10)
+    desc = _clip(data.get("desc"), 28)
+    return BondText(title=title, desc=desc) if title else None

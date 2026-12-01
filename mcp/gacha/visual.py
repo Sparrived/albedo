@@ -372,32 +372,64 @@ _CELL_W, _CELL_H, _GAP, _COLS = 220, 132, 16, 4
 
 
 def render_collection(
-    *, owner_name: str, owned: list[Owned], pool: list[Card], persona_name: str
+    *,
+    owner_name: str,
+    owned: list[Owned],
+    pool: list[Card],
+    persona_name: str,
+    badges: list[str] | None = None,
+    unlocked_bonds: list[tuple[str, str]] | None = None,
+    total_bonds: int = 0,
 ) -> bytes:
-    """图鉴：本群卡池里的每一张，收到的亮着，没收到的是问号。"""
+    """图鉴：本群卡池里的每一张，收到的亮着，没收到的是问号；顶部带收集徽章，底部带已点亮羁绊。"""
     have = {item.card.card_id: item for item in owned}
     rows = max(1, -(-len(pool) // _COLS))
     width = _COLS * _CELL_W + (_COLS + 1) * _GAP
-    height = 150 + rows * (_CELL_H + _GAP) + 40
+    badge_list = [b for b in (badges or []) if b][:3]
+    bond_list = list(unlocked_bonds or [])
+    header_h = 156 if not badge_list else 188
+    bonds_h = 0
+    if total_bonds > 0 or bond_list:
+        bond_rows = max(1, -(-len(bond_list) // 2)) if bond_list else 1
+        bonds_h = 56 + bond_rows * 44 + 20
+    height = header_h + rows * (_CELL_H + _GAP) + bonds_h + 36
     base = _night((width, height), owner_name).convert("RGBA")
     overlay = Image.new("RGBA", base.size, (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
 
     owner = _clean_text(owner_name)
     persona = _clean_text(persona_name)
-    draw.text((_GAP + 8, 30), f"{owner[:12]}的图鉴", font=_font(36, bold=True), fill=_SILVER)
+    draw.text((_GAP + 8, 28), f"{owner[:12]}的图鉴", font=_font(36, bold=True), fill=_SILVER)
     progress = f"已收集 {len(have)}/{len(pool)}"
-    draw.text((_GAP + 10, 86), progress, font=_font(22), fill=_GOLD)
+    draw.text((_GAP + 10, 82), progress, font=_font(22), fill=_GOLD)
     sign = f"—— {persona}画的卡"
     small = _font_for(sign, 19, cute=True)
     draw.text(
-        (width - _GAP - 8 - draw.textlength(sign, font=small), 92), sign, font=small, fill=_FAINT
+        (width - _GAP - 8 - draw.textlength(sign, font=small), 88), sign, font=small, fill=_FAINT
     )
+
+    if badge_list:
+        bx = _GAP + 10
+        by = 124
+        bfont = _font(17, bold=True)
+        for idx, badge in enumerate(badge_list):
+            label = f"✦ {_clean_text(badge)}"
+            bw = int(draw.textlength(label, font=bfont)) + 24
+            accent = _GOLD if idx == 0 else RARITY_COLORS["SR"] if idx == 1 else RARITY_COLORS["R"]
+            draw.rounded_rectangle(
+                [bx, by, bx + bw, by + 32],
+                radius=16,
+                fill=(*accent, 34),
+                outline=(*accent, 210),
+                width=2,
+            )
+            draw.text((bx + 12, by + 6), label, font=bfont, fill=accent)
+            bx += bw + 12
 
     for index, card in enumerate(pool):
         col, row = index % _COLS, index // _COLS
         x = _GAP + col * (_CELL_W + _GAP)
-        y = 150 + row * (_CELL_H + _GAP)
+        y = header_h + row * (_CELL_H + _GAP)
         color = RARITY_COLORS.get(card.rarity, RARITY_COLORS["R"])
         item = have.get(card.card_id)
         if item:
@@ -455,6 +487,36 @@ def render_collection(
                 # 没抽到的限量卡也让人知道它还剩几份：这是交换的筹码。
                 hint = "已发完" if card.sold_out else f"限量 {card.issued}/{card.supply}"
                 _centered_in(draw, x, y + 92, _CELL_W, hint, _font(16), color)
+
+    if total_bonds > 0 or bond_list:
+        by = header_h + rows * (_CELL_H + _GAP) + 14
+        draw.line([(_GAP + 6, by), (width - _GAP - 6, by)], fill=(*_FAINT, 90), width=1)
+        by += 14
+        locked_cnt = max(0, total_bonds - len(bond_list))
+        title_line = f"群友羁绊 · 已点亮 {len(bond_list)}/{max(total_bonds, len(bond_list))}"
+        draw.text((_GAP + 10, by), title_line, font=_font(20, bold=True), fill=_GOLD)
+        if locked_cnt > 0:
+            hint_b = f"还有 {locked_cnt} 组隐藏羁绊待集齐"
+            hf = _font(16)
+            draw.text((width - _GAP - 10 - draw.textlength(hint_b, font=hf), by + 4), hint_b, font=hf, fill=_FAINT)
+        by += 36
+        if bond_list:
+            col_w = (width - _GAP * 3) // 2
+            for idx, (pair_lbl, btitle) in enumerate(bond_list):
+                col, brow = idx % 2, idx // 2
+                bx = _GAP + col * (col_w + _GAP)
+                ry = by + brow * 44
+                draw.rounded_rectangle(
+                    [bx, ry, bx + col_w, ry + 36],
+                    radius=12,
+                    fill=(242, 212, 138, 28),
+                    outline=(*_GOLD, 180),
+                    width=1,
+                )
+                txt = f"✦ {_clean_text(pair_lbl)[:14]} · {_clean_text(btitle)[:10]}"
+                draw.text((bx + 12, ry + 8), txt, font=_font(17, bold=True), fill=_SILVER)
+        else:
+            draw.text((_GAP + 10, by + 6), "同时集齐一对搭档的卡即可点亮隐藏羁绊～", font=_font(17), fill=_SOFT)
 
     base = Image.alpha_composite(base, overlay)
     out = io.BytesIO()
