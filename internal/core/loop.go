@@ -511,6 +511,7 @@ func (b *Being) ProcessBatch(ctx context.Context, batch []Event) {
 		Being:           b,
 		TriggerChannel:  primary.Channel,
 		TriggerActor:    primary.Actor.Name,
+		TriggerActorID:  primary.Actor.ID,
 		TriggerIsMaster: allMaster,
 		DirectTrigger:   directTrigger,
 		AddressedTurn:   anyAddressed,
@@ -828,6 +829,8 @@ func (b *Being) buildTurnMessages(batch []Event, now time.Time, partnerTurn bool
 	case "world_change":
 		if primary.Source == "sensor:hermes" {
 			textBuf.WriteString(fmt.Sprintf("[宿主机 Hermes 协作回复 | 时间=%s | 关联通道=%s]\n%s", nowStamp, primary.Channel, primary.Content))
+		} else if primary.Channel != "" && primary.Channel != "internal" {
+			textBuf.WriteString(fmt.Sprintf("[外部世界变化 | 时间=%s | 来源=%s | 关联通道=%s]\n%s", nowStamp, primary.Source, primary.Channel, primary.Content))
 		} else {
 			textBuf.WriteString(fmt.Sprintf("[外部世界变化 | 时间=%s | 来源=%s]\n%s", nowStamp, primary.Source, primary.Content))
 		}

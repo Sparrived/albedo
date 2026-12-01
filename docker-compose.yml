@@ -35,6 +35,30 @@ services:
       - ./data/yuebai/home:/data/home
       - ./data/yuebai/assets:/data/assets:ro
 
+  gacha-mcp:
+    build:
+      context: .
+      dockerfile: Dockerfile.gacha
+    container_name: albedo-gacha
+    restart: unless-stopped
+    network_mode: host
+    env_file:
+      - .env
+    environment:
+      - GACHA_MCP_HOST=127.0.0.1
+      - GACHA_MCP_PORT=8934
+      - GACHA_DATA_DIR=/data/gacha
+      - GACHA_HOME_DIR=/data/home
+      - GACHA_STATE_DB=/data/yuebai/state.db
+      - GACHA_SOUL_PATH=/data/yuebai/SOUL.md
+      - GACHA_PORTRAITS_DIR=/data/assets/portraits
+      - GACHA_WEBHOOK_URL=http://127.0.0.1:8930/event
+    volumes:
+      - ./data/gacha:/data/gacha
+      - ./data/yuebai/home:/data/home
+      - ./data/yuebai/assets:/data/assets:ro
+      - ./data/yuebai:/data/yuebai:ro
+
   albedo:
     build: .
     container_name: albedo
@@ -43,6 +67,7 @@ services:
     depends_on:
       - browser-mcp
       - phone-mcp
+      - gacha-mcp
     env_file:
       - .env
     volumes:

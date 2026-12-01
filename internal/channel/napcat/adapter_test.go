@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Sparrived/albedo/internal/config"
 )
 
 func TestSplitForDeliveryAndTypingDelay(t *testing.T) {
@@ -128,5 +130,23 @@ func TestNestedForwardInlineExpansion(t *testing.T) {
 	out := a.formatForwardNodes(context.Background(), "lvl1", nested, 0, 4)
 	if !strings.Contains(out, "第二层里的真正内容！") || !strings.Contains(out, "临雀") {
 		t.Fatalf("expected level-2 nested forward to expand, got:\n%s", out)
+	}
+}
+
+func TestMatchesCommandPrefix(t *testing.T) {
+	a := &Adapter{
+		cfg: config.NapCatConfig{
+			CommandPrefixes: []string{"/抽卡", "/图鉴", "/卡", "/送卡"},
+		},
+	}
+	for _, yes := range []string{"/抽卡", " /抽卡 帮助 ", "/图鉴", "/卡 3", "/送卡 @临雀 2"} {
+		if !a.matchesCommandPrefix(yes) {
+			t.Fatalf("expected %q to match command prefix", yes)
+		}
+	}
+	for _, no := range []string{"/卡片是什么", "今天想抽卡", "", "/未知指令"} {
+		if a.matchesCommandPrefix(no) {
+			t.Fatalf("expected %q NOT to match command prefix", no)
+		}
 	}
 }

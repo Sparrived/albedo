@@ -303,7 +303,7 @@ func (a *Adapter) handleMessageEvent(ctx context.Context, raw []byte) {
 	}
 
 	content, media, segAddressed, mentionedOther, replyID := a.parseSegments(ctx, ev.Message, ev.RawMessage, self)
-	if segAddressed || a.mentionsSelfName(content) {
+	if segAddressed || a.mentionsSelfName(content) || a.matchesCommandPrefix(content) {
 		addressed = true
 	}
 
@@ -344,6 +344,30 @@ func (a *Adapter) mentionsSelfName(content string) bool {
 	for _, alias := range a.being.Config.Aliases {
 		if al := strings.TrimSpace(alias); al != "" && strings.Contains(lower, strings.ToLower(al)) {
 			return true
+		}
+	}
+	return false
+}
+
+func (a *Adapter) matchesCommandPrefix(content string) bool {
+	trimmed := strings.TrimSpace(content)
+	if trimmed == "" || len(a.cfg.CommandPrefixes) == 0 {
+		return false
+	}
+	lower := strings.ToLower(trimmed)
+	for _, raw := range a.cfg.CommandPrefixes {
+		pfx := strings.ToLower(strings.TrimSpace(raw))
+		if pfx == "" {
+			continue
+		}
+		if lower == pfx {
+			return true
+		}
+		if strings.HasPrefix(lower, pfx) {
+			rest := lower[len(pfx):]
+			if len(rest) > 0 && (rest[0] == ' ' || rest[0] == '\t' || rest[0] == '\n') {
+				return true
+			}
 		}
 	}
 	return false

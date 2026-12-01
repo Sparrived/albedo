@@ -1,0 +1,435 @@
+"""Group member statistics, recent quotes, and moment detection from Albedo's state.db.
+
+Reads Albedo's SQLite `events` table in read-only mode, strictly scoped to a single group channel
+(`qq:group:<group_id>`). Private messages and other groups are never accessed.
+"""
+
+from __future__ import annotations
+
+import math
+import re
+import sqlite3
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+from .rules import LOCAL_TIMEZONE
+
+STAT_KEYS = ("话痨", "夜行", "情绪", "默契", "资历")
+
+_COMMAND_PREFIXES = ("/", "#", "!", "！")
+_MIN_EVENTS_FOR_HABITS = 10
+_LINE_CHARS = 80
+_MAX_LINES = 30
+
+_NIGHT_FULL_SHARE = 0.3
+_SENIORITY_FULL_DAYS = 365
+
+MOMENT_WINDOW_SECONDS = 600
+MOMENT_MIN_MESSAGES = 12
+MOMENT_MIN_SPEAKERS = 3
+_MOMENT_LOOKBACK_SECONDS = 24 * 3600
+
+_DIGITS_RE = re.compile(r"\d{5,}")
+
+
+def canonical_user_id(raw: str) -> str:
+    """Normalize a bare QQ ID or legacy qq_ ID to legacy gacha.db's `qq_<uid>` format."""
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    if s.startswith("qq_"):
+        return s
+    if s.isdigit():
+        return f"qq_{s}"
+    return s
+
+
+def bare_qq_uid(raw: str) -> str:
+    """Extract numeric QQ UID from `qq_<uid>`, `@<uid>`, or `<uid>`."""
+    s = str(raw or "").strip()
+    if s.startswith("qq_"):
+        s = s[3:]
+    if s.startswith("@"):
+        s = s[1:]
+    return s if s.isdigit() else ""
+
+
+@dataclass(slots=True)
+class Member:
+    user_id: str
+    name: str
+    uid: str = ""
+    messages: int = 0
+    engagement: float = 0.0
+    first_at: str = ""
+    night_share: float | None = None
+    mood_swing: float | None = None
+    lines: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True, slots=True)
+class Said:
+    user_id: str
+    name: str
+    uid: str
+    text: str
+    at: datetime | None
+
+
+@dataclass(frozen=True, slots=True)
+class Moment:
+    lines: list[Said]
+    start: datetime
+    end: datetime
+
+    def cast(self) -> list[str]:
+        seen: list[str] = []
+        for item in self.lines:
+            if item.user_id and item.user_id not in seen:
+                seen.append(item.user_id)
+        return seen
+
+
+def _parse_time(value: str) -> datetime | None:
+    if not value:
+        return None
+    text = str(value).strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def _score(value: float) -> int:
+    return max(1, min(99, round(value)))
+
+
+def compute_stats(member: Member, everyone: list[Member], now: datetime) -> dict[str, int | None]:
+    """Convert factual stats into 1-99 card ratings (None renders as ??)."""
+    counts = sorted(m.messages for m in everyone) or [member.messages]
+    below = sum(1 for c in counts if c < member.messages)
+    equal = sum(1 for c in counts if c == member.messages)
+    talk = 100 * (below + 0.5 * equal) / len(counts)
+
+    first = _parse_time(member.first_at)
+    days = (now - first).days if first else 0
+    return {
+        "话痨": _score(talk),
+        "夜行": (
+            None
+            if member.night_share is None
+            else _score(100 * min(1.0, member.night_share / _NIGHT_FULL_SHARE))
+        ),
+        "情绪": (
+            None
+            if member.mood_swing is None
+            else _score(100 * min(1.0, member.mood_swing / 0.5))
+        ),
+        "默契": _score(100 * max(0.0, min(1.0, member.engagement))),
+        "资历": _score(100 * min(1.0, max(0, days) / _SENIORITY_FULL_DAYS)),
+    }
+
+
+def _open_state_ro(state_db: Path | None) -> sqlite3.Connection | None:
+    if state_db is None or not state_db.is_file():
+        return None
+    try:
+        return sqlite3.connect(f"file:{state_db}?mode=ro", uri=True, timeout=5.0)
+    except sqlite3.Error:
+        return None
+
+
+def _channel_for(group_id: str) -> str:
+    gid = str(group_id or "").strip()
+    return gid if gid.startswith("qq:group:") else f"qq:group:{gid}"
+
+
+def gather_members(state_db: Path | None, group_id: str, *, min_messages: int) -> list[Member]:
+    """Return active human/peer members in one group from Albedo's state.db."""
+    if not group_id or group_id.startswith("private"):
+        return []
+    conn = _open_state_ro(state_db)
+    if conn is None:
+        return []
+    channel = _channel_for(group_id)
+    try:
+        rows = conn.execute(
+            """
+            SELECT actor_id, actor_name, role, content, ts
+            FROM events
+            WHERE channel = ? AND kind IN ('message', 'poke')
+            ORDER BY seq ASC
+            """,
+            (channel,),
+        ).fetchall()
+    except sqlite3.Error:
+        return []
+    finally:
+        conn.close()
+
+    # Track per-actor stats + simple engagement (did assistant reply within next 2 events)
+    counts: dict[str, int] = {}
+    names: dict[str, str] = {}
+    first_ts: dict[str, str] = {}
+    night_counts: dict[str, int] = {}
+    exclaim_counts: dict[str, int] = {}
+    engaged: dict[str, int] = {}
+
+    n_rows = len(rows)
+    for idx, (actor_id, actor_name, role, content, ts) in enumerate(rows):
+        if role != "user":
+            continue
+        raw_id = str(actor_id or "").strip()
+        if not raw_id or raw_id in {"self", "assistant", "system"}:
+            continue
+        uid = canonical_user_id(raw_id)
+        counts[uid] = counts.get(uid, 0) + 1
+        if actor_name:
+            names[uid] = str(actor_name).strip()
+        if uid not in first_ts and ts:
+            first_ts[uid] = str(ts)
+        dt = _parse_time(str(ts or ""))
+        if dt is not None and dt.astimezone(LOCAL_TIMEZONE).hour < 5:
+            night_counts[uid] = night_counts.get(uid, 0) + 1
+        txt = str(content or "")
+        if any(ch in txt for ch in ("!", "！", "?", "？", "哈", "笑", "草", "呜", "喵")):
+            exclaim_counts[uid] = exclaim_counts.get(uid, 0) + 1
+        # Check if assistant replied within next 2 messages in this group
+        for j in range(idx + 1, min(n_rows, idx + 3)):
+            if rows[j][2] == "assistant":
+                engaged[uid] = engaged.get(uid, 0) + 1
+                break
+
+    members: list[Member] = []
+    for uid, msg_count in counts.items():
+        if msg_count < min_messages:
+            continue
+        night_share = (
+            night_counts.get(uid, 0) / msg_count if msg_count >= _MIN_EVENTS_FOR_HABITS else None
+        )
+        # Expressiveness proxy (0..0.5 range) when cognition valence isn't present in Albedo
+        mood_swing = (
+            min(0.5, (exclaim_counts.get(uid, 0) / msg_count) * 0.75)
+            if msg_count >= _MIN_EVENTS_FOR_HABITS
+            else None
+        )
+        eng_rate = min(1.0, (engaged.get(uid, 0) / max(1, msg_count)) * 1.6)
+        members.append(
+            Member(
+                user_id=uid,
+                name=names.get(uid) or uid,
+                uid=bare_qq_uid(uid),
+                messages=msg_count,
+                engagement=eng_rate,
+                first_at=first_ts.get(uid, ""),
+                night_share=night_share,
+                mood_swing=mood_swing,
+            )
+        )
+    return members
+
+
+def recent_lines(state_db: Path | None, group_id: str, member: Member) -> None:
+    """Populate member.lines with up to 30 recent non-command public messages in this group."""
+    conn = _open_state_ro(state_db)
+    if conn is None:
+        return
+    channel = _channel_for(group_id)
+    bare = bare_qq_uid(member.user_id)
+    candidates = {member.user_id}
+    if bare:
+        candidates.add(bare)
+    placeholders = ",".join("?" for _ in candidates)
+    try:
+        rows = conn.execute(
+            f"""
+            SELECT content FROM events
+            WHERE channel = ? AND role = 'user' AND actor_id IN ({placeholders})
+            ORDER BY seq DESC
+            LIMIT 120
+            """,
+            (channel, *candidates),
+        ).fetchall()
+    except sqlite3.Error:
+        return
+    finally:
+        conn.close()
+
+    picked: list[str] = []
+    for (content,) in reversed(rows):
+        text = " ".join(str(content or "").split())
+        if not text or text.startswith(_COMMAND_PREFIXES):
+            continue
+        if text.startswith("[") and text.endswith("]"):
+            continue
+        picked.append(text[:_LINE_CHARS])
+    if bare and not member.uid:
+        member.uid = bare
+    member.lines = picked[-_MAX_LINES:]
+
+
+def find_moment(
+    state_db: Path | None,
+    group_id: str,
+    now: datetime,
+    *,
+    opted_out: set[str] | None = None,
+) -> Moment | None:
+    """Find the liveliest 10-minute chat burst in the past 24 hours."""
+    conn = _open_state_ro(state_db)
+    if conn is None:
+        return None
+    channel = _channel_for(group_id)
+    cutoff = (now - timedelta(seconds=_MOMENT_LOOKBACK_SECONDS)).astimezone(timezone.utc)
+    cutoff_iso = cutoff.isoformat().replace("+00:00", "Z")
+    try:
+        rows = conn.execute(
+            """
+            SELECT actor_id, actor_name, content, ts
+            FROM events
+            WHERE channel = ? AND role = 'user' AND kind = 'message' AND ts >= ?
+            ORDER BY seq ASC
+            """,
+            (channel, cutoff_iso),
+        ).fetchall()
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
+
+    excluded = opted_out or set()
+    recent: list[Said] = []
+    for actor_id, actor_name, content, ts in rows:
+        raw_id = str(actor_id or "").strip()
+        if not raw_id or raw_id in {"self", "assistant", "system"}:
+            continue
+        uid = canonical_user_id(raw_id)
+        if uid in excluded:
+            continue
+        dt = _parse_time(str(ts or ""))
+        if dt is None or (now - dt).total_seconds() > _MOMENT_LOOKBACK_SECONDS:
+            continue
+        text = " ".join(str(content or "").split())
+        if not text or text.startswith(_COMMAND_PREFIXES):
+            continue
+        if text.startswith("[") and text.endswith("]"):
+            continue
+        recent.append(
+            Said(
+                user_id=uid,
+                name=str(actor_name or raw_id).strip(),
+                uid=bare_qq_uid(raw_id),
+                text=text[:_LINE_CHARS],
+                at=dt,
+            )
+        )
+
+    if len(recent) < MOMENT_MIN_MESSAGES:
+        return None
+
+    best_score = 0.0
+    best_slice: list[Said] = []
+    right = 0
+    for left, start_item in enumerate(recent):
+        assert start_item.at is not None
+        while right < len(recent):
+            end_item = recent[right]
+            assert end_item.at is not None
+            if (end_item.at - start_item.at).total_seconds() <= MOMENT_WINDOW_SECONDS:
+                right += 1
+            else:
+                break
+        window = recent[left:right]
+        if len(window) < MOMENT_MIN_MESSAGES:
+            continue
+        speakers = {item.user_id for item in window}
+        if len(speakers) < MOMENT_MIN_SPEAKERS:
+            continue
+        score = len(window) * math.log2(len(speakers) + 1)
+        if score > best_score:
+            best_score = score
+            best_slice = window
+
+    if not best_slice:
+        return None
+    assert best_slice[0].at is not None and best_slice[-1].at is not None
+    return Moment(lines=best_slice[:40], start=best_slice[0].at, end=best_slice[-1].at)
+
+
+def familiarity(member: Member) -> float:
+    return min(1.0, math.log1p(max(0, member.messages)) / math.log1p(200))
+
+
+def resolve_person(
+    store: Any,
+    state_db: Path | None,
+    group_id: str,
+    query: str,
+) -> tuple[str, str] | None:
+    """Resolve a target group member by @QQ, QQ ID, nickname, or card name -> (user_id, display_name)."""
+    raw = str(query or "").strip()
+    if not raw:
+        return None
+    cleaned = raw.lstrip("@").strip()
+    lower = cleaned.lower()
+
+    # Build candidate map (user_id -> display_name) from gacha cards, players, and state.db
+    people: dict[str, str] = {}
+    try:
+        for card in store.cards(group_id):
+            if card.subject_id:
+                people[card.subject_id] = card.subject_name or card.subject_id
+        with store._connect() as conn:
+            for row in conn.execute(
+                "SELECT user_id, name FROM players WHERE group_id = ? AND name != ''",
+                (group_id,),
+            ):
+                people[str(row["user_id"])] = str(row["name"])
+    except Exception:
+        pass
+
+    conn = _open_state_ro(state_db)
+    if conn is not None:
+        try:
+            for actor_id, actor_name in conn.execute(
+                """
+                SELECT actor_id, actor_name FROM events
+                WHERE channel = ? AND role = 'user' AND actor_id != ''
+                GROUP BY actor_id
+                ORDER BY MAX(seq) DESC
+                """,
+                (_channel_for(group_id),),
+            ):
+                cid = canonical_user_id(str(actor_id))
+                if cid and actor_name:
+                    people[cid] = str(actor_name).strip()
+        except sqlite3.Error:
+            pass
+        finally:
+            conn.close()
+
+    # 1. Exact QQ number or qq_ ID match
+    digit_match = _DIGITS_RE.search(cleaned)
+    if digit_match:
+        qq = digit_match.group(0)
+        cid = canonical_user_id(qq)
+        if cid in people:
+            return cid, people[cid]
+        return cid, qq
+
+    # 2. Exact name match
+    for uid, name in people.items():
+        if name.lower() == lower:
+            return uid, name
+
+    # 3. Substring name match
+    for uid, name in people.items():
+        if lower in name.lower():
+            return uid, name
+
+    return None

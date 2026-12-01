@@ -92,6 +92,7 @@ type NapCatConfig struct {
 	SelfID          string   `yaml:"self_id"`
 	MasterID        string   `yaml:"master_id"`
 	KnownBotIDs     []string `yaml:"known_bot_ids"`
+	CommandPrefixes []string `yaml:"command_prefixes"` // optional slash/command prefixes (e.g. /抽卡, /图鉴) that wake the being in groups without @
 	AllowedGroups   []string `yaml:"allowed_groups"`
 	AllowedPrivate  []string `yaml:"allowed_private"`
 	AllowAllPrivate bool     `yaml:"allow_all_private"`

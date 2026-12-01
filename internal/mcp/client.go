@@ -455,9 +455,10 @@ func (a *mcpToolAdapter) Execute(ctx context.Context, tc *core.TurnContext, raw 
 			masterFlag = "true"
 		}
 		extraHeaders = map[string]string{
-			"X-Albedo-Master":  masterFlag,
-			"X-Albedo-Channel": tc.TriggerChannel,
-			"X-Albedo-Actor":   url.QueryEscape(tc.TriggerActor),
+			"X-Albedo-Master":   masterFlag,
+			"X-Albedo-Channel":  tc.TriggerChannel,
+			"X-Albedo-Actor":    url.QueryEscape(tc.TriggerActor),
+			"X-Albedo-Actor-Id": tc.TriggerActorID,
 		}
 	}
 	res, err := a.client.CallToolWithHeaders(ctx, a.tool.Name, args, extraHeaders)

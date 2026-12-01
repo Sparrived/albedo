@@ -1,0 +1,9 @@
+ARG BASE_IMAGE=sirius-pulse:latest
+FROM ${BASE_IMAGE}
+USER root
+WORKDIR /app
+
+COPY mcp/gacha /app/mcp/gacha
+ENV PYTHONPATH=/app
+HEALTHCHECK NONE
+ENTRYPOINT ["/app/.venv/bin/python3", "-m", "mcp.gacha.server"]

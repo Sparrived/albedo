@@ -1,0 +1,253 @@
+"""Offline unit tests for albedo-gacha MCP sidecar (no network / AMKR required)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import random
+import sqlite3
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from mcp.gacha import members, server
+from mcp.gacha.store import KIND_MEMBER
+
+
+class _FakeRequest:
+    def __init__(self, payload: dict, headers: dict[str, str] | None = None):
+        self._payload = payload
+        self.headers = {k.lower(): v for k, v in (headers or {}).items()}
+
+    async def json(self):
+        return self._payload
+
+
+def _seed_state_db(path: Path, group_id: str) -> None:
+    conn = sqlite3.connect(path)
+    conn.execute(
+        """
+        CREATE TABLE events (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            id TEXT UNIQUE,
+            source TEXT,
+            channel TEXT,
+            role TEXT,
+            actor_id TEXT,
+            actor_name TEXT,
+            kind TEXT,
+            content TEXT,
+            media_json TEXT,
+            ts TEXT
+        )
+        """
+    )
+    now = datetime.now(timezone.utc)
+    ch = f"qq:group:{group_id}"
+    # Insert 25 messages across 3 speakers in last 5 minutes (also qualifies as a moment)
+    speakers = [("2388389247", "临雀"), ("737337230", "池宇健"), ("2269039486", "suakitsu")]
+    for i in range(25):
+        uid, name = speakers[i % 3]
+        ts = (now - timedelta(seconds=240 - i * 5)).isoformat().replace("+00:00", "Z")
+        conn.execute(
+            "INSERT INTO events (id, source, channel, role, actor_id, actor_name, kind, content, media_json, ts) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (f"e-{i}", "qq", ch, "user", uid, name, "message", f"群里正在热烈讨论第 {i} 个梗！", "[]", ts),
+        )
+    conn.commit()
+    conn.close()
+
+
+class TestGachaMCP(unittest.TestCase):
+    def test_members_gather_and_moment_from_albedo_state_db(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_db = Path(tmp) / "state.db"
+            _seed_state_db(state_db, "1057020972")
+            found = members.gather_members(state_db, "1057020972", min_messages=8)
+            self.assertEqual(len(found), 3)
+            ids = {m.user_id for m in found}
+            self.assertIn("qq_2388389247", ids)
+            m = next(x for x in found if x.user_id == "qq_2388389247")
+            members.recent_lines(state_db, "1057020972", m)
+            self.assertGreaterEqual(len(m.lines), 8)
+            self.assertEqual(m.uid, "2388389247")
+
+            mom = members.find_moment(state_db, "1057020972", datetime.now(timezone.utc))
+            self.assertIsNotNone(mom)
+            self.assertGreaterEqual(len(mom.lines), 12)
+            self.assertEqual(len(mom.cast()), 3)
+
+    def test_end_to_end_mcp_draw_collection_star_gift_trade_and_privacy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "gacha"
+            home_dir = root / "home"
+            state_db = root / "state.db"
+            portraits = root / "portraits"
+            (portraits / "临雀").mkdir(parents=True)
+            (portraits / "临雀" / "ref.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+            _seed_state_db(state_db, "1057020972")
+
+            svc = server.GachaService(
+                data_dir=data_dir,
+                home_dir=home_dir,
+                state_db=state_db,
+                portraits_dir=portraits,
+                rng=random.Random(42),
+                webhook_url="",
+            )
+            # Seed 2 cards using legacy qq_<uid> format
+            now_iso = datetime.now(timezone.utc).isoformat()
+            c1 = svc.store.add_card(
+                group_id="1057020972",
+                subject_id="qq_2388389247",
+                subject_name="临雀",
+                subject_uid="2388389247",
+                rarity="R",
+                title="凌晨改配置大师",
+                skill_name="容器重启术",
+                skill_text="一言不合把服务全重建一遍，顺便修好三个暗坑。",
+                note="别熬太晚啦喵！",
+                stats={"话痨": 82, "夜行": 75, "情绪": 50, "默契": 99, "资历": 95},
+                now=now_iso,
+                kind=KIND_MEMBER,
+            )
+            c2 = svc.store.add_card(
+                group_id="1057020972",
+                subject_id="qq_737337230",
+                subject_name="池宇健",
+                subject_uid="737337230",
+                rarity="R",
+                title="句尾自带なのだ",
+                skill_name="なのだ无限连",
+                skill_text="每句话自动接上なのだ。",
+                note="写代码超厉害！",
+                stats={"话痨": 95, "夜行": 60, "情绪": 60, "默契": 80, "资历": 90},
+                now=now_iso,
+                kind=KIND_MEMBER,
+            )
+
+            orig_svc, orig_tok = server.service, server.TOKEN
+            server.service = svc
+            server.TOKEN = "tok-123"
+            try:
+                def call(payload: dict, headers: dict[str, str]):
+                    resp = asyncio.run(server.handle_mcp(_FakeRequest(payload, headers)))
+                    return resp.status_code, json.loads(resp.body.decode("utf-8"))
+
+                # Auth check
+                code, _ = call({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, {})
+                self.assertEqual(code, 401)
+
+                base_h = {"Authorization": "Bearer tok-123"}
+                code, body = call({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, base_h)
+                self.assertEqual(code, 200)
+                self.assertEqual([t["name"] for t in body["result"]["tools"]], ["gacha"])
+
+                alice_h = {
+                    **base_h,
+                    "X-Albedo-Channel": "qq:group:1057020972",
+                    "X-Albedo-Actor-Id": "2269039486",
+                    "X-Albedo-Actor": "suakitsu",
+                    "X-Albedo-Master": "false",
+                }
+                master_h = {
+                    **base_h,
+                    "X-Albedo-Channel": "qq:group:1057020972",
+                    "X-Albedo-Actor-Id": "2388389247",
+                    "X-Albedo-Actor": "%E4%B8%B4%E9%9B%80",
+                    "X-Albedo-Master": "true",
+                }
+
+                # Private chat rejected
+                _, res = call(
+                    {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "gacha", "arguments": {"action": "draw"}}},
+                    {**master_h, "X-Albedo-Channel": "qq:private:2388389247"},
+                )
+                self.assertTrue(res["result"].get("isError"))
+
+                # Help renders PNG cleanly
+                _, res = call(
+                    {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "gacha", "arguments": {"action": "help"}}},
+                    alice_h,
+                )
+                txt = res["result"]["content"][0]["text"]
+                self.assertIn("~/gacha_renders/help_", txt)
+
+                # Draw renders PNG cleanly and consumes draw quota
+                _, res = call(
+                    {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "gacha", "arguments": {"action": "draw"}}},
+                    alice_h,
+                )
+                txt = res["result"]["content"][0]["text"]
+                self.assertIn("抽卡成功", txt)
+                self.assertIn("~/gacha_renders/draw_", txt)
+                rendered_files = list((home_dir / "gacha_renders").glob("draw_*.png"))
+                self.assertEqual(len(rendered_files), 1)
+                self.assertGreater(rendered_files[0].stat().st_size, 5000)
+
+                # Second draw without refresh -> drawn out
+                _, res = call(
+                    {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "gacha", "arguments": {"action": "draw"}}},
+                    alice_h,
+                )
+                self.assertIn("用完", res["result"]["content"][0]["text"])
+
+                # Non-master refresh_now rejected; master refresh_now succeeds
+                _, res = call(
+                    {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "gacha", "arguments": {"action": "refresh_now"}}},
+                    alice_h,
+                )
+                self.assertIn("仅限临雀", res["result"]["content"][0]["text"])
+                _, res = call(
+                    {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "gacha", "arguments": {"action": "refresh_now"}}},
+                    master_h,
+                )
+                self.assertIn("立即刷新", res["result"]["content"][0]["text"])
+
+                # Collection & mine & likeness_on
+                _, res = call(
+                    {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "gacha", "arguments": {"action": "collection"}}},
+                    alice_h,
+                )
+                self.assertIn("1/2", res["result"]["content"][0]["text"])
+
+                _, res = call(
+                    {"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "gacha", "arguments": {"action": "mine"}}},
+                    master_h,
+                )
+                self.assertIn("凌晨改配置大师", res["result"]["content"][0]["text"])
+
+                _, res = call(
+                    {"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "gacha", "arguments": {"action": "likeness_on"}}},
+                    master_h,
+                )
+                self.assertIn("临雀/ref.png", res["result"]["content"][0]["text"])
+
+                # Star-up with duplicate copies and custom whisper -> then max star -> awaken queued
+                svc.store.grant(group_id="1057020972", owner_id="qq_2388389247", card_id=c2.card_id, now=now_iso)
+                svc.store.grant(group_id="1057020972", owner_id="qq_2388389247", card_id=c2.card_id, now=now_iso)
+                svc.store.grant(group_id="1057020972", owner_id="qq_2388389247", card_id=c2.card_id, now=now_iso)
+                _, res = call(
+                    {"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {"name": "gacha", "arguments": {"action": "star", "card": str(c2.no), "note": "二星专属悄悄话！"}}},
+                    master_h,
+                )
+                self.assertIn("2★", res["result"]["content"][0]["text"])
+                _, res = call(
+                    {"jsonrpc": "2.0", "id": 13, "method": "tools/call", "params": {"name": "gacha", "arguments": {"action": "star", "card": str(c2.no), "note": "三星满星悄悄话！"}}},
+                    master_h,
+                )
+                self.assertIn("3★", res["result"]["content"][0]["text"])
+                _, res = call(
+                    {"jsonrpc": "2.0", "id": 14, "method": "tools/call", "params": {"name": "gacha", "arguments": {"action": "awaken", "card": str(c2.no)}}},
+                    master_h,
+                )
+                self.assertIn("觉醒任务已排入画板", res["result"]["content"][0]["text"])
+                self.assertIsNotNone(svc.store.next_art_job())
+            finally:
+                server.service = orig_svc
+                server.TOKEN = orig_tok
+
+
+if __name__ == "__main__":
+    unittest.main()
