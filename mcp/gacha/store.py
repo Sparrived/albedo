@@ -583,9 +583,11 @@ class GachaStore:
                 (group_id, user_a, user_b),
             ).fetchone()
             if existing is not None:
+                new_title = title if (title and (existing["title"] == "默契搭档" or not existing["title"])) else existing["title"]
+                new_desc = desc if (desc and (existing["title"] == "默契搭档" or not existing["desc"])) else existing["desc"]
                 conn.execute(
-                    "UPDATE bonds SET name_a = ?, name_b = ?, score = ? WHERE bond_id = ?",
-                    (name_a, name_b, max(int(existing["score"]), score), existing["bond_id"]),
+                    "UPDATE bonds SET name_a = ?, name_b = ?, title = ?, desc = ?, score = ? WHERE bond_id = ?",
+                    (name_a, name_b, new_title, new_desc, max(int(existing["score"]), score), existing["bond_id"]),
                 )
                 row = conn.execute(
                     "SELECT * FROM bonds WHERE bond_id = ?", (existing["bond_id"],)

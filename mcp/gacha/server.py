@@ -410,7 +410,13 @@ class GachaService:
             badges.append("羁绊达人")
         return badges[:3]
 
-    async def _ensure_bonds(self, group_id: str, *, force_refresh: bool = False) -> list[Bond]:
+    async def _ensure_bonds(
+        self,
+        group_id: str,
+        *,
+        force_refresh: bool = False,
+        allow_llm: bool = False,
+    ) -> list[Bond]:
         existing = self.store.bonds(group_id)
         if existing and not force_refresh:
             return existing
@@ -421,17 +427,23 @@ class GachaService:
         candidates = find_bonds(self.state_db, group_id, _now(), eligible_ids=eligible, opted_out=opted, limit=6)
         if not candidates:
             return existing
-        existing_pairs = {(b.user_a, b.user_b) for b in existing}
+        existing_map = {(b.user_a, b.user_b): b for b in existing}
         now_iso = _now().isoformat()
-        for cand in candidates:
+
+        async def _title_for(cand) -> tuple[str, str]:
             pair = (cand.user_a, cand.user_b) if cand.user_a < cand.user_b else (cand.user_b, cand.user_a)
-            title = "默契搭档"
-            desc = "经常在群里互相接话的好搭档"
-            if pair not in existing_pairs and self.amkr.configured:
+            old = existing_map.get(pair)
+            if old and old.title and old.title != "默契搭档":
+                return old.title, old.desc
+            if allow_llm and self.amkr.configured:
                 sys_p, usr_p = build_bond_prompt(cand.name_a, cand.name_b, cand.snippets)
-                parsed = parse_bond_text(await self.amkr.chat(sys_p, usr_p))
+                parsed = parse_bond_text(await self.amkr.chat(sys_p, usr_p, timeout=30.0))
                 if parsed is not None:
-                    title, desc = parsed.title, parsed.desc
+                    return parsed.title, parsed.desc
+            return (old.title if old else "默契搭档"), (old.desc if old else "经常在群里互相接话的好搭档")
+
+        titles = await asyncio.gather(*(_title_for(c) for c in candidates))
+        for cand, (title, desc) in zip(candidates, titles):
             self.store.upsert_bond(
                 group_id=group_id,
                 user_a=cand.user_a,
@@ -1099,7 +1111,7 @@ class GachaService:
                     await self._mint_some(group_id, limit=CARDS_PER_BEAT)
                     await self._mint_mood(group_id)
                     await self._mint_moment(group_id)
-                    await self._ensure_bonds(group_id, force_refresh=True)
+                    await self._ensure_bonds(group_id, force_refresh=True, allow_llm=True)
 
     async def _mint_some(self, group_id: str, *, limit: int) -> int:
         if not self.amkr.configured:
