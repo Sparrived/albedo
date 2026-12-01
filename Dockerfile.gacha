@@ -3,7 +3,7 @@ FROM ${BASE_IMAGE}
 USER root
 WORKDIR /app
 
-COPY mcp/gacha /app/mcp/gacha
+COPY mcp/gacha /app/gacha_pkg
 ENV PYTHONPATH=/app
 HEALTHCHECK NONE
-ENTRYPOINT ["/app/.venv/bin/python3", "-m", "mcp.gacha.server"]
+ENTRYPOINT ["/app/.venv/bin/python3", "-m", "gacha_pkg.server"]

@@ -46,7 +46,7 @@ services:
       - .env
     environment:
       - GACHA_MCP_HOST=127.0.0.1
-      - GACHA_MCP_PORT=8934
+      - GACHA_MCP_PORT=8935
       - GACHA_DATA_DIR=/data/gacha
       - GACHA_HOME_DIR=/data/home
       - GACHA_STATE_DB=/data/yuebai/state.db

@@ -31,8 +31,8 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from mcp.gacha.amkr import AMKRClient, _http_get_sync, _http_post_sync
-from mcp.gacha.members import (
+from .amkr import AMKRClient, _http_get_sync, _http_post_sync
+from .members import (
     Member,
     bare_qq_uid,
     canonical_user_id,
@@ -42,14 +42,14 @@ from mcp.gacha.members import (
     recent_lines,
     resolve_person,
 )
-from mcp.gacha.refresh import (
+from .refresh import (
     DEFAULT_TIMES,
     Schedule,
     describe_next,
     format_times,
     parse_times,
 )
-from mcp.gacha.rules import (
+from .rules import (
     PITY_AT,
     RARITIES,
     SR,
@@ -58,7 +58,7 @@ from mcp.gacha.rules import (
     has_high_rarity,
     local_today,
 )
-from mcp.gacha.store import (
+from .store import (
     KIND_AWAKENED,
     KIND_MEMBER,
     KIND_MOMENT,
@@ -69,8 +69,8 @@ from mcp.gacha.store import (
     Owned,
     SoldOut,
 )
-from mcp.gacha.visual import render_card, render_collection, render_help
-from mcp.gacha.writer import (
+from .visual import render_card, render_collection, render_help
+from .writer import (
     build_awaken_prompt,
     build_moment_prompt,
     build_prompt,
@@ -91,7 +91,7 @@ logging.basicConfig(
 log = logging.getLogger("gacha-mcp")
 
 HOST = os.environ.get("GACHA_MCP_HOST", "127.0.0.1")
-PORT = int(os.environ.get("GACHA_MCP_PORT", "8934"))
+PORT = int(os.environ.get("GACHA_MCP_PORT", "8935"))
 TOKEN = os.environ.get("ALBEDO_GACHA_MCP_TOKEN", "").strip()
 
 DATA_DIR = Path(os.environ.get("GACHA_DATA_DIR", "/data/gacha"))
