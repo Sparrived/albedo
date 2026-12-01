@@ -347,16 +347,10 @@ class GachaService:
         if extra:
             marks.extend(extra)
 
-        triggered = False
         for key, desc in marks:
             if self.store.claim_mark(group_id, card.subject_id, key, now_iso):
                 news.facts.append(desc)
-                triggered = True
 
-        if triggered and not self.store.is_quiet(group_id, card.subject_id):
-            ping_key = f"ping:{local_today(_now())}"
-            if self.store.claim_mark(group_id, card.subject_id, ping_key, now_iso):
-                news.mention_qq = bare_qq_uid(card.subject_uid or card.subject_id)
         return news
 
     def _card_summary(self, card: Card, owned: Owned | None = None) -> str:
@@ -474,7 +468,6 @@ class GachaService:
             ("我的卡与隐私", [
                 ("/我的卡", "看画着你的卡与头号收藏家（/我的卡 收藏家）"),
                 ("/我的卡 画我 / 不画我", "授权或撤回觉醒插画按你本人立绘绘制"),
-                ("/我的卡 别叫我 / 叫我", "关闭或恢复被收藏里程碑 @ 提醒"),
                 ("/我的卡 退出 / 加入", "退出并清理自己的卡 / 重新加入图鉴"),
             ]),
         ]
@@ -562,12 +555,8 @@ class GachaService:
         if news.facts:
             lines.append("里程碑喜报：" + "；".join(news.facts))
         lines.append(f"图片路径：{rel}")
-        if news.mention_qq:
-            lines.append(f"建议 @ 被画人 QQ：{news.mention_qq}")
         lines.append(
-            f"请调用 send_message(images=[\"{rel}\"]"
-            + (f", mentions=[\"{news.mention_qq}\"]" if news.mention_qq else "")
-            + ") 把卡面发给群友，并结合卡面内容用你自己的语气自然点评一两句！"
+            f"请调用 send_message(images=[\"{rel}\"]) 把卡面发给群友，并结合卡面内容用你自己的语气自然点评一两句（不要 @ 卡上被画的群友）！"
         )
         return _ok("\n".join(lines))
 
@@ -665,8 +654,6 @@ class GachaService:
         lines = [f"【送卡成功】{speaker} 把 {item.card.label}（{item.card.name}「{item.card.title}」）送给了 {target[1]}！"]
         if news.facts:
             lines.append("里程碑喜报：" + "；".join(news.facts))
-        if news.mention_qq:
-            lines.append(f"建议 @ 被画人 QQ：{news.mention_qq}")
         return _ok("\n".join(lines))
 
     def _act_trade(
@@ -784,12 +771,8 @@ class GachaService:
         if news.facts:
             lines.append("里程碑喜报：" + "；".join(news.facts))
         lines.append(f"图片路径：{rel}")
-        if news.mention_qq:
-            lines.append(f"建议 @ 被画人 QQ：{news.mention_qq}")
         lines.append(
-            f"请调用 send_message(images=[\"{rel}\"]"
-            + (f", mentions=[\"{news.mention_qq}\"]" if news.mention_qq else "")
-            + ") 把升星后的卡发出去！"
+            f"请调用 send_message(images=[\"{rel}\"]) 把升星后的卡发出去（不要 @ 卡上被画的群友）！"
         )
         return _ok("\n".join(lines))
 
