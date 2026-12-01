@@ -41,11 +41,14 @@ RARITY_COLORS = {
 
 @lru_cache(maxsize=32)
 def _font(size: int, bold: bool = False, cute: bool = False) -> ImageFont.FreeTypeFont:
-    local_cute = Path(__file__).resolve().parent / "assets" / "ZCOOLKuaiLe-Regular.ttf"
+    assets_dir = Path(__file__).resolve().parent / "assets"
+    local_cute = assets_dir / "ZCOOLKuaiLe-Regular.ttf"
+    local_wenkai = assets_dir / "LXGWWenKai-Medium.ttf"
     container_cute = Path("/app/sirius_pulse/tools/builtin/_internal/assets/ZCOOLKuaiLe-Regular.ttf")
     windows = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts"
     candidates: list[Path] = [local_cute, container_cute] if cute else []
     candidates += [
+        local_wenkai,
         windows / ("msyhbd.ttc" if bold else "msyh.ttc"),
         Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
         Path("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc"),
@@ -57,7 +60,7 @@ def _font(size: int, bold: bool = False, cute: bool = False) -> ImageFont.FreeTy
     for path in candidates:
         if path.is_file():
             return ImageFont.truetype(str(path), size)
-    raise OSError("缺少中文字体，请安装 Noto Sans CJK 或 WenQuanYi Zen Hei。")
+    raise OSError("缺少中文字体，请安装 LXGW WenKai / Noto Sans CJK / WenQuanYi Zen Hei。")
 
 
 # 不可见的双向控制符/零宽字符：群昵称里带进来时，字体会画成方框或空白。
@@ -70,12 +73,16 @@ def _clean_text(text: object) -> str:
 
 @lru_cache(maxsize=32)
 def _fallback_fonts(size: int) -> tuple[ImageFont.FreeTypeFont, ...]:
-    """Symbol/kaomoji/SMP fallback fonts for characters missing from CJK main fonts."""
+    """Symbol/kaomoji/SMP fallback fonts for characters missing from primary fonts."""
+    assets_dir = Path(__file__).resolve().parent / "assets"
     windows = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts"
     paths = [
+        assets_dir / "LXGWWenKai-Medium.ttf",
+        Path("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc"),
         Path("/usr/share/fonts/truetype/freefont/FreeSans.ttf"),
         Path("/usr/share/fonts/opentype/unifont/unifont.otf"),
         Path("/usr/share/fonts/opentype/unifont/unifont_upper.otf"),
+        windows / "msyh.ttc",
         windows / "seguisym.ttf",
         windows / "arialuni.ttf",
     ]
@@ -174,11 +181,9 @@ class _FallbackDraw:
 def _font_for(
     text: str, size: int, bold: bool = False, cute: bool = False
 ) -> ImageFont.FreeTypeFont:
-    """可爱字体缺字（假名、生僻字）时退回完整中文字体，避免方框。"""
+    """标题/称号优先用站酷快乐体；单个缺字（假名、符号）交由 _FallbackDraw 逐字无缝回退到霞鹜文楷。"""
     if cute:
-        candidate = _font(size, bold=bold, cute=True)
-        if all(_glyph_supported(candidate, ch) for ch in text):
-            return candidate
+        return _font(size, bold=bold, cute=True)
     return _font(size, bold=bold, cute=False)
 
 
@@ -490,7 +495,7 @@ def render_collection(
 
     owner = _clean_text(owner_name)
     persona = _clean_text(persona_name)
-    draw.text((_GAP + 8, 28), f"{owner[:12]}的图鉴", font=_font(36, bold=True), fill=_SILVER)
+    draw.text((_GAP + 8, 28), f"{owner[:12]}的图鉴", font=_font(38, bold=True, cute=True), fill=_SILVER)
     progress = f"已收集 {len(have)}/{len(pool)}"
     draw.text((_GAP + 10, 82), progress, font=_font(22), fill=_GOLD)
     sign = f"—— {persona}画的卡"
@@ -635,7 +640,7 @@ def render_bonds(
 
     owner = _clean_text(owner_name)
     persona = _clean_text(persona_name)
-    draw.text((pad, 28), f"{owner[:12]}的群友羁绊", font=_font(34, bold=True), fill=_SILVER)
+    draw.text((pad, 28), f"{owner[:12]}的群友羁绊", font=_font(36, bold=True, cute=True), fill=_SILVER)
     draw.text(
         (pad, 80),
         f"已点亮 {len(unlocked)}/{max(total_bonds, len(unlocked))} 组",
