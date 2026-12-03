@@ -120,6 +120,7 @@ CARDS_PER_BEAT = max(1, int(os.environ.get("GACHA_CARDS_PER_BEAT", "2")))
 CARDS_PER_DAY = max(0, int(os.environ.get("GACHA_CARDS_PER_DAY", "20")))
 MOMENT_SUPPLY = max(1, int(os.environ.get("GACHA_MOMENT_SUPPLY", "3")))
 ART_PER_DAY = max(0, int(os.environ.get("GACHA_ART_PER_DAY", "3")))
+ART_MAX_ATTEMPTS = max(1, int(os.environ.get("GACHA_ART_MAX_ATTEMPTS", "5")))
 MINT_INTERVAL_SEC = max(60, int(os.environ.get("GACHA_MINT_INTERVAL_SECONDS", "900")))
 ART_INTERVAL_SEC = max(30, int(os.environ.get("GACHA_ART_INTERVAL_SECONDS", "120")))
 
@@ -1255,12 +1256,31 @@ class GachaService:
             )
         log.info("minted UR moment card %s (%s) in group %s", card.label, card.title, group_id)
 
+    def _is_art_job_already_done(self, job: dict[str, Any]) -> bool:
+        group_id = str(job["group_id"])
+        card_id = str(job["card_id"])
+        kind = str(job.get("kind") or "")
+        if kind == KIND_AWAKENED:
+            base = self.store.card(group_id, card_id)
+            if base is None:
+                return True
+            owner_id = str(job["owner_id"])
+            return self.store.awakened_from(group_id, owner_id, base.card_id) is not None
+        if kind == KIND_MOMENT:
+            card = self.store.card(group_id, card_id)
+            return card is None or bool((card.art or "").strip())
+        return False
+
     async def art_beat(self) -> None:
         if not self.amkr.configured or ART_PER_DAY <= 0:
             return
         async with self._art_lock:
             job = self.store.next_art_job()
             if job is None:
+                return
+            if self._is_art_job_already_done(job):
+                log.info("art_beat job %s already fulfilled; marking done", job.get("job_id"))
+                self.store.finish_art_job(job["job_id"], "done")
                 return
             if not self._take_quota("art", ART_PER_DAY):
                 return
@@ -1272,12 +1292,16 @@ class GachaService:
                 else:
                     ok = True
                 if ok:
-                    self.store.finish_art_job(job["job_id"])
+                    self.store.finish_art_job(job["job_id"], "done")
                 else:
-                    self.store.art_job_tried(job["job_id"])
+                    attempts = int(job.get("attempts") or 0) + 1
+                    next_status = "failed" if attempts >= ART_MAX_ATTEMPTS else "pending"
+                    self.store.art_job_tried(job["job_id"], status=next_status)
             except Exception as exc:
                 log.warning("art_beat job %s failed: %s", job.get("job_id"), exc)
-                self.store.art_job_tried(job["job_id"])
+                attempts = int(job.get("attempts") or 0) + 1
+                next_status = "failed" if attempts >= ART_MAX_ATTEMPTS else "pending"
+                self.store.art_job_tried(job["job_id"], status=next_status)
 
     async def _paint_awakened(self, job: dict[str, Any]) -> bool:
         group_id = str(job["group_id"])
@@ -1285,6 +1309,8 @@ class GachaService:
         owner_name = str(job["owner_name"] or owner_id)
         base = self.store.card(group_id, str(job["card_id"]))
         if base is None:
+            return True
+        if self.store.awakened_from(group_id, owner_id, base.card_id) is not None:
             return True
 
         # Any character with a registered portrait in assets/portraits/ is allowed by default,
@@ -1371,7 +1397,7 @@ class GachaService:
     async def _paint_moment(self, job: dict[str, Any]) -> bool:
         group_id = str(job["group_id"])
         card = self.store.card(group_id, str(job["card_id"]))
-        if card is None:
+        if card is None or (card.art or "").strip():
             return True
         scene = parse_scene(
             await self.amkr.chat(
@@ -1556,7 +1582,7 @@ async def handle_mcp(request: Request) -> JSONResponse:
         args = params.get("arguments") or {}
         channel = (request.headers.get("x-albedo-channel") or "").strip()
         actor_id = (request.headers.get("x-albedo-actor-id") or "").strip()
-        actor_name = urllib.parse.unquote((request.headers.get("x-albedo-actor") or "").strip())
+        actor_name = urllib.parse.unquote_plus((request.headers.get("x-albedo-actor") or "").strip())
         is_master = (request.headers.get("x-albedo-master") or "").strip().lower() in ("1", "true", "yes")
         try:
             result = await service.handle_action(
@@ -1730,7 +1756,7 @@ async def handle_slash(request: Request) -> JSONResponse:
 
     channel = (request.headers.get("x-albedo-channel") or "").strip()
     actor_id = (request.headers.get("x-albedo-actor-id") or "").strip()
-    actor_name = urllib.parse.unquote((request.headers.get("x-albedo-actor") or "").strip())
+    actor_name = urllib.parse.unquote_plus((request.headers.get("x-albedo-actor") or "").strip())
     is_master = (request.headers.get("x-albedo-master") or "").strip().lower() in ("1", "true", "yes")
     try:
         res = await service.handle_action(
