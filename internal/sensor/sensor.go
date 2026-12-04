@@ -59,8 +59,10 @@ func (r *Runner) runFeedPoller(ctx context.Context) {
 	}
 	pollOnce := func() {
 		added, errs := FetchAllFeeds(ctx, r.being.Workspace, r.being.Store)
-		if added > 0 || len(errs) > 0 {
-			r.logger.Info("world feed poll finished", "new_items", added, "errors", len(errs))
+		if len(errs) > 0 {
+			r.logger.Warn("world feed poll finished with errors", "new_items", added, "errors", len(errs), "details", strings.Join(errs, "; "))
+		} else if added > 0 {
+			r.logger.Info("world feed poll finished", "new_items", added, "errors", 0)
 		}
 	}
 	pollOnce()

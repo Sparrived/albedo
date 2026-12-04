@@ -196,7 +196,7 @@ func Default() *Config {
 			FeedPollMinutes: 120,
 		},
 		Guard: GuardConfig{
-			MaxToolSteps:                50,
+			MaxToolSteps:                25,
 			MaxDailyWakes:               36,
 			GroupProactivePerHour:       4,
 			GroupProactiveMinGapSeconds: 300,
@@ -231,7 +231,7 @@ func (c *Config) Validate() error {
 		c.Loop.HistoryMessages = 30
 	}
 	if c.Guard.MaxToolSteps <= 0 {
-		c.Guard.MaxToolSteps = 50
+		c.Guard.MaxToolSteps = 25
 	}
 	if c.Guard.BashTimeoutSeconds <= 0 {
 		c.Guard.BashTimeoutSeconds = 60

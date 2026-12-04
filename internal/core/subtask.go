@@ -124,6 +124,9 @@ func (b *Being) RunBackgroundTask(req BackgroundTaskRequest) {
 			runErr = ctx.Err()
 			break
 		}
+		if step > 0 {
+			pruneOldVisionMessages(messages, 2)
+		}
 		res, err := b.LLM.Chat(ctx, llm.ChatRequest{
 			Model:        b.Config.LLM.ChatTask,
 			SystemPrompt: sys.String(),

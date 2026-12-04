@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/xml"
+	"fmt"
 	"html"
 	"io"
 	"net/http"
@@ -78,7 +79,11 @@ func FetchAllFeeds(ctx context.Context, ws *memory.Workspace, store *memory.Stor
 // ParseFeedXML parses both RSS 2.0 (<rss><channel><item>) and Atom (<feed><entry>) XML.
 func ParseFeedXML(source string, raw []byte) ([]memory.FeedItem, error) {
 	trimmed := strings.TrimSpace(string(raw))
-	if strings.Contains(trimmed[:min(len(trimmed), 400)], "<feed") {
+	head := strings.ToLower(trimmed[:min(len(trimmed), 400)])
+	if strings.HasPrefix(head, "<!doctype html") || strings.HasPrefix(head, "<html") {
+		return nil, fmt.Errorf("returned HTML page instead of RSS/Atom XML")
+	}
+	if strings.Contains(head, "<feed") {
 		return parseAtom(source, raw)
 	}
 	items, err := parseRSS(source, raw)

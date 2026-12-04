@@ -198,13 +198,20 @@ func (t *sendMessageTool) Execute(ctx context.Context, tc *core.TurnContext, raw
 		)
 	}
 
-	// Record outgoing message in history.
+	// Record outgoing message in history (preserving image/file paths in MediaJSON so follow-up edits find them immediately).
 	summary := strings.TrimSpace(args.Text)
-	if len(resolvedImages) > 0 {
-		summary += fmt.Sprintf(" [发了 %d 张图]", len(resolvedImages))
+	var sentMedia []core.MediaAttachment
+	for _, p := range resolvedImages {
+		sentMedia = append(sentMedia, core.MediaAttachment{Kind: "image", Path: p})
 	}
-	if len(resolvedFiles) > 0 {
-		summary += fmt.Sprintf(" [发了 %d 个文件]", len(resolvedFiles))
+	for _, p := range resolvedFiles {
+		sentMedia = append(sentMedia, core.MediaAttachment{Kind: "file", Path: p, Name: filepath.Base(p)})
+	}
+	if len(resolvedImages) > 0 && summary == "" {
+		summary = fmt.Sprintf("[发了 %d 张图]", len(resolvedImages))
+	}
+	if len(resolvedFiles) > 0 && summary == "" {
+		summary = fmt.Sprintf("[发了 %d 个文件]", len(resolvedFiles))
 	}
 	// Only note stickers in transcript when sent without text, avoiding self-reinforcing sticker-every-turn bias.
 	if summary == "" && len(args.Stickers) > 0 {
@@ -222,6 +229,7 @@ func (t *sendMessageTool) Execute(ctx context.Context, tc *core.TurnContext, raw
 		ActorName: tc.Being.Config.Name,
 		Kind:      "message",
 		Content:   strings.TrimSpace(summary),
+		MediaJSON: memory.EncodeMedia(sentMedia),
 		Timestamp: now,
 	})
 
@@ -609,9 +617,10 @@ func (t *memoryReadTool) Definition() llm.ToolDefinition {
 		Type: "function",
 		Function: llm.ToolFunction{
 			Name:        "memory_read",
-			Description: "读取你自己的记忆或技能文档（路径须为 MEMORY.md、memory/* 或 skills/*）。",
+			Description: "读取你自己的记忆或技能文档（路径须为 MEMORY.md、memory/* 或 skills/*）。读较长名册（如 acquaintances.md）时可传 query 只检索相关人或关键词，省上下文。",
 			Parameters: schema(map[string]any{
-				"path": map[string]any{"type": "string", "description": "如 MEMORY.md、memory/people/linque.md、memory/ongoing.md、skills/xxx.md"},
+				"path":  map[string]any{"type": "string", "description": "如 MEMORY.md、memory/people/linque.md、memory/people/acquaintances.md、memory/ongoing.md、skills/xxx.md"},
+				"query": map[string]any{"type": "string", "description": "可选：只返回包含该关键词/人名/QQ号的行或段落（不区分大小写）"},
 			}, "path"),
 		},
 	}
@@ -619,7 +628,8 @@ func (t *memoryReadTool) Definition() llm.ToolDefinition {
 
 func (t *memoryReadTool) Execute(_ context.Context, tc *core.TurnContext, raw json.RawMessage) core.ToolResult {
 	var args struct {
-		Path string `json:"path"`
+		Path  string `json:"path"`
+		Query string `json:"query"`
 	}
 	if err := json.Unmarshal(raw, &args); err != nil {
 		return core.ToolResult{Output: err.Error(), IsError: true}
@@ -628,7 +638,20 @@ func (t *memoryReadTool) Execute(_ context.Context, tc *core.TurnContext, raw js
 	if err != nil {
 		return core.ToolResult{Output: err.Error(), IsError: true}
 	}
-	return core.ToolResult{Output: content}
+	q := strings.ToLower(strings.TrimSpace(args.Query))
+	if q == "" {
+		return core.ToolResult{Output: content}
+	}
+	var matched []string
+	for _, line := range strings.Split(content, "\n") {
+		if strings.Contains(strings.ToLower(line), q) {
+			matched = append(matched, line)
+		}
+	}
+	if len(matched) == 0 {
+		return core.ToolResult{Output: fmt.Sprintf("在 %s 中未找到包含 %q 的记录。", args.Path, args.Query)}
+	}
+	return core.ToolResult{Output: strings.Join(matched, "\n")}
 }
 
 type memoryWriteTool struct{}

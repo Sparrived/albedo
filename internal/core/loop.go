@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math/rand"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -248,6 +249,7 @@ func (b *Being) Run(ctx context.Context) error {
 	b.runCtx = ctx
 	b.runCtxMu.Unlock()
 	b.ensureCaptionWorker(ctx)
+	go b.pruneMediaCaches()
 	go b.runWakeTicker(ctx)
 	b.Logger.Info("albedo being started", "name", b.Config.Name, "home", b.Config.HomeDir)
 	var backlog [][]Event
@@ -344,6 +346,7 @@ func coalesceSameChannelMessages(current []Event, backlog [][]Event) ([]Event, [
 
 func (b *Being) runWakeTicker(ctx context.Context) {
 	wanderCooldown := b.nextWanderDuration()
+	lastPrune := time.Now()
 	for {
 		nowUTC := time.Now().UTC()
 		due, err := b.Store.ClaimDueWakes(nowUTC)
@@ -390,6 +393,10 @@ func (b *Being) runWakeTicker(ctx context.Context) {
 		}
 
 		b.maybeTriggerDailyConsolidation(nowUTC)
+		if time.Since(lastPrune) >= 6*time.Hour {
+			lastPrune = time.Now()
+			go b.pruneMediaCaches()
+		}
 
 		wait := 30 * time.Second
 		if len(pending) > 0 {
@@ -594,6 +601,9 @@ func (b *Being) ProcessBatch(ctx context.Context, batch []Event) {
 	longTurnHintSent := false
 
 	for step := 0; step < maxSteps; step++ {
+		if step > 0 {
+			pruneOldVisionMessages(messages, 2)
+		}
 		res, err := b.LLM.Chat(ctx, llm.ChatRequest{
 			Model:        b.Config.LLM.ChatTask,
 			SystemPrompt: systemPrompt,
@@ -1135,6 +1145,20 @@ func prefixAll(prefix string, items []string) []string {
 		out = append(out, prefix+s)
 	}
 	return out
+}
+
+func (b *Being) pruneMediaCaches() {
+	if b.Config == nil {
+		return
+	}
+	const maxMediaCacheBytes = 500 * 1024 * 1024 // 500 MB
+	const maxGeneratedBytes = 500 * 1024 * 1024  // 500 MB
+	if n, freed := memory.PruneDirByAgeAndSize(filepath.Join(b.Config.DataDir, "media_cache"), 7*24*time.Hour, maxMediaCacheBytes); n > 0 {
+		b.Logger.Info("media_cache pruned", "removed", n, "freed_mb", freed/(1024*1024))
+	}
+	if n, freed := memory.PruneDirByAgeAndSize(filepath.Join(b.Config.HomeDir, "generated"), 30*24*time.Hour, maxGeneratedBytes); n > 0 {
+		b.Logger.Info("generated images pruned", "removed", n, "freed_mb", freed/(1024*1024))
+	}
 }
 
 func truncate(s string, maxRunes int) string {
