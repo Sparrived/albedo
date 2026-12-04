@@ -501,3 +501,54 @@ func TestAsyncGenerateImageDirectDeliverAndSpawnTask(t *testing.T) {
 		t.Fatalf("expected jobdone:task-unit-1 event persisted via Run() loop")
 	}
 }
+
+type failingWakeProvider struct {
+	err error
+}
+
+func (p *failingWakeProvider) Chat(_ context.Context, _ llm.ChatRequest) (*llm.ChatResult, error) {
+	return nil, p.err
+}
+
+func (p *failingWakeProvider) GenerateImage(_ context.Context, _ llm.ImageRequest) (*llm.ImageResult, error) {
+	return nil, p.err
+}
+
+func TestWakeDueRetriesBoundedlyOnLLMFailure(t *testing.T) {
+	prov := &failingWakeProvider{err: &llm.Error{Code: "UPSTREAM_ERROR", StatusCode: 503, Message: "auth_unavailable"}}
+	being, _ := newTestBeing(t, prov)
+
+	// 1. Initial wake_due fails -> schedules retry:1:<base>
+	being.ProcessBatch(context.Background(), []core.Event{{
+		ID:        "wake:morning-1",
+		Source:    "wake",
+		Channel:   "internal",
+		Actor:     core.Actor{ID: "self", Name: "月白"},
+		Kind:      "wake_due",
+		Content:   "08:30 晨间自唤醒：提醒临雀带伞",
+		Timestamp: time.Now().UTC(),
+	}})
+	pending, err := being.Store.ListPendingWakes()
+	if err != nil || len(pending) != 1 || pending[0].ID != "retry:1:morning-1" {
+		t.Fatalf("expected retry:1:morning-1 scheduled, got %+v err=%v", pending, err)
+	}
+	if pending[0].Note != "08:30 晨间自唤醒：提醒临雀带伞" {
+		t.Fatalf("expected original note preserved, got %q", pending[0].Note)
+	}
+
+	// 2. Retry #3 fails -> reached max retries (3), must NOT schedule retry:4
+	_, _ = being.Store.CancelWake("retry:1:morning-1")
+	being.ProcessBatch(context.Background(), []core.Event{{
+		ID:        "wake:retry:3:morning-1",
+		Source:    "wake",
+		Channel:   "internal",
+		Actor:     core.Actor{ID: "self", Name: "月白"},
+		Kind:      "wake_due",
+		Content:   "08:30 晨间自唤醒：提醒临雀带伞",
+		Timestamp: time.Now().UTC(),
+	}})
+	pending2, err := being.Store.ListPendingWakes()
+	if err != nil || len(pending2) != 0 {
+		t.Fatalf("expected no further retries after attempt 3, got %+v err=%v", pending2, err)
+	}
+}

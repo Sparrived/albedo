@@ -376,9 +376,9 @@ func (b *Being) runWakeTicker(ctx context.Context) {
 				unread, _ := b.Store.CountUnreadFeed()
 				note := "有一阵子没自己动静了，现在是你自己的自由时间。"
 				if unread > 0 {
-					note += fmt.Sprintf("桌上攒了 %d 条新订阅动态，想翻翻订阅、拿起专属手机随便逛逛、上网搜点好玩的、折腾家目录、偶尔找宿主机邻居小墨串个门，或者干脆歇着，全随你心情；真遇到有意思的再分享，不用为了汇报硬发消息。", unread)
+					note += fmt.Sprintf("桌上攒了 %d 条新订阅动态，想翻翻订阅、拿起专属手机随便逛逛、上网搜点好玩的、折腾家目录、找宿主机邻居小墨串个门，或者想到什么有趣的事顺手发给临雀或群里聊两句，全随你心情！", unread)
 				} else {
-					note += "想拿起专属手机随便逛逛、上网搜点好玩的、折腾家目录、偶尔找宿主机邻居小墨串个门，或者干脆歇着，全随你心情；真遇到有意思的再分享，不用为了汇报硬发消息。"
+					note += "想拿起专属手机随便逛逛、上网搜点好玩的、折腾家目录、找宿主机邻居小墨串个门，或者想到什么有趣的事顺手发给临雀或群里聊两句，全随你心情！"
 				}
 				b.Submit(Event{
 					ID:        fmt.Sprintf("wander:%d", nowUTC.Unix()),
@@ -612,6 +612,9 @@ func (b *Being) ProcessBatch(ctx context.Context, batch []Event) {
 		})
 		if err != nil {
 			b.Logger.Error("llm chat failed", "step", step, "channel", primary.Channel, "err", err)
+			if primary.Kind == "wake_due" && tc.SentCount == 0 && !containsTool(calledTools, "schedule_wake") {
+				b.maybeRetryFailedWake(primary, err)
+			}
 			return
 		}
 		totalTokens += res.Usage.TotalTokens
@@ -1159,6 +1162,73 @@ func (b *Being) pruneMediaCaches() {
 	if n, freed := memory.PruneDirByAgeAndSize(filepath.Join(b.Config.HomeDir, "generated"), 30*24*time.Hour, maxGeneratedBytes); n > 0 {
 		b.Logger.Info("generated images pruned", "removed", n, "freed_mb", freed/(1024*1024))
 	}
+}
+
+const maxWakeRetries = 3
+
+func parseWakeRetryID(eventID string) (attempt int, baseID string) {
+	id := strings.TrimPrefix(strings.TrimSpace(eventID), "wake:")
+	if strings.HasPrefix(id, "retry:") {
+		rest := strings.TrimPrefix(id, "retry:")
+		if idx := strings.IndexByte(rest, ':'); idx > 0 {
+			var n int
+			if _, err := fmt.Sscanf(rest[:idx], "%d", &n); err == nil && n > 0 {
+				return n, rest[idx+1:]
+			}
+		}
+	}
+	if id == "" {
+		id = fmt.Sprintf("w-%d", time.Now().UnixNano())
+	}
+	return 0, id
+}
+
+func (b *Being) maybeRetryFailedWake(ev Event, cause error) {
+	if b.Store == nil {
+		return
+	}
+	attempt, baseID := parseWakeRetryID(ev.ID)
+	if attempt >= maxWakeRetries {
+		b.Logger.Warn("wake_due retry limit reached, giving up", "id", ev.ID, "attempts", attempt, "err", cause)
+		return
+	}
+	nextAttempt := attempt + 1
+	delay := time.Duration(nextAttempt*5) * time.Minute
+	now := time.Now().UTC()
+	dueAt := now.Add(delay)
+	retryID := fmt.Sprintf("retry:%d:%s", nextAttempt, baseID)
+	ch := ev.Channel
+	if ch == "" {
+		ch = "internal"
+	}
+	if err := b.Store.ScheduleWake(memory.Wake{
+		ID:        retryID,
+		DueAt:     dueAt,
+		Channel:   ch,
+		Note:      ev.Content,
+		CreatedAt: now,
+	}); err != nil {
+		b.Logger.Warn("failed to schedule wake_due retry", "id", retryID, "err", err)
+		return
+	}
+	b.NotifyWake()
+	b.Logger.Warn(
+		"wake_due failed, scheduled bounded retry",
+		"retry_id", retryID,
+		"attempt", nextAttempt,
+		"max_retries", maxWakeRetries,
+		"due_at", dueAt.Format(time.RFC3339),
+		"err", cause,
+	)
+}
+
+func containsTool(tools []string, name string) bool {
+	for _, t := range tools {
+		if t == name {
+			return true
+		}
+	}
+	return false
 }
 
 func truncate(s string, maxRunes int) string {
