@@ -236,8 +236,9 @@ func TestStickerCaptionCacheAndUnaddressedFollowUpCap(t *testing.T) {
 		Media:     []core.MediaAttachment{{Kind: "sticker", Path: stickerPath}},
 		Timestamp: time.Now().UTC(),
 	}})
+	being.WaitStickerCaptions()
 	if len(ch.sent) != 0 || prov.calls != 1 {
-		t.Fatalf("expected 0 replies and 1 caption LLM call for first sticker, got sent=%d calls=%d", len(ch.sent), prov.calls)
+		t.Fatalf("expected 0 replies and 1 async caption LLM call for first sticker, got sent=%d calls=%d", len(ch.sent), prov.calls)
 	}
 	// Same sticker sent again -> cache hit, 0 LLM calls, still 0 replies!
 	being.ProcessBatch(context.Background(), []core.Event{{
@@ -247,6 +248,7 @@ func TestStickerCaptionCacheAndUnaddressedFollowUpCap(t *testing.T) {
 		Media:     []core.MediaAttachment{{Kind: "sticker", Path: stickerPath}},
 		Timestamp: time.Now().UTC(),
 	}})
+	being.WaitStickerCaptions()
 	if len(ch.sent) != 0 || prov.calls != 1 {
 		t.Fatalf("expected cache hit (still 1 LLM call) and 0 replies, got sent=%d calls=%d", len(ch.sent), prov.calls)
 	}
@@ -336,5 +338,166 @@ func TestStickerCaptionCacheAndUnaddressedFollowUpCap(t *testing.T) {
 	}})
 	if len(ch3.sent) != 2 || prov3.calls != 2 {
 		t.Fatalf("expected master follow-up to wake Yuebai seamlessly, got sent=%d calls=%d", len(ch3.sent), prov3.calls)
+	}
+}
+
+type unboundCaptionProvider struct {
+	mu     sync.Mutex
+	models []string
+}
+
+func (p *unboundCaptionProvider) Chat(_ context.Context, req llm.ChatRequest) (*llm.ChatResult, error) {
+	p.mu.Lock()
+	p.models = append(p.models, req.Model)
+	p.mu.Unlock()
+	return nil, &llm.Error{Code: "UPSTREAM_ERROR", StatusCode: 400, Message: "task image_caption is not configured"}
+}
+
+func (p *unboundCaptionProvider) GenerateImage(_ context.Context, _ llm.ImageRequest) (*llm.ImageResult, error) {
+	return &llm.ImageResult{Bytes: []byte("\x89PNG\r\n\x1a\nfake"), MimeType: "image/png"}, nil
+}
+
+func TestAsyncStickerCaptionUnboundPausesWithoutChatFallback(t *testing.T) {
+	prov := &unboundCaptionProvider{}
+	being, _ := newTestBeing(t, prov)
+	being.Config.LLM.ChatTask = "response_generate"
+	being.Config.LLM.CaptionTask = "image_caption"
+
+	st1 := filepath.Join(being.Config.DataDir, "media_cache", "u1.png")
+	st2 := filepath.Join(being.Config.DataDir, "media_cache", "u2.png")
+	_ = os.WriteFile(st1, []byte("sticker-unbound-1"), 0o644)
+	_ = os.WriteFile(st2, []byte("sticker-unbound-2"), 0o644)
+
+	being.ProcessBatch(context.Background(), []core.Event{{
+		ID: "ub1", Source: "qq", Channel: "qq:group:888",
+		Actor: core.Actor{ID: "20002", Name: "群友"}, Kind: "message",
+		Media: []core.MediaAttachment{{Kind: "sticker", Path: st1}}, Timestamp: time.Now().UTC(),
+	}})
+	being.WaitStickerCaptions()
+
+	being.ProcessBatch(context.Background(), []core.Event{{
+		ID: "ub2", Source: "qq", Channel: "qq:group:888",
+		Actor: core.Actor{ID: "20002", Name: "群友"}, Kind: "message",
+		Media: []core.MediaAttachment{{Kind: "sticker", Path: st2}}, Timestamp: time.Now().UTC(),
+	}})
+	being.WaitStickerCaptions()
+
+	prov.mu.Lock()
+	got := append([]string(nil), prov.models...)
+	prov.mu.Unlock()
+	if len(got) != 1 || got[0] != "image_caption" {
+		t.Fatalf("expected exactly 1 probe to image_caption with no chat_task fallback and 30m pause, got %v", got)
+	}
+}
+
+type asyncImgAndTaskProvider struct {
+	mu       sync.Mutex
+	chatSeq  int
+	imgCalls int
+}
+
+func (p *asyncImgAndTaskProvider) Chat(_ context.Context, req llm.ChatRequest) (*llm.ChatResult, error) {
+	p.mu.Lock()
+	p.chatSeq++
+	n := p.chatSeq
+	p.mu.Unlock()
+
+	if n == 1 {
+		// Main turn: call generate_image(async=true, caption="画好啦喵") directly
+		b, _ := json.Marshal(map[string]any{
+			"prompt":  "cute catgirl knight",
+			"async":   true,
+			"caption": "画好啦喵！",
+		})
+		return &llm.ChatResult{
+			ToolCalls: []llm.ToolCall{{ID: "g1", Name: "generate_image", Arguments: string(b)}},
+		}, nil
+	}
+	return &llm.ChatResult{Content: "整理完毕：找到4张参考图保存在 ~/downloads/"}, nil
+}
+
+func (p *asyncImgAndTaskProvider) GenerateImage(_ context.Context, _ llm.ImageRequest) (*llm.ImageResult, error) {
+	p.mu.Lock()
+	p.imgCalls++
+	p.mu.Unlock()
+	time.Sleep(40 * time.Millisecond)
+	return &llm.ImageResult{Bytes: []byte("\x89PNG\r\n\x1a\nimg"), MimeType: "image/png"}, nil
+}
+
+func TestAsyncGenerateImageDirectDeliverAndSpawnTask(t *testing.T) {
+	prov := &asyncImgAndTaskProvider{}
+	being, ch := newTestBeing(t, prov)
+
+	// 1. Async generate_image with caption: ProcessBatch returns immediately without waiting for image gen,
+	// and background worker delivers image directly with 0 post-image LLM calls!
+	start := time.Now()
+	being.ProcessBatch(context.Background(), []core.Event{{
+		ID: "ig1", Source: "qq", Channel: "qq:group:999",
+		Actor: core.Actor{ID: "10001", Name: "临雀", IsMaster: true},
+		Kind: "message", Content: "月白画张骑士图", AddressedToSelf: true, Timestamp: time.Now().UTC(),
+	}})
+	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+		t.Fatalf("expected async generate_image turn to return immediately, took %v", elapsed)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		ch.mu.Lock()
+		n := len(ch.sent)
+		ch.mu.Unlock()
+		if n >= 1 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	ch.mu.Lock()
+	if len(ch.sent) != 1 || ch.sent[0].Text != "画好啦喵！" || len(ch.sent[0].ImagePaths) != 1 {
+		ch.mu.Unlock()
+		t.Fatalf("expected direct async image delivery, got %+v", ch.sent)
+	}
+	prov.mu.Lock()
+	chatCalls := prov.chatSeq
+	imgCalls := prov.imgCalls
+	prov.mu.Unlock()
+	if chatCalls != 1 || imgCalls != 1 {
+		t.Fatalf("expected 1 chat call (0 post-image LLM round-trip) and 1 image call, got chat=%d img=%d", chatCalls, imgCalls)
+	}
+
+	ch.mu.Unlock()
+
+	// 2. Background spawn_task executes off-loop and submits job_done back to the channel
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = being.Run(ctx) }()
+
+	if !being.AcquireBackgroundSlot() {
+		t.Fatal("expected free background slot")
+	}
+	being.RunBackgroundTask(core.BackgroundTaskRequest{
+		TaskID:          "task-unit-1",
+		Goal:            "搜集资料并总结",
+		TargetChannel:   "qq:group:999",
+		TriggerActor:    "临雀",
+		TriggerActorID:  "10001",
+		TriggerIsMaster: true,
+		DirectTrigger:   true,
+		MaxSteps:        4,
+	})
+	deadline2 := time.Now().Add(2 * time.Second)
+	var foundJobDone bool
+	for time.Now().Before(deadline2) {
+		evs, _ := being.Store.RecentChannelEvents("qq:group:999", 10)
+		for _, e := range evs {
+			if e.ID == "jobdone:task-unit-1" && e.Kind == "job_done" {
+				foundJobDone = true
+				break
+			}
+		}
+		if foundJobDone {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !foundJobDone {
+		t.Fatalf("expected jobdone:task-unit-1 event persisted via Run() loop")
 	}
 }

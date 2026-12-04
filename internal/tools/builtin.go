@@ -23,6 +23,7 @@ func RegisterBuiltin(b *core.Being) {
 	b.Tools.Register(&sendMessageTool{})
 	b.Tools.Register(&bashTool{})
 	b.Tools.Register(&backgroundExecTool{})
+	b.Tools.Register(&spawnTaskTool{})
 	b.Tools.Register(&fileReadTool{})
 	b.Tools.Register(&fileWriteTool{})
 	b.Tools.Register(&fileListTool{})
@@ -372,6 +373,58 @@ func (t *backgroundExecTool) Execute(_ context.Context, tc *core.TurnContext, ra
 	}()
 
 	return core.ToolResult{Output: fmt.Sprintf("已提交后台任务 %s，完成后会自动唤醒你。", jobID)}
+}
+
+type spawnTaskTool struct{}
+
+func (t *spawnTaskTool) Definition() llm.ToolDefinition {
+	return llm.ToolDefinition{
+		Type: "function",
+		Function: llm.ToolFunction{
+			Name:        "spawn_task",
+			Description: "派出一个后台异步任务分身去执行耗时较长的多步任务（如深度上网搜图/查资料、翻多个网页、查论文、看手机、批量处理文件等），立刻释放聊天主循环让你能正常陪群里聊天。任务完成后会自动把结果与保存的文件路径带回当前频道。",
+			Parameters: schema(map[string]any{
+				"goal":      map[string]any{"type": "string", "description": "明确的任务目标（要查什么、找什么、做到什么程度、结果存哪里）"},
+				"context":   map[string]any{"type": "string", "description": "可选：必要的对话背景、群友要求或本地参考文件路径"},
+				"max_steps": map[string]any{"type": "integer", "description": "可选：后台分身最大工具步数（默认 18，最大 25）"},
+			}, "goal"),
+		},
+	}
+}
+
+func (t *spawnTaskTool) Execute(_ context.Context, tc *core.TurnContext, raw json.RawMessage) core.ToolResult {
+	var args struct {
+		Goal     string `json:"goal"`
+		Context  string `json:"context"`
+		MaxSteps int    `json:"max_steps"`
+	}
+	if err := json.Unmarshal(raw, &args); err != nil || strings.TrimSpace(args.Goal) == "" {
+		return core.ToolResult{Output: "goal 不能为空", IsError: true}
+	}
+	if !tc.Being.AcquireBackgroundSlot() {
+		return core.ToolResult{Output: "后台并发任务已满，请等现有后台任务完成后再派新任务", IsError: true}
+	}
+	taskID := fmt.Sprintf("task-%d", time.Now().UnixNano())
+	targetCh := tc.TriggerChannel
+	if targetCh == "" {
+		targetCh = "internal"
+	}
+	req := core.BackgroundTaskRequest{
+		TaskID:          taskID,
+		Goal:            strings.TrimSpace(args.Goal),
+		Context:         strings.TrimSpace(args.Context),
+		TargetChannel:   targetCh,
+		TriggerActor:    tc.TriggerActor,
+		TriggerActorID:  tc.TriggerActorID,
+		TriggerIsMaster: tc.TriggerIsMaster,
+		DirectTrigger:   tc.DirectTrigger,
+		MaxSteps:        args.MaxSteps,
+	}
+	go tc.Being.RunBackgroundTask(req)
+	return core.ToolResult{
+		Output:  fmt.Sprintf("已派后台分身执行任务 %s，主循环已释放，完成后会自动把结果带回 %s。", taskID, targetCh),
+		EndTurn: tc.SentCount > 0,
+	}
 }
 
 func runShellCommand(ctx context.Context, homeDir, command string) (string, int, error) {

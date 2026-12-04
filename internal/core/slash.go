@@ -83,6 +83,17 @@ func (b *Being) matchSlashRoute(content string) (slashRoute, bool) {
 	return slashRoute{}, false
 }
 
+// handleSlashAsync executes a matched slash command outside the single-writer main loop
+// so /抽卡 /图鉴 etc. stay instant even while the Being is busy with a multi-step turn.
+func (b *Being) handleSlashAsync(ev Event) {
+	b.persistEvents([]Event{ev})
+	if b.tryHandleSlash(b.baseContext(), ev) {
+		return
+	}
+	// Sidecar declined or failed transiently: fall back to the normal batch queue.
+	b.enqueueBatch([]Event{ev})
+}
+
 func (b *Being) tryHandleSlash(ctx context.Context, ev Event) bool {
 	rt, ok := b.matchSlashRoute(ev.Content)
 	if !ok {

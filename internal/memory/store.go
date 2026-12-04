@@ -172,6 +172,40 @@ func (s *Store) AppendEvent(e HistoryEntry) error {
 	return err
 }
 
+// UpdateEventStickerCaption backfills the caption of a persisted sticker attachment once
+// the background vision worker finishes describing it.
+func (s *Store) UpdateEventStickerCaption(eventID, stickerPath, caption string) error {
+	if s == nil || s.db == nil || strings.TrimSpace(eventID) == "" || strings.TrimSpace(caption) == "" {
+		return nil
+	}
+	var raw string
+	if err := s.db.QueryRow(`SELECT media_json FROM events WHERE id = ?`, eventID).Scan(&raw); err != nil {
+		return err
+	}
+	var items []map[string]any
+	if err := json.Unmarshal([]byte(raw), &items); err != nil || len(items) == 0 {
+		return nil
+	}
+	changed := false
+	for i := range items {
+		k, _ := items[i]["kind"].(string)
+		p, _ := items[i]["path"].(string)
+		if k == "sticker" && p == stickerPath {
+			items[i]["caption"] = caption
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	updated, err := json.Marshal(items)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`UPDATE events SET media_json = ? WHERE id = ?`, string(updated), eventID)
+	return err
+}
+
 // RecentChannelEvents returns the latest N events in chronological order for one channel.
 func (s *Store) RecentChannelEvents(channel string, limit int) ([]HistoryEntry, error) {
 	if limit <= 0 {

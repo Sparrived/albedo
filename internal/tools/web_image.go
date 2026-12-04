@@ -12,8 +12,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Sparrived/albedo/internal/channel"
 	"github.com/Sparrived/albedo/internal/core"
 	"github.com/Sparrived/albedo/internal/llm"
+	"github.com/Sparrived/albedo/internal/memory"
 )
 
 // ---------------------------------------------------------------------------
@@ -174,11 +176,14 @@ func (t *generateImageTool) Definition() llm.ToolDefinition {
 		Type: "function",
 		Function: llm.ToolFunction{
 			Name:        "generate_image",
-			Description: "调用生图模型画一张图（可自动按人物名附带立绘参考图以保持外貌一致，也可手传参考图），保存到 ~/generated/ 并返回路径。",
+			Description: "调用生图模型画一张图（可自动按人物名附带立绘参考图以保持外貌一致，也可手传参考图），保存到 ~/generated/。支持 async=true 在后台异步画图（不阻塞群聊），若同时提供 caption 可画完直发省去额外等待。",
 			Parameters: schema(map[string]any{
 				"prompt":           map[string]any{"type": "string", "description": "生图描述词"},
 				"characters":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：画中出现的人物名列表（如 [\"月白\"] 或 [\"月白\", \"临雀\"]），会自动附带立绘库里对应的参考图保持画风与长相一致"},
 				"reference_images": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：额外参考图本地路径列表"},
+				"async":            map[string]any{"type": "boolean", "description": "推荐设为 true：在后台异步生图并立刻释放聊天主循环，画图期间可继续正常陪群友聊天"},
+				"deliver_to":       map[string]any{"type": "string", "description": "可选：画完后直接发送到的目标通道（如 qq:group:xxx；留空则默认当前触发频道）"},
+				"caption":          map[string]any{"type": "string", "description": "可选：画完后随图一起发出的配文。填写后将直接发图，省掉画完再回头思考发图的一轮耗时"},
 			}, "prompt"),
 		},
 	}
@@ -189,6 +194,9 @@ func (t *generateImageTool) Execute(ctx context.Context, tc *core.TurnContext, r
 		Prompt          string   `json:"prompt"`
 		Characters      []string `json:"characters"`
 		ReferenceImages []string `json:"reference_images"`
+		Async           bool     `json:"async"`
+		DeliverTo       string   `json:"deliver_to"`
+		Caption         string   `json:"caption"`
 	}
 	if err := json.Unmarshal(raw, &args); err != nil || strings.TrimSpace(args.Prompt) == "" {
 		return core.ToolResult{Output: "prompt 不能为空", IsError: true}
@@ -241,13 +249,107 @@ func (t *generateImageTool) Execute(ctx context.Context, tc *core.TurnContext, r
 	if task == "" {
 		task = "image_generate"
 	}
-	res, err := tc.Being.LLM.GenerateImage(ctx, llm.ImageRequest{
+	deliverTo := strings.TrimSpace(args.DeliverTo)
+	if deliverTo == "" && strings.TrimSpace(args.Caption) != "" {
+		deliverTo = tc.TriggerChannel
+	}
+	caption := strings.TrimSpace(args.Caption)
+
+	// Async background image generation: immediately releases the single-writer chat loop!
+	if args.Async {
+		if !tc.Being.AcquireBackgroundSlot() {
+			return core.ToolResult{Output: "后台并发任务已满，请稍后再试或先同步生成", IsError: true}
+		}
+		being := tc.Being
+		targetCh := deliverTo
+		if targetCh == "" {
+			targetCh = tc.TriggerChannel
+		}
+		if targetCh == "" {
+			targetCh = "internal"
+		}
+		directTrigger := tc.DirectTrigger
+		triggerActor := tc.TriggerActor
+		botOnlyTurn := tc.BotOnlyTurn
+		addressedTurn := tc.AddressedTurn
+		partnerTurn := tc.PartnerTurn
+		triggerActors := append([]string(nil), tc.TriggerActors...)
+		promptText := args.Prompt
+		jobID := fmt.Sprintf("imgjob-%d", time.Now().UnixNano())
+
+		go func() {
+			defer being.ReleaseBackgroundSlot()
+			runCtx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+			defer cancel()
+			outPath, note, err := runGenerateAndSave(runCtx, being, task, promptText, refs, matchedChars)
+			if err != nil {
+				being.Submit(core.Event{
+					ID:        "jobdone:" + jobID,
+					Source:    "job",
+					Channel:   targetCh,
+					Actor:     core.Actor{ID: "system", Name: "generate_image"},
+					Kind:      "job_done",
+					Content:   fmt.Sprintf("后台生图失败：%v\n原提示词：%s\n请顺口告诉 %s 这次画图失败了或换个思路重试。", err, promptText, triggerActor),
+					Timestamp: time.Now().UTC(),
+				})
+				return
+			}
+			if caption != "" && targetCh != "" && targetCh != "internal" {
+				if derr := deliverGeneratedImage(runCtx, being, targetCh, directTrigger, botOnlyTurn, addressedTurn, partnerTurn, triggerActors, outPath, caption); derr == nil {
+					being.Logger.Info("async generated image delivered directly", "channel", targetCh, "path", outPath)
+					return
+				}
+			}
+			being.Submit(core.Event{
+				ID:        "jobdone:" + jobID,
+				Source:    "job",
+				Channel:   targetCh,
+				Actor:     core.Actor{ID: "system", Name: "generate_image"},
+				Kind:      "job_done",
+				Content:   fmt.Sprintf("后台画好图啦！%s\n请用 send_message(channel=%q, images=[%q], text=...) 发到频道里给 %s 看！", note, targetCh, outPath, triggerActor),
+				Timestamp: time.Now().UTC(),
+			})
+		}()
+
+		msg := fmt.Sprintf("已转入后台异步生图（%s），画图期间主聊天循环已释放，可以继续陪群里聊天。", jobID)
+		if caption != "" && targetCh != "" && targetCh != "internal" {
+			msg += "画完后会自动配文直发，无需额外等待。"
+		} else {
+			msg += "画完后会自动通知你把图发出去。"
+		}
+		return core.ToolResult{
+			Output:  msg,
+			EndTurn: tc.SentCount > 0 || caption != "",
+		}
+	}
+
+	outPath, note, err := runGenerateAndSave(ctx, tc.Being, task, args.Prompt, refs, matchedChars)
+	if err != nil {
+		return core.ToolResult{Output: "生图失败: " + err.Error(), IsError: true}
+	}
+	if caption != "" && deliverTo != "" && deliverTo != "internal" {
+		if derr := deliverGeneratedImage(ctx, tc.Being, deliverTo, tc.DirectTrigger, tc.BotOnlyTurn, tc.AddressedTurn, tc.PartnerTurn, tc.TriggerActors, outPath, caption); derr == nil {
+			tc.SentCount++
+			return core.ToolResult{
+				Output:  note + "，已直接发送到 " + deliverTo,
+				EndTurn: true,
+			}
+		}
+	}
+	return core.ToolResult{
+		Output:     note,
+		ImagePaths: []string{outPath},
+	}
+}
+
+func runGenerateAndSave(ctx context.Context, being *core.Being, task, prompt string, refs, matchedChars []string) (string, string, error) {
+	res, err := being.LLM.GenerateImage(ctx, llm.ImageRequest{
 		Model:          task,
-		Prompt:         args.Prompt,
+		Prompt:         prompt,
 		ReferencePaths: refs,
 	})
 	if err != nil {
-		return core.ToolResult{Output: "生图失败: " + err.Error(), IsError: true}
+		return "", "", err
 	}
 	ext := ".png"
 	switch res.MimeType {
@@ -258,21 +360,63 @@ func (t *generateImageTool) Execute(ctx context.Context, tc *core.TurnContext, r
 	case "image/gif":
 		ext = ".gif"
 	}
-	outDir := filepath.Join(tc.Being.Config.HomeDir, "generated")
+	outDir := filepath.Join(being.Config.HomeDir, "generated")
 	_ = os.MkdirAll(outDir, 0o755)
-	filename := fmt.Sprintf("img_%s%s", time.Now().Format("20060102_150405"), ext)
+	filename := fmt.Sprintf("img_%s_%03d%s", time.Now().Format("20060102_150405"), time.Now().Nanosecond()/1e6, ext)
 	outPath := filepath.Join(outDir, filename)
 	if err := os.WriteFile(outPath, res.Bytes, 0o644); err != nil {
-		return core.ToolResult{Output: "保存图片失败: " + err.Error(), IsError: true}
+		return "", "", fmt.Errorf("保存图片失败: %w", err)
 	}
 	note := fmt.Sprintf("已生成并保存到 ~/generated/%s（路径：%s）", filename, outPath)
 	if len(matchedChars) > 0 {
 		note += fmt.Sprintf("，已自动参考人物立绘：%s（共 %d 张）", strings.Join(matchedChars, "、"), len(refs))
 	}
-	return core.ToolResult{
-		Output:     note,
-		ImagePaths: []string{outPath},
+	return outPath, note, nil
+}
+
+func deliverGeneratedImage(
+	ctx context.Context,
+	being *core.Being,
+	target string,
+	directTrigger, botOnlyTurn, addressedTurn, partnerTurn bool,
+	triggerActors []string,
+	outPath, caption string,
+) error {
+	ch, ok := being.ChannelFor(target)
+	if !ok {
+		return fmt.Errorf("unknown channel %s", target)
 	}
+	now := time.Now().UTC()
+	if allowed, reason := being.Guard.AllowSend(target, directTrigger, now); !allowed {
+		return fmt.Errorf("guard denied: %s", reason)
+	}
+	if _, err := ch.Send(ctx, channel.OutgoingMessage{
+		Channel:    target,
+		Text:       caption,
+		ImagePaths: []string{outPath},
+	}); err != nil {
+		return err
+	}
+	if strings.Contains(target, ":group:") {
+		if !directTrigger {
+			being.Guard.RecordProactiveGroupSend(target, now)
+		}
+		being.Guard.MarkSpoke(target, botOnlyTurn, addressedTurn, partnerTurn, triggerActors, now)
+	}
+	summary := strings.TrimSpace(caption) + " [发了 1 张图]"
+	_ = being.Store.AppendEvent(memory.HistoryEntry{
+		ID:        fmt.Sprintf("out-%d", time.Now().UnixNano()),
+		Source:    ch.Name(),
+		Channel:   target,
+		Role:      "assistant",
+		ActorID:   "self",
+		ActorName: being.Config.Name,
+		Kind:      "message",
+		Content:   strings.TrimSpace(summary),
+		MediaJSON: memory.EncodeMedia([]core.MediaAttachment{{Kind: "image", Path: outPath}}),
+		Timestamp: now,
+	})
+	return nil
 }
 
 // ---------------------------------------------------------------------------

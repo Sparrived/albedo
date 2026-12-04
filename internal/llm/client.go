@@ -198,6 +198,10 @@ func inlineLocalImages(m Message) (Message, error) {
 			if u != "" && !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") && !strings.HasPrefix(u, "data:") {
 				dataURL, err := fileToDataURL(u)
 				if err != nil {
+					if os.IsNotExist(err) {
+						copied[i] = ContentPart{Type: "text", Text: fmt.Sprintf("（原图片文件已不存在：%s）", filepath.Base(u))}
+						continue
+					}
 					return m, fmt.Errorf("inline image %s: %w", u, err)
 				}
 				copied[i].ImageURL = &ImageURL{URL: dataURL}
@@ -261,11 +265,10 @@ func detectAudioFormat(data []byte, path string) string {
 }
 
 func fileToDataURL(path string) (string, error) {
-	data, err := os.ReadFile(path)
+	data, mime, err := CompressImageForAPI(path, 1280, 512*1024, 85)
 	if err != nil {
 		return "", err
 	}
-	mime := detectImageMIME(data, path)
 	return "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(data), nil
 }
 
@@ -407,13 +410,16 @@ func buildEditMultipart(req ImageRequest) (*bytes.Buffer, string, error) {
 	_ = w.WriteField("model", req.Model)
 	_ = w.WriteField("prompt", req.Prompt)
 	for _, p := range req.ReferencePaths {
-		data, err := os.ReadFile(p)
+		data, mime, err := CompressImageForAPI(p, 1280, 512*1024, 88)
 		if err != nil {
 			return nil, "", fmt.Errorf("read reference image %s: %w", p, err)
 		}
-		mime := detectImageMIME(data, p)
+		filename := filepath.Base(p)
+		if mime == "image/jpeg" {
+			filename = strings.TrimSuffix(filename, filepath.Ext(filename)) + ".jpg"
+		}
 		hdr := make(textproto.MIMEHeader)
-		hdr.Set("Content-Disposition", fmt.Sprintf("form-data; name=%q; filename=%q", "image", filepath.Base(p)))
+		hdr.Set("Content-Disposition", fmt.Sprintf("form-data; name=%q; filename=%q", "image", filename))
 		hdr.Set("Content-Type", mime)
 		part, err := w.CreatePart(hdr)
 		if err != nil {
@@ -432,10 +438,11 @@ func buildEditMultipart(req ImageRequest) (*bytes.Buffer, string, error) {
 func buildEditJSON(req ImageRequest) ([]byte, error) {
 	images := make([]map[string]string, 0, len(req.ReferencePaths))
 	for _, p := range req.ReferencePaths {
-		durl, err := fileToDataURL(p)
+		data, mime, err := CompressImageForAPI(p, 1280, 512*1024, 88)
 		if err != nil {
 			return nil, err
 		}
+		durl := "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(data)
 		images = append(images, map[string]string{"image_url": durl})
 	}
 	return json.Marshal(map[string]any{

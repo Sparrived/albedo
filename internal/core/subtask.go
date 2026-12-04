@@ -1,0 +1,250 @@
+package core
+
+import (
+	"context"
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/Sparrived/albedo/internal/llm"
+	"github.com/Sparrived/albedo/internal/memory"
+)
+
+// BackgroundTaskRequest describes an isolated async ReAct worker task that runs
+// concurrently off the main single-writer chat loop so long research/browsing/drawing
+// tasks never block group conversations.
+type BackgroundTaskRequest struct {
+	TaskID          string
+	Goal            string
+	Context         string
+	TargetChannel   string
+	TriggerActor    string
+	TriggerActorID  string
+	TriggerIsMaster bool
+	DirectTrigger   bool
+	MaxSteps        int
+	Timeout         time.Duration
+}
+
+// RunBackgroundTask executes an async sub-agent ReAct loop and submits a job_done
+// event back to the Being when finished. Caller must reserve a slot with
+// AcquireBackgroundSlot() prior to invoking RunBackgroundTask.
+func (b *Being) RunBackgroundTask(req BackgroundTaskRequest) {
+	defer b.ReleaseBackgroundSlot()
+
+	maxSteps := req.MaxSteps
+	if maxSteps <= 0 {
+		maxSteps = 18
+	}
+	if maxSteps > 25 {
+		maxSteps = 25
+	}
+	timeout := req.Timeout
+	if timeout <= 0 {
+		timeout = 6 * time.Minute
+	}
+	targetCh := strings.TrimSpace(req.TargetChannel)
+	if targetCh == "" {
+		targetCh = "internal"
+	}
+
+	started := time.Now().UTC()
+	_ = b.Store.SaveJob(memory.BackgroundJob{
+		ID:        req.TaskID,
+		Command:   "spawn_task: " + truncate(req.Goal, 200),
+		Channel:   targetCh,
+		Status:    "running",
+		StartedAt: started,
+	})
+
+	ctx, cancel := context.WithTimeout(b.baseContext(), timeout)
+	defer cancel()
+
+	// Filter out messaging/scheduling/recursive-spawn tools so the worker focuses purely on
+	// research/execution and lets the main Being deliver results cleanly in-character.
+	excluded := map[string]bool{
+		"send_message":  true,
+		"spawn_task":    true,
+		"schedule_wake": true,
+		"cancel_wake":   true,
+	}
+	allDefs := b.Tools.Definitions()
+	workerDefs := make([]llm.ToolDefinition, 0, len(allDefs))
+	for _, d := range allDefs {
+		if !excluded[d.Function.Name] {
+			workerDefs = append(workerDefs, d)
+		}
+	}
+
+	var sys strings.Builder
+	sys.WriteString(fmt.Sprintf("你是「%s」派出的后台任务分身，专门在后台安静完成耗时任务，不阻塞群聊。\n", b.Config.Name))
+	sys.WriteString(fmt.Sprintf("- 你的真实家目录 `$HOME`：%s。\n", b.Config.HomeDir))
+	if portraits := b.Workspace.ListPortraits(); len(portraits) > 0 {
+		chars := make([]string, 0, len(portraits))
+		for k := range portraits {
+			chars = append(chars, k)
+		}
+		sort.Strings(chars)
+		sys.WriteString("- 已有立绘参考的人物：" + strings.Join(chars, "、") + "\n")
+	}
+	sys.WriteString("- 专注高效完成给定目标，不要做多余的兜圈子；拿到关键结果、生成或下载好图片/文件后立即汇总。\n")
+	sys.WriteString("- 完成后直接输出清晰、精炼的最终结果摘要（务必写明保存到 `~/` 下的图片或文件完整路径，方便主意识直接发到群里）。\n")
+	sys.WriteString("- 你无法直接发消息，也无需寒暄；只交付准确事实和本地文件路径。")
+
+	var userPrompt strings.Builder
+	userPrompt.WriteString("【任务目标】\n" + strings.TrimSpace(req.Goal))
+	if strings.TrimSpace(req.Context) != "" {
+		userPrompt.WriteString("\n\n【补充背景】\n" + strings.TrimSpace(req.Context))
+	}
+	if req.TriggerActor != "" {
+		userPrompt.WriteString(fmt.Sprintf("\n\n【发起人】%s（频道：%s）", req.TriggerActor, targetCh))
+	}
+
+	tc := &TurnContext{
+		Being:           b,
+		TriggerChannel:  targetCh,
+		TriggerActor:    req.TriggerActor,
+		TriggerActorID:  req.TriggerActorID,
+		TriggerIsMaster: req.TriggerIsMaster,
+		DirectTrigger:   req.DirectTrigger,
+		AddressedTurn:   true,
+		PartnerTurn:     true,
+		TriggerEventID:  req.TaskID,
+	}
+
+	messages := []llm.Message{{Role: "user", Content: userPrompt.String()}}
+	var calledTools []string
+	var totalPrompt int
+	var finalText string
+	var runErr error
+
+	for step := 0; step < maxSteps; step++ {
+		if ctx.Err() != nil {
+			runErr = ctx.Err()
+			break
+		}
+		res, err := b.LLM.Chat(ctx, llm.ChatRequest{
+			Model:        b.Config.LLM.ChatTask,
+			SystemPrompt: sys.String(),
+			Messages:     messages,
+			Tools:        workerDefs,
+		})
+		if err != nil {
+			runErr = err
+			break
+		}
+		totalPrompt += res.Usage.PromptTokens
+		if strings.TrimSpace(res.Content) != "" {
+			finalText = strings.TrimSpace(res.Content)
+		}
+		if len(res.ToolCalls) == 0 {
+			break
+		}
+
+		wireCalls := make([]llm.WireToolCall, 0, len(res.ToolCalls))
+		for _, call := range res.ToolCalls {
+			wireCalls = append(wireCalls, call.ToWire())
+		}
+		messages = append(messages, llm.Message{
+			Role:      "assistant",
+			Content:   res.Content,
+			ToolCalls: wireCalls,
+		})
+
+		var visionPaths []string
+		var audioPaths []string
+		for _, call := range res.ToolCalls {
+			if excluded[call.Name] {
+				messages = append(messages, llm.Message{
+					Role:       "tool",
+					ToolCallID: call.ID,
+					Name:       call.Name,
+					Content:    "后台分身不能直接调用该工具，请把结果写进最终摘要交回主意识处理。",
+				})
+				continue
+			}
+			calledTools = append(calledTools, call.Name)
+			result := b.Tools.Execute(ctx, tc, call.Name, call.Arguments)
+			out := result.Output
+			if len(out) > 12000 {
+				out = out[:12000] + "\n...(工具输出已截断)"
+			}
+			messages = append(messages, llm.Message{
+				Role:       "tool",
+				ToolCallID: call.ID,
+				Name:       call.Name,
+				Content:    out,
+			})
+			visionPaths = append(visionPaths, result.ImagePaths...)
+			audioPaths = append(audioPaths, result.AudioPaths...)
+		}
+		if len(visionPaths) > 0 || len(audioPaths) > 0 {
+			parts := []llm.ContentPart{{Type: "text", Text: "（以下是工具返回的媒体内容，请查看后继续或汇总）"}}
+			for _, p := range visionPaths {
+				parts = append(parts, llm.ContentPart{Type: "image_url", ImageURL: &llm.ImageURL{URL: p}})
+			}
+			for _, p := range audioPaths {
+				parts = append(parts, llm.ContentPart{Type: "input_audio", InputAudio: &llm.InputAudio{Data: p}})
+			}
+			messages = append(messages, llm.Message{Role: "user", Content: parts})
+		}
+		if step == maxSteps-2 {
+			messages = append(messages, llm.Message{
+				Role:    "user",
+				Content: "（后台任务步数即将到达上限，请不再调工具，立刻整理已有成果和保存的文件路径输出最终摘要。）",
+			})
+		}
+	}
+
+	status := "done"
+	if runErr != nil && finalText == "" {
+		status = "failed"
+		finalText = fmt.Sprintf("后台任务执行中断：%v", runErr)
+	} else if finalText == "" {
+		finalText = "后台任务已执行完毕，但未生成文字摘要。"
+	}
+	if len(finalText) > 8000 {
+		finalText = finalText[:8000] + "\n...(已截断)"
+	}
+
+	_ = b.Store.SaveJob(memory.BackgroundJob{
+		ID:        req.TaskID,
+		Command:   "spawn_task: " + truncate(req.Goal, 200),
+		Channel:   targetCh,
+		Status:    status,
+		Output:    finalText,
+		StartedAt: started,
+		EndedAt:   time.Now().UTC(),
+	})
+
+	b.Logger.Info(
+		"background task finished",
+		"task_id", req.TaskID,
+		"channel", targetCh,
+		"status", status,
+		"tools", len(calledTools),
+		"prompt", totalPrompt,
+		"elapsed_sec", int(time.Since(started).Seconds()),
+	)
+
+	summary := fmt.Sprintf(
+		"task_id=%s | status=%s | 耗时=%ds\n目标：%s\n后台分身回报：\n%s\n\n（请自然地把结果和附带的图片/文件用 send_message 发到 %s 给 %s）",
+		req.TaskID,
+		status,
+		int(time.Since(started).Seconds()),
+		truncate(req.Goal, 160),
+		finalText,
+		targetCh,
+		req.TriggerActor,
+	)
+	b.Submit(Event{
+		ID:        "jobdone:" + req.TaskID,
+		Source:    "job",
+		Channel:   targetCh,
+		Actor:     Actor{ID: "system", Name: "spawn_task"},
+		Kind:      "job_done",
+		Content:   summary,
+		Timestamp: time.Now().UTC(),
+	})
+}
