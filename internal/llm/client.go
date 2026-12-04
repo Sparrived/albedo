@@ -300,7 +300,32 @@ func detectImageMIME(data []byte, path string) string {
 }
 
 // GenerateImage calls AMKR /v1/images/generations or /v1/images/edits (with JSON fallback).
+// If optional Size/Quality parameters are rejected by the upstream backend (HTTP 400/422),
+// it automatically retries once with default parameters and sets ParamsFallback=true.
 func (c *Client) GenerateImage(ctx context.Context, req ImageRequest) (*ImageResult, error) {
+	req.Size = strings.TrimSpace(req.Size)
+	req.Quality = strings.TrimSpace(req.Quality)
+
+	res, err := c.generateImageOnce(ctx, req)
+	if err == nil {
+		return res, nil
+	}
+	if req.Size != "" || req.Quality != "" {
+		var llmErr *Error
+		if errors.As(err, &llmErr) && (llmErr.StatusCode == http.StatusBadRequest || llmErr.StatusCode == http.StatusUnprocessableEntity) {
+			fallbackReq := req
+			fallbackReq.Size = ""
+			fallbackReq.Quality = ""
+			if fres, ferr := c.generateImageOnce(ctx, fallbackReq); ferr == nil {
+				fres.ParamsFallback = true
+				return fres, nil
+			}
+		}
+	}
+	return nil, err
+}
+
+func (c *Client) generateImageOnce(ctx context.Context, req ImageRequest) (*ImageResult, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, c.ImageTimeout)
 	defer cancel()
 	started := time.Now()
@@ -310,7 +335,14 @@ func (c *Client) GenerateImage(ctx context.Context, req ImageRequest) (*ImageRes
 	var err error
 
 	if len(req.ReferencePaths) == 0 {
-		body, _ := json.Marshal(map[string]string{"model": req.Model, "prompt": req.Prompt})
+		payload := map[string]string{"model": req.Model, "prompt": req.Prompt}
+		if req.Size != "" {
+			payload["size"] = req.Size
+		}
+		if req.Quality != "" {
+			payload["quality"] = req.Quality
+		}
+		body, _ := json.Marshal(payload)
 		resp, err = c.postImage(reqCtx, c.BaseURL+imageGenerationsPath, bytes.NewReader(body), "application/json")
 		endpoint = "generations"
 	} else {
@@ -409,6 +441,12 @@ func buildEditMultipart(req ImageRequest) (*bytes.Buffer, string, error) {
 	w := multipart.NewWriter(buf)
 	_ = w.WriteField("model", req.Model)
 	_ = w.WriteField("prompt", req.Prompt)
+	if req.Size != "" {
+		_ = w.WriteField("size", req.Size)
+	}
+	if req.Quality != "" {
+		_ = w.WriteField("quality", req.Quality)
+	}
 	for _, p := range req.ReferencePaths {
 		data, mime, err := CompressImageForAPI(p, 1280, 512*1024, 88)
 		if err != nil {
@@ -445,11 +483,18 @@ func buildEditJSON(req ImageRequest) ([]byte, error) {
 		durl := "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(data)
 		images = append(images, map[string]string{"image_url": durl})
 	}
-	return json.Marshal(map[string]any{
+	payload := map[string]any{
 		"model":  req.Model,
 		"prompt": req.Prompt,
 		"images": images,
-	})
+	}
+	if req.Size != "" {
+		payload["size"] = req.Size
+	}
+	if req.Quality != "" {
+		payload["quality"] = req.Quality
+	}
+	return json.Marshal(payload)
 }
 
 func statusToError(status int, body string) error {

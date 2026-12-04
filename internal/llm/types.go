@@ -144,17 +144,20 @@ type ChatResult struct {
 
 // ImageRequest asks AMKR to generate or edit an image.
 type ImageRequest struct {
-	Model           string
-	Prompt          string
-	ReferencePaths  []string
+	Model          string
+	Prompt         string
+	ReferencePaths []string
+	Size           string // optional: e.g. "auto", "1024x1024", "1536x1024", "1024x1536", "2K", "4K"
+	Quality        string // optional: e.g. "low", "medium", "high", "auto"
 }
 
 // ImageResult returns generated image bytes and detected MIME type.
 type ImageResult struct {
-	Bytes      []byte
-	MimeType   string
-	Endpoint   string
-	UpstreamMs float64
+	Bytes          []byte
+	MimeType       string
+	Endpoint       string
+	UpstreamMs     float64
+	ParamsFallback bool // true when upstream rejected size/quality with 400/422 and we fell back to defaults
 }
 
 // Error classifies upstream LLM transport and policy failures.

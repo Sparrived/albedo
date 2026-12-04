@@ -181,6 +181,8 @@ func (t *generateImageTool) Definition() llm.ToolDefinition {
 				"prompt":           map[string]any{"type": "string", "description": "生图描述词"},
 				"characters":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：画中出现的人物名列表（如 [\"月白\"] 或 [\"月白\", \"临雀\"]），会自动附带立绘库里对应的参考图保持画风与长相一致"},
 				"reference_images": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：额外参考图本地路径列表"},
+				"quality":          map[string]any{"type": "string", "description": "可选：清晰度/精细度档位（如 low、medium、high、auto；对方要求高清/精细细节时可传 high，留空走默认）"},
+				"size":             map[string]any{"type": "string", "description": "可选：输出分辨率或画幅（如 auto、1024x1024、1536x1024 横屏、1024x1536 竖屏；若上游模型支持也可传 2K、4K 等；留空走默认，不兼容会自动回退默认）"},
 				"async":            map[string]any{"type": "boolean", "description": "推荐设为 true：在后台异步生图并立刻释放聊天主循环，画图期间可继续正常陪群友聊天"},
 				"deliver_to":       map[string]any{"type": "string", "description": "可选：画完后直接发送到的目标通道（如 qq:group:xxx；留空则默认当前触发频道）"},
 				"caption":          map[string]any{"type": "string", "description": "可选：画完后随图一起发出的配文。填写后将直接发图，省掉画完再回头思考发图的一轮耗时"},
@@ -194,6 +196,8 @@ func (t *generateImageTool) Execute(ctx context.Context, tc *core.TurnContext, r
 		Prompt          string   `json:"prompt"`
 		Characters      []string `json:"characters"`
 		ReferenceImages []string `json:"reference_images"`
+		Quality         string   `json:"quality"`
+		Size            string   `json:"size"`
 		Async           bool     `json:"async"`
 		DeliverTo       string   `json:"deliver_to"`
 		Caption         string   `json:"caption"`
@@ -275,13 +279,15 @@ func (t *generateImageTool) Execute(ctx context.Context, tc *core.TurnContext, r
 		partnerTurn := tc.PartnerTurn
 		triggerActors := append([]string(nil), tc.TriggerActors...)
 		promptText := args.Prompt
+		sizeStr := strings.TrimSpace(args.Size)
+		qualityStr := strings.TrimSpace(args.Quality)
 		jobID := fmt.Sprintf("imgjob-%d", time.Now().UnixNano())
 
 		go func() {
 			defer being.ReleaseBackgroundSlot()
 			runCtx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 			defer cancel()
-			outPath, note, err := runGenerateAndSave(runCtx, being, task, promptText, refs, matchedChars)
+			outPath, note, err := runGenerateAndSave(runCtx, being, task, promptText, sizeStr, qualityStr, refs, matchedChars)
 			if err != nil {
 				being.Submit(core.Event{
 					ID:        "jobdone:" + jobID,
@@ -323,7 +329,7 @@ func (t *generateImageTool) Execute(ctx context.Context, tc *core.TurnContext, r
 		}
 	}
 
-	outPath, note, err := runGenerateAndSave(ctx, tc.Being, task, args.Prompt, refs, matchedChars)
+	outPath, note, err := runGenerateAndSave(ctx, tc.Being, task, args.Prompt, strings.TrimSpace(args.Size), strings.TrimSpace(args.Quality), refs, matchedChars)
 	if err != nil {
 		return core.ToolResult{Output: "生图失败: " + err.Error(), IsError: true}
 	}
@@ -342,11 +348,13 @@ func (t *generateImageTool) Execute(ctx context.Context, tc *core.TurnContext, r
 	}
 }
 
-func runGenerateAndSave(ctx context.Context, being *core.Being, task, prompt string, refs, matchedChars []string) (string, string, error) {
+func runGenerateAndSave(ctx context.Context, being *core.Being, task, prompt, size, quality string, refs, matchedChars []string) (string, string, error) {
 	res, err := being.LLM.GenerateImage(ctx, llm.ImageRequest{
 		Model:          task,
 		Prompt:         prompt,
 		ReferencePaths: refs,
+		Size:           size,
+		Quality:        quality,
 	})
 	if err != nil {
 		return "", "", err
@@ -370,6 +378,9 @@ func runGenerateAndSave(ctx context.Context, being *core.Being, task, prompt str
 	note := fmt.Sprintf("已生成并保存到 ~/generated/%s（路径：%s）", filename, outPath)
 	if len(matchedChars) > 0 {
 		note += fmt.Sprintf("，已自动参考人物立绘：%s（共 %d 张）", strings.Join(matchedChars, "、"), len(refs))
+	}
+	if res.ParamsFallback {
+		note += "（注：当前生图模型不支持指定的 size/quality 参数，已自动回退默认分辨率生成）"
 	}
 	return outPath, note, nil
 }

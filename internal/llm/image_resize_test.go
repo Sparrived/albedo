@@ -2,14 +2,20 @@ package llm
 
 import (
 	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
 	"image"
 	"image/color"
 	"image/png"
 	"math/rand"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestCompressImageForAPIResizesLargePNGAndKeepsSmall(t *testing.T) {
@@ -90,5 +96,55 @@ func TestInlineLocalImagesDegradesMissingFileGracefully(t *testing.T) {
 	}
 	if parts[1].Type != "text" || !strings.Contains(parts[1].Text, "deleted_tmp.png") {
 		t.Fatalf("expected text fallback noting missing file, got %#v", parts[1])
+	}
+}
+
+func TestGenerateImageForwardsSizeQualityAndFallsBackOn400(t *testing.T) {
+	pngB64 := base64.StdEncoding.EncodeToString([]byte("\x89PNG\r\n\x1a\nfake"))
+	var seen []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		seen = append(seen, body)
+		if body["size"] == "4K" {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"message":"unsupported size 4K"}}`))
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": []map[string]string{{"b64_json": pngB64}},
+		})
+	}))
+	defer srv.Close()
+
+	cli := NewClient(srv.URL, "k", "ws", 5*time.Second, 5*time.Second, 0)
+
+	// 1. Supported size + quality forwarded cleanly
+	res, err := cli.GenerateImage(context.Background(), ImageRequest{
+		Model:   "image_generate",
+		Prompt:  "starry night",
+		Size:    "1536x1024",
+		Quality: "high",
+	})
+	if err != nil || res.ParamsFallback {
+		t.Fatalf("expected direct success without fallback, got err=%v fallback=%v", err, res != nil && res.ParamsFallback)
+	}
+	if seen[0]["size"] != "1536x1024" || seen[0]["quality"] != "high" {
+		t.Fatalf("expected size/quality forwarded, got %#v", seen[0])
+	}
+
+	// 2. Unsupported size (4K -> HTTP 400) retries automatically with default params and flags ParamsFallback=true
+	seen = nil
+	res2, err := cli.GenerateImage(context.Background(), ImageRequest{
+		Model:   "image_generate",
+		Prompt:  "starry night",
+		Size:    "4K",
+		Quality: "high",
+	})
+	if err != nil || !res2.ParamsFallback {
+		t.Fatalf("expected fallback success with ParamsFallback=true, got err=%v res=%+v", err, res2)
+	}
+	if len(seen) != 2 || seen[0]["size"] != "4K" || seen[1]["size"] != nil || seen[1]["quality"] != nil {
+		t.Fatalf("expected 1st call with 4K and 2nd call without size/quality, got %#v", seen)
 	}
 }
