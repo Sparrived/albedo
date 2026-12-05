@@ -29,7 +29,7 @@ func SyncAMKRTasks(ctx context.Context, baseURL, adminAPIKey, workspace string, 
 		return nil, fmt.Errorf("amkr sync requires base_url and admin_api_key")
 	}
 
-	cli := &http.Client{Timeout: 15 * time.Second}
+	cli := &http.Client{Timeout: 15 * time.Second, Transport: newPreferIPv4Transport()}
 	existing, rev, err := listAMKRTasks(ctx, cli, baseURL, adminAPIKey, workspace)
 	if err != nil {
 		return nil, err

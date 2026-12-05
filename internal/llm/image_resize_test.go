@@ -215,3 +215,21 @@ func TestGenerateImageBodyDownloadExtendsPastHeaderTimeout(t *testing.T) {
 		t.Fatalf("expected TIMEOUT error on stalled body, got %v", err)
 	}
 }
+
+func TestPreferIPv4TransportDialsIPv4(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+
+	cli := &http.Client{Transport: newPreferIPv4Transport()}
+	resp, err := cli.Get(srv.URL)
+	if err != nil {
+		t.Fatalf("expected IPv4 request to succeed, got %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200, got %d", resp.StatusCode)
+	}
+}

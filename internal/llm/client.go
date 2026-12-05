@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/textproto"
 	"os"
@@ -58,8 +59,50 @@ func NewClient(baseURL, apiKey, workspace string, chunkTimeout, imageTimeout tim
 		ChunkTimeout: chunkTimeout,
 		ImageTimeout: imageTimeout,
 		MaxRetries:   maxRetries,
-		HTTPClient:   &http.Client{Transport: http.DefaultTransport},
+		HTTPClient:   &http.Client{Transport: newPreferIPv4Transport()},
 	}
+}
+
+// newPreferIPv4Transport clones http.DefaultTransport with shorter TCP keepalives (15s)
+// and IPv4-first dialing (falling back to IPv6 automatically for IPv6-only hosts or
+// explicit IPv6 literals). This avoids severe cross-border IPv6 packet loss / TCP resets
+// on dual-stack hosts while preserving full IPv6 compatibility.
+func newPreferIPv4Transport() *http.Transport {
+	base, ok := http.DefaultTransport.(*http.Transport)
+	var tr *http.Transport
+	if ok {
+		tr = base.Clone()
+	} else {
+		tr = &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          100,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+		}
+	}
+	dialer := &net.Dialer{
+		Timeout:   20 * time.Second,
+		KeepAlive: 15 * time.Second,
+	}
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if network == "tcp" || network == "" {
+			host, _, err := net.SplitHostPort(addr)
+			if err == nil {
+				if ip := net.ParseIP(host); ip != nil && ip.To4() == nil {
+					return dialer.DialContext(ctx, "tcp6", addr)
+				}
+			}
+			conn, err := dialer.DialContext(ctx, "tcp4", addr)
+			if err == nil {
+				return conn, nil
+			}
+			return dialer.DialContext(ctx, "tcp6", addr)
+		}
+		return dialer.DialContext(ctx, network, addr)
+	}
+	return tr
 }
 
 // Chat sends one streaming chat completion request to AMKR with retries on transient errors.
