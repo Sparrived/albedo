@@ -45,6 +45,20 @@ PROFILE_DIR = Path(os.environ.get("BROWSER_PROFILE_DIR", "/data/browser_profile"
 VIEWPORT_W = int(os.environ.get("BROWSER_VIEWPORT_WIDTH", "1280"))
 VIEWPORT_H = int(os.environ.get("BROWSER_VIEWPORT_HEIGHT", "800"))
 IDLE_CLOSE_SEC = int(os.environ.get("BROWSER_IDLE_CLOSE_SECONDS", "900"))
+BROWSER_PROXY = (
+    os.environ.get("BROWSER_PROXY")
+    or os.environ.get("HTTPS_PROXY")
+    or os.environ.get("https_proxy")
+    or os.environ.get("HTTP_PROXY")
+    or os.environ.get("http_proxy")
+    or ""
+).strip()
+BROWSER_NO_PROXY = (
+    os.environ.get("BROWSER_NO_PROXY")
+    or os.environ.get("NO_PROXY")
+    or os.environ.get("no_proxy")
+    or "127.0.0.1,localhost,::1"
+).strip()
 
 SNAPSHOT_JS = r"""(maxRefs) => {
   const prev = document.querySelectorAll('[data-albedo-ref]');
@@ -268,17 +282,25 @@ class BrowserSession:
                     lp.unlink()
 
         self._pw = await async_playwright().start()
-        self._ctx = await self._pw.chromium.launch_persistent_context(
-            str(PROFILE_DIR),
-            headless=True,
-            viewport={"width": VIEWPORT_W, "height": VIEWPORT_H},
-            locale="zh-CN",
-            timezone_id="Asia/Shanghai",
-            args=[
+        launch_kwargs: dict[str, Any] = {
+            "headless": True,
+            "viewport": {"width": VIEWPORT_W, "height": VIEWPORT_H},
+            "locale": "zh-CN",
+            "timezone_id": "Asia/Shanghai",
+            "args": [
                 "--no-sandbox",
                 "--disable-dev-shm-usage",
                 "--disable-blink-features=AutomationControlled",
             ],
+        }
+        if BROWSER_PROXY:
+            proxy_cfg: dict[str, str] = {"server": BROWSER_PROXY}
+            if BROWSER_NO_PROXY:
+                proxy_cfg["bypass"] = BROWSER_NO_PROXY
+            launch_kwargs["proxy"] = proxy_cfg
+        self._ctx = await self._pw.chromium.launch_persistent_context(
+            str(PROFILE_DIR),
+            **launch_kwargs,
         )
         self._ctx.set_default_timeout(20_000)
 
@@ -287,7 +309,11 @@ class BrowserSession:
 
         self._ctx.on("page", _on_new_page)
         self._page = self._ctx.pages[0] if self._ctx.pages else await self._ctx.new_page()
-        log.info("chromium persistent context launched profile=%s", PROFILE_DIR)
+        log.info(
+            "chromium persistent context launched profile=%s proxy=%s",
+            PROFILE_DIR,
+            BROWSER_PROXY or "direct",
+        )
         return self._page
 
     async def _close_locked(self) -> None:
