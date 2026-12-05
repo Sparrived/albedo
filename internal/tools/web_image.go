@@ -418,7 +418,11 @@ func (t *generateImageTool) Execute(ctx context.Context, tc *core.TurnContext, r
 		go func() {
 			defer being.ReleaseBackgroundSlot()
 			defer being.FinishBackgroundJob(jobID)
-			runCtx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+			asyncTimeout := time.Duration(being.Config.LLM.ImageTimeoutSeconds)*time.Second + 2*time.Minute
+			if asyncTimeout < 5*time.Minute {
+				asyncTimeout = 5 * time.Minute
+			}
+			runCtx, cancel := context.WithTimeout(context.Background(), asyncTimeout)
 			defer cancel()
 			outPath, note, err := runGenerateAndSave(runCtx, being, task, promptText, sizeStr, qualityStr, refs, matchedChars)
 			if err != nil {

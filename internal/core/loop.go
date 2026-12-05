@@ -1275,7 +1275,7 @@ func (b *Being) processStickerCaptionJob(ctx context.Context, job stickerCaption
 			},
 		}},
 	}
-	capCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	capCtx, cancel := context.WithTimeout(ctx, 35*time.Second)
 	res, cerr := b.LLM.Chat(capCtx, capReq)
 	cancel()
 	if cerr != nil {

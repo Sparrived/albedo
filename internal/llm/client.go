@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -42,10 +43,10 @@ type Client struct {
 // streaming calls use per-chunk silence timeouts instead of total timeouts.
 func NewClient(baseURL, apiKey, workspace string, chunkTimeout, imageTimeout time.Duration, maxRetries int) *Client {
 	if chunkTimeout <= 0 {
-		chunkTimeout = 60 * time.Second
+		chunkTimeout = 90 * time.Second
 	}
 	if imageTimeout <= 0 {
-		imageTimeout = 120 * time.Second
+		imageTimeout = 180 * time.Second
 	}
 	if maxRetries < 0 {
 		maxRetries = 0
@@ -325,9 +326,24 @@ func (c *Client) GenerateImage(ctx context.Context, req ImageRequest) (*ImageRes
 	return nil, err
 }
 
+func (c *Client) imageBodyIdleTimeout() time.Duration {
+	const defaultIdle = 45 * time.Second
+	if c.ImageTimeout > 0 && c.ImageTimeout < defaultIdle {
+		return c.ImageTimeout
+	}
+	return defaultIdle
+}
+
 func (c *Client) generateImageOnce(ctx context.Context, req ImageRequest) (*ImageResult, error) {
-	reqCtx, cancel := context.WithTimeout(ctx, c.ImageTimeout)
+	// Two-phase timeout:
+	// 1) Waiting for upstream generation & HTTP response headers uses c.ImageTimeout.
+	// 2) Once headers arrive, reading the (potentially multi-MB b64_json) response body
+	//    or downloading item.URL switches to an active per-chunk idle watchdog so a slow
+	//    cross-border download that is actively receiving bytes is never killed at 99%.
+	reqCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	wd := newWatchdog(c.ImageTimeout, cancel)
+	defer wd.stop()
 	started := time.Now()
 
 	var resp *http.Response
@@ -360,17 +376,26 @@ func (c *Client) generateImageOnce(ctx context.Context, req ImageRequest) (*Imag
 			if jerr != nil {
 				return nil, jerr
 			}
+			wd.reset()
 			resp, err = c.postImage(reqCtx, c.BaseURL+imageEditsPath, bytes.NewReader(jbody), "application/json")
 			endpoint = "edits_json"
 		}
 	}
 	if err != nil {
+		if wd.fired() {
+			return nil, &Error{Code: "TIMEOUT", Message: fmt.Sprintf("image generation timed out waiting for response headers after %s", c.ImageTimeout), Retryable: true}
+		}
 		return nil, &Error{Code: "CONNECTION", Message: err.Error(), Retryable: true}
 	}
 	defer resp.Body.Close()
 
-	raw, err := io.ReadAll(resp.Body)
+	bodyIdle := c.imageBodyIdleTimeout()
+	wd.setTimeout(bodyIdle)
+	raw, err := io.ReadAll(&idleReader{ReadCloser: resp.Body, wd: wd})
 	if err != nil {
+		if wd.fired() {
+			return nil, &Error{Code: "TIMEOUT", Message: fmt.Sprintf("image response body stalled for %s", bodyIdle), Retryable: true}
+		}
 		return nil, &Error{Code: "CONNECTION", Message: err.Error(), Retryable: true}
 	}
 	if resp.StatusCode >= 400 {
@@ -394,6 +419,7 @@ func (c *Client) generateImageOnce(ctx context.Context, req ImageRequest) (*Imag
 			return nil, &Error{Code: "INVALID_RESPONSE", Message: err.Error()}
 		}
 	} else if item.URL != "" {
+		wd.setTimeout(bodyIdle)
 		dlReq, err := http.NewRequestWithContext(reqCtx, http.MethodGet, item.URL, nil)
 		if err != nil {
 			return nil, err
@@ -401,12 +427,19 @@ func (c *Client) generateImageOnce(ctx context.Context, req ImageRequest) (*Imag
 		dlReq.Header.Set("User-Agent", imageUserAgent)
 		dlResp, err := c.HTTPClient.Do(dlReq)
 		if err != nil {
-			return nil, err
+			if wd.fired() {
+				return nil, &Error{Code: "TIMEOUT", Message: fmt.Sprintf("image download timed out after %s", bodyIdle), Retryable: true}
+			}
+			return nil, &Error{Code: "CONNECTION", Message: err.Error(), Retryable: true}
 		}
 		defer dlResp.Body.Close()
-		imgBytes, err = io.ReadAll(dlResp.Body)
+		wd.setTimeout(bodyIdle)
+		imgBytes, err = io.ReadAll(&idleReader{ReadCloser: dlResp.Body, wd: wd})
 		if err != nil {
-			return nil, err
+			if wd.fired() {
+				return nil, &Error{Code: "TIMEOUT", Message: fmt.Sprintf("image download stalled for %s", bodyIdle), Retryable: true}
+			}
+			return nil, &Error{Code: "CONNECTION", Message: err.Error(), Retryable: true}
 		}
 	} else {
 		return nil, &Error{Code: "INVALID_RESPONSE", Message: "image response has neither b64_json nor url"}
@@ -512,6 +545,7 @@ func statusToError(status int, body string) error {
 }
 
 type watchdog struct {
+	mu      sync.Mutex
 	timeout time.Duration
 	timer   *time.Timer
 	tripped atomic.Bool
@@ -527,12 +561,25 @@ func newWatchdog(timeout time.Duration, cancel context.CancelFunc) *watchdog {
 }
 
 func (w *watchdog) reset() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	if !w.tripped.Load() {
 		w.timer.Reset(w.timeout)
 	}
 }
 
+func (w *watchdog) setTimeout(d time.Duration) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.timeout = d
+	if !w.tripped.Load() {
+		w.timer.Reset(d)
+	}
+}
+
 func (w *watchdog) stop() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	w.timer.Stop()
 }
 

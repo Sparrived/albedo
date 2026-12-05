@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"image"
 	"image/color"
 	"image/png"
@@ -146,5 +147,71 @@ func TestGenerateImageForwardsSizeQualityAndFallsBackOn400(t *testing.T) {
 	}
 	if len(seen) != 2 || seen[0]["size"] != "4K" || seen[1]["size"] != nil || seen[1]["quality"] != nil {
 		t.Fatalf("expected 1st call with 4K and 2nd call without size/quality, got %#v", seen)
+	}
+}
+
+func TestGenerateImageBodyDownloadExtendsPastHeaderTimeout(t *testing.T) {
+	pngBytes := []byte("\x89PNG\r\n\x1a\n" + strings.Repeat("abcdef0123456789", 64))
+	payload, _ := json.Marshal(map[string]any{
+		"data": []map[string]string{{"b64_json": base64.StdEncoding.EncodeToString(pngBytes)}},
+	})
+
+	// 1. Headers take 100ms + active chunked body takes 150ms = 250ms total > 150ms ImageTimeout -> MUST SUCCEED.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		flusher, _ := w.(http.Flusher)
+		time.Sleep(100 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		if flusher != nil {
+			flusher.Flush()
+		}
+		chunkSize := (len(payload) + 5) / 6
+		for off := 0; off < len(payload); off += chunkSize {
+			end := off + chunkSize
+			if end > len(payload) {
+				end = len(payload)
+			}
+			_, _ = w.Write(payload[off:end])
+			if flusher != nil {
+				flusher.Flush()
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+	}))
+	defer srv.Close()
+
+	cli := NewClient(srv.URL, "k", "ws", 5*time.Second, 150*time.Millisecond, 0)
+	res, err := cli.GenerateImage(context.Background(), ImageRequest{Model: "image_generate", Prompt: "slow download"})
+	if err != nil {
+		t.Fatalf("expected active body download to succeed past header timeout, got err=%v", err)
+	}
+	if !bytes.Equal(res.Bytes, pngBytes) {
+		t.Fatalf("decoded image bytes mismatch: got %d want %d", len(res.Bytes), len(pngBytes))
+	}
+
+	// 2. Stalled body after headers MUST still fail with TIMEOUT.
+	stallSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		flusher, _ := w.(http.Flusher)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"data":[{"b64_json":"`))
+		if flusher != nil {
+			flusher.Flush()
+		}
+		select {
+		case <-r.Context().Done():
+		case <-time.After(2 * time.Second):
+		}
+	}))
+	defer stallSrv.Close()
+
+	stallCli := NewClient(stallSrv.URL, "k", "ws", 5*time.Second, 120*time.Millisecond, 0)
+	_, err = stallCli.GenerateImage(context.Background(), ImageRequest{Model: "image_generate", Prompt: "stalled"})
+	if err == nil {
+		t.Fatalf("expected stalled body to time out")
+	}
+	var llmErr *Error
+	if !errors.As(err, &llmErr) || llmErr.Code != "TIMEOUT" {
+		t.Fatalf("expected TIMEOUT error on stalled body, got %v", err)
 	}
 }

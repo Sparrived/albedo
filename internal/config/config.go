@@ -213,8 +213,8 @@ func Default() *Config {
 			MemeTask:            "meme_learn",
 			CaptionTask:         "image_caption",
 			ImageTask:           "image_generate",
-			ChunkTimeoutSeconds: 60,
-			ImageTimeoutSeconds: 120,
+			ChunkTimeoutSeconds: 90,
+			ImageTimeoutSeconds: 180,
 			MaxRetries:          2,
 		},
 		Loop: LoopConfig{
@@ -268,10 +268,10 @@ func (c *Config) Validate() error {
 		c.LLM.ChatTask = "response_generate"
 	}
 	if c.LLM.ChunkTimeoutSeconds <= 0 {
-		c.LLM.ChunkTimeoutSeconds = 60
+		c.LLM.ChunkTimeoutSeconds = 90
 	}
 	if c.LLM.ImageTimeoutSeconds <= 0 {
-		c.LLM.ImageTimeoutSeconds = 120
+		c.LLM.ImageTimeoutSeconds = 180
 	}
 	if c.Loop.HistoryMessages <= 0 {
 		c.Loop.HistoryMessages = 30
