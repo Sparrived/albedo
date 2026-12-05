@@ -15,6 +15,7 @@ import (
 	"github.com/Sparrived/albedo/internal/channel"
 	"github.com/Sparrived/albedo/internal/config"
 	"github.com/Sparrived/albedo/internal/llm"
+	"github.com/Sparrived/albedo/internal/meme"
 	"github.com/Sparrived/albedo/internal/memory"
 )
 
@@ -25,6 +26,7 @@ type Being struct {
 	Workspace *memory.Workspace
 	Store     *memory.Store
 	Stickers  *memory.StickerCaptionCache
+	Meme      *meme.Engine
 	Guard     *Guard
 	Tools     *ToolRegistry
 	Logger    *slog.Logger
@@ -89,12 +91,21 @@ func NewBeing(
 	if logger == nil {
 		logger = slog.Default()
 	}
+	var memeEngine *meme.Engine
+	if store != nil && store.DB() != nil {
+		var merr error
+		memeEngine, merr = meme.NewEngine(cfg, provider, store, logger)
+		if merr != nil {
+			logger.Warn("meme engine init failed, continuing without meme learning", "err", merr)
+		}
+	}
 	return &Being{
 		Config:    cfg,
 		LLM:       provider,
 		Workspace: ws,
 		Store:     store,
 		Stickers:  memory.NewStickerCaptionCache(cfg.DataDir),
+		Meme:      memeEngine,
 		Guard: NewGuard(GuardOptions{
 			ActiveWindow:          time.Duration(cfg.Loop.ActiveWindowSeconds) * time.Second,
 			GlanceMinMessages:     cfg.Loop.GlanceMinMessages,
@@ -348,6 +359,7 @@ func coalesceSameChannelMessages(current []Event, backlog [][]Event) ([]Event, [
 func (b *Being) runWakeTicker(ctx context.Context) {
 	wanderCooldown := b.nextWanderDuration()
 	lastPrune := time.Now()
+	lastMemeSweep := time.Now()
 	for {
 		nowUTC := time.Now().UTC()
 		due, err := b.Store.ClaimDueWakes(nowUTC)
@@ -394,6 +406,10 @@ func (b *Being) runWakeTicker(ctx context.Context) {
 		}
 
 		b.maybeTriggerDailyConsolidation(nowUTC)
+		if b.Meme != nil && time.Since(lastMemeSweep) >= 2*time.Minute {
+			lastMemeSweep = time.Now()
+			go b.Meme.FlushIdleChannels(ctx, nowUTC)
+		}
 		if time.Since(lastPrune) >= 6*time.Hour {
 			lastPrune = time.Now()
 			go b.pruneMediaCaches()
@@ -756,12 +772,21 @@ func (b *Being) shouldJoinFromGlance(ctx context.Context, channelID string, now 
 		return false
 	}
 	var lines strings.Builder
+	var histTexts []string
 	for _, h := range hist {
 		who := h.ActorName
 		if who == "" {
 			who = h.ActorID
 		}
+		if strings.TrimSpace(h.Content) != "" {
+			histTexts = append(histTexts, h.Content)
+		}
 		lines.WriteString(fmt.Sprintf("[%s] %s: %s\n", h.Timestamp.In(now.Location()).Format("15:04"), who, truncate(h.Content, 120)))
+	}
+	if b.Meme != nil {
+		if hint := b.Meme.BuildGlanceHint(channelID, histTexts); hint != "" {
+			lines.WriteString("\n" + hint + "\n")
+		}
 	}
 	task := strings.TrimSpace(b.Config.LLM.GlanceTask)
 	if task == "" {
@@ -895,6 +920,7 @@ func (b *Being) buildTurnMessages(batch []Event, now time.Time, partnerTurn bool
 	}
 
 	var msgs []llm.Message
+	var recentTexts []string
 
 	// Render recent channel history as a single timestamped transcript block rather than
 	// alternating user/assistant turns, preventing in-context few-shot cloning of prior replies.
@@ -904,6 +930,9 @@ func (b *Being) buildTurnMessages(batch []Event, now time.Time, partnerTurn bool
 			for _, h := range hist {
 				if batchIDs[h.ID] {
 					continue
+				}
+				if strings.TrimSpace(h.Content) != "" {
+					recentTexts = append(recentTexts, h.Content)
 				}
 				ts := h.Timestamp.In(now.Location()).Format("01-02 15:04")
 				body := truncate(strings.ReplaceAll(strings.TrimSpace(h.Content), "\n", " "), 240)
@@ -958,6 +987,33 @@ func (b *Being) buildTurnMessages(batch []Event, now time.Time, partnerTurn bool
 			textBuf.WriteString(fmt.Sprintf("[外部世界变化 | 时间=%s | 来源=%s]\n%s", nowStamp, primary.Source, primary.Content))
 		}
 	default:
+		if b.Meme != nil && primary.Kind == "message" && primary.Channel != "" && primary.Channel != "internal" {
+			var currentTexts []string
+			for _, ev := range batch {
+				if strings.TrimSpace(ev.Content) != "" {
+					currentTexts = append(currentTexts, ev.Content)
+				}
+			}
+			if len(recentTexts) > 3 {
+				recentTexts = recentTexts[len(recentTexts)-3:]
+			}
+			var recentAssistantTexts []string
+			if ahist, aerr := b.Store.RecentAssistantMessages(primary.Channel, 6); aerr == nil {
+				for _, ah := range ahist {
+					if strings.TrimSpace(ah.Content) != "" {
+						recentAssistantTexts = append(recentAssistantTexts, ah.Content)
+					}
+				}
+			}
+			if memeHint := b.Meme.BuildTurnHint(meme.TurnInput{
+				Channel:              primary.Channel,
+				CurrentTexts:         currentTexts,
+				RecentTexts:          recentTexts,
+				RecentAssistantTexts: recentAssistantTexts,
+			}); memeHint != "" {
+				textBuf.WriteString(memeHint + "\n\n")
+			}
+		}
 		anyAddressed := false
 		for _, ev := range batch {
 			if ev.AddressedToSelf {
@@ -1062,6 +1118,13 @@ func (b *Being) enqueueStickerCaption(ctx context.Context, job stickerCaptionJob
 // WaitStickerCaptions blocks until all queued background sticker caption jobs complete (useful in tests).
 func (b *Being) WaitStickerCaptions() {
 	b.captionWG.Wait()
+}
+
+// WaitMemeLearners blocks until all queued background meme learning jobs complete (useful in tests).
+func (b *Being) WaitMemeLearners() {
+	if b.Meme != nil {
+		b.Meme.Wait()
+	}
 }
 
 func (b *Being) runStickerCaptionWorker(ctx context.Context) {

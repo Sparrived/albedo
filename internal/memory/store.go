@@ -13,6 +13,7 @@ import (
 
 // HistoryEntry is one persisted message or event in state.db.
 type HistoryEntry struct {
+	Seq       int64
 	ID        string
 	Source    string
 	Channel   string
@@ -157,6 +158,15 @@ func (s *Store) Close() error {
 	return s.db.Close()
 }
 
+// DB exposes the underlying SQLite handle so auxiliary stores (such as meme learning)
+// can share state.db and its single-writer connection pool cleanly.
+func (s *Store) DB() *sql.DB {
+	if s == nil {
+		return nil
+	}
+	return s.db
+}
+
 // AppendEvent inserts an event idempotently (duplicates by id are ignored).
 func (s *Store) AppendEvent(e HistoryEntry) error {
 	media := e.MediaJSON
@@ -212,7 +222,7 @@ func (s *Store) RecentChannelEvents(channel string, limit int) ([]HistoryEntry, 
 		limit = 30
 	}
 	rows, err := s.db.Query(
-		`SELECT id, source, channel, role, actor_id, actor_name, kind, content, media_json, ts
+		`SELECT seq, id, source, channel, role, actor_id, actor_name, kind, content, media_json, ts
 		 FROM events WHERE channel = ? ORDER BY seq DESC LIMIT ?`,
 		channel, limit,
 	)
@@ -261,7 +271,7 @@ func (s *Store) SearchHistoryWithMedia(query, channel, actor string, since time.
 		var err error
 		if channel != "" {
 			rows, err = s.db.Query(
-				`SELECT e.id, e.source, e.channel, e.role, e.actor_id, e.actor_name, e.kind, e.content, e.media_json, e.ts
+				`SELECT e.seq, e.id, e.source, e.channel, e.role, e.actor_id, e.actor_name, e.kind, e.content, e.media_json, e.ts
 				 FROM events_fts f JOIN events e ON e.seq = f.rowid
 				 WHERE events_fts MATCH ? AND e.channel = ?
 				 ORDER BY e.seq DESC LIMIT ?`,
@@ -269,7 +279,7 @@ func (s *Store) SearchHistoryWithMedia(query, channel, actor string, since time.
 			)
 		} else {
 			rows, err = s.db.Query(
-				`SELECT e.id, e.source, e.channel, e.role, e.actor_id, e.actor_name, e.kind, e.content, e.media_json, e.ts
+				`SELECT e.seq, e.id, e.source, e.channel, e.role, e.actor_id, e.actor_name, e.kind, e.content, e.media_json, e.ts
 				 FROM events_fts f JOIN events e ON e.seq = f.rowid
 				 WHERE events_fts MATCH ?
 				 ORDER BY e.seq DESC LIMIT ?`,
@@ -309,7 +319,7 @@ func (s *Store) SearchHistoryWithMedia(query, channel, actor string, since time.
 		conds = append(conds, "(content LIKE ? OR actor_name LIKE ? OR media_json LIKE ?)")
 		args = append(args, like, like, like)
 	}
-	sqlStr := `SELECT id, source, channel, role, actor_id, actor_name, kind, content, media_json, ts FROM events`
+	sqlStr := `SELECT seq, id, source, channel, role, actor_id, actor_name, kind, content, media_json, ts FROM events`
 	if len(conds) > 0 {
 		sqlStr += " WHERE " + strings.Join(conds, " AND ")
 	}
@@ -331,7 +341,7 @@ func (s *Store) RecentChatSince(since time.Time, limit int) ([]HistoryEntry, err
 		limit = 120
 	}
 	rows, err := s.db.Query(
-		`SELECT id, source, channel, role, actor_id, actor_name, kind, content, media_json, ts
+		`SELECT seq, id, source, channel, role, actor_id, actor_name, kind, content, media_json, ts
 		 FROM events
 		 WHERE role IN ('user', 'assistant') AND ts >= ?
 		 ORDER BY seq DESC LIMIT ?`,
@@ -372,7 +382,7 @@ func scanHistory(rows *sql.Rows) ([]HistoryEntry, error) {
 	for rows.Next() {
 		var h HistoryEntry
 		var tsStr string
-		if err := rows.Scan(&h.ID, &h.Source, &h.Channel, &h.Role, &h.ActorID, &h.ActorName, &h.Kind, &h.Content, &h.MediaJSON, &tsStr); err != nil {
+		if err := rows.Scan(&h.Seq, &h.ID, &h.Source, &h.Channel, &h.Role, &h.ActorID, &h.ActorName, &h.Kind, &h.Content, &h.MediaJSON, &tsStr); err != nil {
 			return nil, err
 		}
 		h.Timestamp, _ = time.Parse(time.RFC3339Nano, tsStr)
@@ -610,4 +620,153 @@ func (s *Store) LastActivityTime() (time.Time, error) {
 		t, err = time.Parse(time.RFC3339, tsStr)
 	}
 	return t, err
+}
+
+// CountUserMessagesAfterSeq counts persisted user chat messages in channel with seq > afterSeq.
+func (s *Store) CountUserMessagesAfterSeq(channel string, afterSeq int64) (int, error) {
+	var n int
+	err := s.db.QueryRow(
+		`SELECT COUNT(*) FROM events WHERE channel = ? AND seq > ? AND role = 'user' AND kind = 'message'`,
+		channel, afterSeq,
+	).Scan(&n)
+	return n, err
+}
+
+// UserMessagesAfterSeq returns chronological user chat messages in channel with seq > afterSeq.
+func (s *Store) UserMessagesAfterSeq(channel string, afterSeq int64, limit int) ([]HistoryEntry, error) {
+	if limit <= 0 {
+		limit = 60
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	rows, err := s.db.Query(
+		`SELECT seq, id, source, channel, role, actor_id, actor_name, kind, content, media_json, ts
+		 FROM events
+		 WHERE channel = ? AND seq > ? AND role = 'user' AND kind = 'message'
+		 ORDER BY seq ASC LIMIT ?`,
+		channel, afterSeq, limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanHistory(rows)
+}
+
+// LatestChannelUserMessageTime returns the timestamp and seq of the latest user message in channel.
+func (s *Store) LatestChannelUserMessageTime(channel string) (time.Time, int64, error) {
+	var tsStr string
+	var seq int64
+	err := s.db.QueryRow(
+		`SELECT ts, seq FROM events WHERE channel = ? AND role = 'user' AND kind = 'message' ORDER BY seq DESC LIMIT 1`,
+		channel,
+	).Scan(&tsStr, &seq)
+	if err == sql.ErrNoRows {
+		return time.Time{}, 0, nil
+	}
+	if err != nil {
+		return time.Time{}, 0, err
+	}
+	t, err := time.Parse(time.RFC3339Nano, tsStr)
+	if err != nil {
+		t, err = time.Parse(time.RFC3339, tsStr)
+	}
+	return t, seq, err
+}
+
+// EventWindowAroundSeq reconstructs a chronological window (±radius rows in the same channel)
+// centered on centerSeq, suitable for lightweight evidence inspection without duplicating text.
+func (s *Store) EventWindowAroundSeq(centerSeq int64, radius int) ([]HistoryEntry, error) {
+	if centerSeq <= 0 {
+		return nil, nil
+	}
+	if radius <= 0 {
+		radius = 3
+	}
+	var channel string
+	err := s.db.QueryRow(`SELECT channel FROM events WHERE seq = ?`, centerSeq).Scan(&channel)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	beforeRows, err := s.db.Query(
+		`SELECT seq, id, source, channel, role, actor_id, actor_name, kind, content, media_json, ts
+		 FROM events
+		 WHERE channel = ? AND seq < ? AND role IN ('user', 'assistant')
+		 ORDER BY seq DESC LIMIT ?`,
+		channel, centerSeq, radius,
+	)
+	if err != nil {
+		return nil, err
+	}
+	before, err := scanHistory(beforeRows)
+	beforeRows.Close()
+	if err != nil {
+		return nil, err
+	}
+	for i, j := 0, len(before)-1; i < j; i, j = i+1, j-1 {
+		before[i], before[j] = before[j], before[i]
+	}
+
+	afterRows, err := s.db.Query(
+		`SELECT seq, id, source, channel, role, actor_id, actor_name, kind, content, media_json, ts
+		 FROM events
+		 WHERE channel = ? AND seq >= ? AND role IN ('user', 'assistant')
+		 ORDER BY seq ASC LIMIT ?`,
+		channel, centerSeq, radius+1,
+	)
+	if err != nil {
+		return nil, err
+	}
+	after, err := scanHistory(afterRows)
+	afterRows.Close()
+	if err != nil {
+		return nil, err
+	}
+	return append(before, after...), nil
+}
+
+// RecentAssistantMessages returns up to limit recent assistant messages in channel (newest first).
+func (s *Store) RecentAssistantMessages(channel string, limit int) ([]HistoryEntry, error) {
+	if limit <= 0 {
+		limit = 6
+	}
+	rows, err := s.db.Query(
+		`SELECT seq, id, source, channel, role, actor_id, actor_name, kind, content, media_json, ts
+		 FROM events
+		 WHERE channel = ? AND role = 'assistant'
+		 ORDER BY seq DESC LIMIT ?`,
+		channel, limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanHistory(rows)
+}
+
+// ActiveChatChannelsSince returns distinct non-internal chat channels active since the given time.
+func (s *Store) ActiveChatChannelsSince(since time.Time) ([]string, error) {
+	rows, err := s.db.Query(
+		`SELECT DISTINCT channel FROM events
+		 WHERE role = 'user' AND kind = 'message' AND channel != '' AND channel != 'internal' AND ts >= ?`,
+		since.UTC().Format(time.RFC3339Nano),
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var ch string
+		if err := rows.Scan(&ch); err != nil {
+			return nil, err
+		}
+		out = append(out, ch)
+	}
+	return out, rows.Err()
 }

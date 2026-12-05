@@ -43,6 +43,7 @@ func RegisterBuiltin(b *core.Being) {
 	b.Tools.Register(&generateImageTool{})
 	b.Tools.Register(&managePortraitsTool{})
 	b.Tools.Register(&qqActionTool{})
+	b.Tools.Register(&manageMemeTool{})
 }
 
 func schema(props map[string]any, required ...string) map[string]any {

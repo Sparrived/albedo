@@ -25,6 +25,7 @@ type Config struct {
 	NapCat   NapCatConfig   `yaml:"napcat"`
 	MCP      []MCPServer    `yaml:"mcp"`
 	Sensors  SensorsConfig  `yaml:"sensors"`
+	Meme     MemeConfig     `yaml:"meme"`
 }
 
 // LLMConfig holds AMKR connection settings.
@@ -37,6 +38,7 @@ type LLMConfig struct {
 	ChatTask            string  `yaml:"chat_task"`
 	WorkerTask          string  `yaml:"worker_task"`  // optional fast tool-use model for async spawn_task workers; falls back to ChatTask
 	GlanceTask          string  `yaml:"glance_task"`  // optional fast/cheap task for ambient group glance; falls back to ChatTask
+	MemeTask            string  `yaml:"meme_task"`    // optional fast/cheap task for background meme/expression learning; falls back to GlanceTask -> ChatTask
 	CaptionTask         string  `yaml:"caption_task"` // vision task for one-time sticker captioning; falls back to ChatTask
 	ImageTask           string  `yaml:"image_task"`
 	ChunkTimeoutSeconds float64 `yaml:"chunk_timeout_seconds"`
@@ -48,7 +50,7 @@ type LLMConfig struct {
 func (c LLMConfig) TaskNames() []string {
 	seen := make(map[string]bool)
 	var out []string
-	for _, name := range []string{c.ChatTask, c.WorkerTask, c.GlanceTask, c.CaptionTask, c.ImageTask} {
+	for _, name := range []string{c.ChatTask, c.WorkerTask, c.GlanceTask, c.MemeTask, c.CaptionTask, c.ImageTask} {
 		name = strings.TrimSpace(name)
 		if name != "" && !seen[name] {
 			seen[name] = true
@@ -133,6 +135,45 @@ type PollSensor struct {
 	Description     string            `yaml:"description"`
 }
 
+// MemeConfig controls background jargon/expression learning and zero-LLM turn injection.
+type MemeConfig struct {
+	Enabled                   *bool    `yaml:"enabled"`
+	DisabledChannels          []string `yaml:"disabled_channels"`
+	MinMessagesPerBatch       int      `yaml:"min_messages_per_batch"`
+	IdleFlushMinMessages      int      `yaml:"idle_flush_min_messages"`
+	IdleFlushMinutes          int      `yaml:"idle_flush_minutes"`
+	LearnCooldownSeconds      int      `yaml:"learn_cooldown_seconds"`
+	JargonThresholds          []int    `yaml:"jargon_thresholds"`
+	JargonMaxInject           int      `yaml:"jargon_max_inject"`
+	ExpressionMaxInject       int      `yaml:"expression_max_inject"`
+	ExpressionCooldownSeconds int      `yaml:"expression_cooldown_seconds"`
+	ExpressionSelfReflect     *bool    `yaml:"expression_self_reflect"`
+	MaxInjectChars            int      `yaml:"max_inject_chars"`
+}
+
+func boolPtr(v bool) *bool { return &v }
+
+// IsEnabled reports whether the meme & expression module is enabled (defaults to true).
+func (m MemeConfig) IsEnabled() bool {
+	return m.Enabled == nil || *m.Enabled
+}
+
+// SelfReflectEnabled reports whether Fail-Closed AI pre-review is enabled for learned expressions (defaults to true).
+func (m MemeConfig) SelfReflectEnabled() bool {
+	return m.ExpressionSelfReflect == nil || *m.ExpressionSelfReflect
+}
+
+// IsChannelDisabled reports whether learning/injection is explicitly disabled for channel.
+func (m MemeConfig) IsChannelDisabled(channel string) bool {
+	channel = strings.TrimSpace(channel)
+	for _, d := range m.DisabledChannels {
+		if strings.TrimSpace(d) == channel {
+			return true
+		}
+	}
+	return false
+}
+
 var envVarPattern = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
 
 // Load reads and validates a YAML configuration file, expanding ${ENV_VAR} placeholders.
@@ -177,6 +218,7 @@ func Default() *Config {
 			BaseURL:             "http://127.0.0.1:8000",
 			ChatTask:            "response_generate",
 			GlanceTask:          "group_glance",
+			MemeTask:            "meme_learn",
 			CaptionTask:         "image_caption",
 			ImageTask:           "image_generate",
 			ChunkTimeoutSeconds: 60,
@@ -209,6 +251,19 @@ func Default() *Config {
 			BashTimeoutSeconds:          60,
 			MaxConcurrentBackground:     4,
 		},
+		Meme: MemeConfig{
+			Enabled:                   boolPtr(true),
+			MinMessagesPerBatch:       12,
+			IdleFlushMinMessages:      6,
+			IdleFlushMinutes:          5,
+			LearnCooldownSeconds:      120,
+			JargonThresholds:          []int{3, 8, 20, 60},
+			JargonMaxInject:           6,
+			ExpressionMaxInject:       2,
+			ExpressionCooldownSeconds: 900,
+			ExpressionSelfReflect:     boolPtr(true),
+			MaxInjectChars:            650,
+		},
 	}
 }
 
@@ -240,6 +295,39 @@ func (c *Config) Validate() error {
 	}
 	if c.Guard.MaxConcurrentBackground <= 0 {
 		c.Guard.MaxConcurrentBackground = 4
+	}
+	if c.Meme.Enabled == nil {
+		c.Meme.Enabled = boolPtr(true)
+	}
+	if c.Meme.ExpressionSelfReflect == nil {
+		c.Meme.ExpressionSelfReflect = boolPtr(true)
+	}
+	if c.Meme.MinMessagesPerBatch <= 0 {
+		c.Meme.MinMessagesPerBatch = 12
+	}
+	if c.Meme.IdleFlushMinMessages <= 0 {
+		c.Meme.IdleFlushMinMessages = 6
+	}
+	if c.Meme.IdleFlushMinutes <= 0 {
+		c.Meme.IdleFlushMinutes = 5
+	}
+	if c.Meme.LearnCooldownSeconds <= 0 {
+		c.Meme.LearnCooldownSeconds = 120
+	}
+	if len(c.Meme.JargonThresholds) == 0 {
+		c.Meme.JargonThresholds = []int{3, 8, 20, 60}
+	}
+	if c.Meme.JargonMaxInject <= 0 {
+		c.Meme.JargonMaxInject = 6
+	}
+	if c.Meme.ExpressionMaxInject <= 0 {
+		c.Meme.ExpressionMaxInject = 2
+	}
+	if c.Meme.ExpressionCooldownSeconds <= 0 {
+		c.Meme.ExpressionCooldownSeconds = 900
+	}
+	if c.Meme.MaxInjectChars <= 0 {
+		c.Meme.MaxInjectChars = 650
 	}
 	return nil
 }

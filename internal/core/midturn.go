@@ -139,6 +139,7 @@ func (b *Being) takeFlushedActiveTurn(inbox *activeTurnInbox) []Event {
 }
 
 func (b *Being) persistEvents(batch []Event) {
+	observed := make(map[string]bool)
 	for _, ev := range batch {
 		role := "event"
 		if ev.Kind == "message" || ev.Kind == "poke" {
@@ -156,6 +157,14 @@ func (b *Being) persistEvents(batch []Event) {
 			MediaJSON: memory.EncodeMedia(ev.Media),
 			Timestamp: ev.Timestamp,
 		})
+		if role == "user" && ev.Kind == "message" && ev.Channel != "" && ev.Channel != "internal" {
+			observed[ev.Channel] = true
+		}
+	}
+	if b.Meme != nil {
+		for ch := range observed {
+			b.Meme.ObserveChannel(b.baseContext(), ch)
+		}
 	}
 }
 
