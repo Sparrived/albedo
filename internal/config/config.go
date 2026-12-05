@@ -35,6 +35,7 @@ type LLMConfig struct {
 	AdminAPIKey         string  `yaml:"admin_api_key"` // optional AMKR workspace panel/admin key for create-only task auto-sync
 	Workspace           string  `yaml:"workspace"`
 	ChatTask            string  `yaml:"chat_task"`
+	WorkerTask          string  `yaml:"worker_task"`  // optional fast tool-use model for async spawn_task workers; falls back to ChatTask
 	GlanceTask          string  `yaml:"glance_task"`  // optional fast/cheap task for ambient group glance; falls back to ChatTask
 	CaptionTask         string  `yaml:"caption_task"` // vision task for one-time sticker captioning; falls back to ChatTask
 	ImageTask           string  `yaml:"image_task"`
@@ -47,7 +48,7 @@ type LLMConfig struct {
 func (c LLMConfig) TaskNames() []string {
 	seen := make(map[string]bool)
 	var out []string
-	for _, name := range []string{c.ChatTask, c.GlanceTask, c.CaptionTask, c.ImageTask} {
+	for _, name := range []string{c.ChatTask, c.WorkerTask, c.GlanceTask, c.CaptionTask, c.ImageTask} {
 		name = strings.TrimSpace(name)
 		if name != "" && !seen[name] {
 			seen[name] = true

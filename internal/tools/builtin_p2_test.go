@@ -92,4 +92,20 @@ func TestSendMessagePersistsMediaJSONAndMemoryReadQueryFilters(t *testing.T) {
 	if _, err := sensor.ParseFeedXML("NASA APOD", []byte("<!doctype html><html><body>Moved</body></html>")); err == nil || !strings.Contains(err.Error(), "HTML") {
 		t.Fatalf("expected clear HTML rejection error, got %v", err)
 	}
+
+	// 4. search_history with has_media=true returns persisted image paths directly
+	shArgs, _ := json.Marshal(map[string]any{"channel": "qq:group:100", "has_media": true})
+	shRes := being.Tools.Execute(context.Background(), tc, "search_history", string(shArgs))
+	if shRes.IsError || !strings.Contains(shRes.Output, "test_out.png") {
+		t.Fatalf("expected search_history has_media=true to include test_out.png, got %q", shRes.Output)
+	}
+
+	// 5. read_image supports batch paths in a single call
+	img2Path := filepath.Join(imgDir, "test_out_2.png")
+	_ = os.WriteFile(img2Path, []byte("\x89PNG\r\n\x1a\nfake2"), 0o644)
+	riArgs, _ := json.Marshal(map[string]any{"paths": []string{"~/generated/test_out.png", "~/generated/test_out_2.png"}})
+	riRes := being.Tools.Execute(context.Background(), tc, "read_image", string(riArgs))
+	if riRes.IsError || len(riRes.ImagePaths) != 2 {
+		t.Fatalf("expected 2 loaded images from batch read_image, got err=%v paths=%v out=%q", riRes.IsError, riRes.ImagePaths, riRes.Output)
+	}
 }

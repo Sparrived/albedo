@@ -693,12 +693,13 @@ func (t *searchHistoryTool) Definition() llm.ToolDefinition {
 		Type: "function",
 		Function: llm.ToolFunction{
 			Name:        "search_history",
-			Description: "全文检索过去的对话与事件归档（支持多关键词、按发言人、按通道、按最近天数筛选，SQLite FTS5 + 中文子串回退）。",
+			Description: "全文检索过去的对话与事件归档（自动附带消息里的图片/文件缓存路径，支持多关键词、按发言人、按通道、按最近天数及 has_media 只搜带图记录筛选）。",
 			Parameters: schema(map[string]any{
-				"query":      map[string]any{"type": "string", "description": "检索关键词（多个词可用空格分隔；若按人/时间筛选可留空）"},
+				"query":      map[string]any{"type": "string", "description": "检索关键词（多个词可用空格分隔；若按人/时间/has_media 筛选可留空）"},
 				"actor":      map[string]any{"type": "string", "description": "可选：按发言人昵称或 QQ 号筛选"},
 				"channel":    map[string]any{"type": "string", "description": "可选：限定某个通道"},
 				"since_days": map[string]any{"type": "integer", "description": "可选：仅查最近 N 天内的记录（如 7 / 30）"},
+				"has_media":  map[string]any{"type": "boolean", "description": "可选：设为 true 时只返回附带图片/表情包/文件的记录（找群友发过的图一步到位）"},
 				"limit":      map[string]any{"type": "integer", "description": "返回条数（默认 15，最大 40）"},
 			}),
 		},
@@ -711,6 +712,7 @@ func (t *searchHistoryTool) Execute(_ context.Context, tc *core.TurnContext, raw
 		Actor     string `json:"actor"`
 		Channel   string `json:"channel"`
 		SinceDays int    `json:"since_days"`
+		HasMedia  bool   `json:"has_media"`
 		Limit     int    `json:"limit"`
 	}
 	if err := json.Unmarshal(raw, &args); err != nil {
@@ -720,7 +722,7 @@ func (t *searchHistoryTool) Execute(_ context.Context, tc *core.TurnContext, raw
 	if args.SinceDays > 0 {
 		since = time.Now().UTC().Add(-time.Duration(args.SinceDays) * 24 * time.Hour)
 	}
-	items, err := tc.Being.Store.SearchHistoryFiltered(args.Query, args.Channel, args.Actor, since, args.Limit)
+	items, err := tc.Being.Store.SearchHistoryWithMedia(args.Query, args.Channel, args.Actor, since, args.HasMedia, args.Limit)
 	if err != nil {
 		return core.ToolResult{Output: err.Error(), IsError: true}
 	}
@@ -734,9 +736,54 @@ func (t *searchHistoryTool) Execute(_ context.Context, tc *core.TurnContext, raw
 		if who == "" {
 			who = h.ActorID
 		}
-		lines = append(lines, fmt.Sprintf("[%s | %s | %s] %s", h.Timestamp.In(loc).Format("2006-01-02 15:04"), h.Channel, who, h.Content))
+		body := strings.TrimSpace(h.Content)
+		if mediaNote := formatSearchMedia(h.MediaJSON); mediaNote != "" {
+			if body != "" {
+				body += " " + mediaNote
+			} else {
+				body = mediaNote
+			}
+		}
+		lines = append(lines, fmt.Sprintf("[%s | %s | %s] %s", h.Timestamp.In(loc).Format("2006-01-02 15:04"), h.Channel, who, body))
 	}
 	return core.ToolResult{Output: strings.Join(lines, "\n")}
+}
+
+func formatSearchMedia(mediaJSON string) string {
+	trimmed := strings.TrimSpace(mediaJSON)
+	if trimmed == "" || trimmed == "[]" || trimmed == "null" {
+		return ""
+	}
+	var items []core.MediaAttachment
+	if err := json.Unmarshal([]byte(trimmed), &items); err != nil || len(items) == 0 {
+		return ""
+	}
+	var notes []string
+	for _, m := range items {
+		switch m.Kind {
+		case "image":
+			if m.Path != "" {
+				notes = append(notes, fmt.Sprintf("[图片: %s]", m.Path))
+			}
+		case "sticker":
+			capText := strings.TrimSpace(m.Caption)
+			if capText == "" {
+				capText = "动画表情"
+			}
+			if m.Path != "" {
+				notes = append(notes, fmt.Sprintf("[表情包: %s | 缓存: %s]", capText, m.Path))
+			} else {
+				notes = append(notes, fmt.Sprintf("[表情包: %s]", capText))
+			}
+		case "file":
+			if m.Path != "" {
+				notes = append(notes, fmt.Sprintf("[文件: %s | 路径: %s]", m.Name, m.Path))
+			} else if m.Name != "" {
+				notes = append(notes, fmt.Sprintf("[文件: %s]", m.Name))
+			}
+		}
+	}
+	return strings.Join(notes, " ")
 }
 
 // ---------------------------------------------------------------------------

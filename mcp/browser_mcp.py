@@ -407,9 +407,12 @@ class BrowserSession:
                 if args.get("new_tab") and self._ctx is not None:
                     page = await self._ctx.new_page()
                     self._page = page
-                await page.goto(url, wait_until="domcontentloaded", timeout=25_000)
+                try:
+                    await page.goto(url, wait_until="domcontentloaded", timeout=15_000)
+                except Exception:
+                    await page.goto(url, wait_until="commit", timeout=10_000)
                 with contextlib.suppress(Exception):
-                    await page.wait_for_load_state("networkidle", timeout=4_000)
+                    await page.wait_for_load_state("networkidle", timeout=1_500)
                 snap = await self._format_snapshot(page)
                 return {"content": [{"type": "text", "text": snap}]}
 

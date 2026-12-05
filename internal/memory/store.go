@@ -238,18 +238,24 @@ func (s *Store) SearchHistory(query, channel string, limit int) ([]HistoryEntry,
 
 // SearchHistoryFiltered searches archived events with optional keyword(s), channel, actor, and start time filters.
 func (s *Store) SearchHistoryFiltered(query, channel, actor string, since time.Time, limit int) ([]HistoryEntry, error) {
+	return s.SearchHistoryWithMedia(query, channel, actor, since, false, limit)
+}
+
+// SearchHistoryWithMedia searches archived events with optional keyword(s), channel, actor,
+// start time, and hasMedia filters.
+func (s *Store) SearchHistoryWithMedia(query, channel, actor string, since time.Time, hasMedia bool, limit int) ([]HistoryEntry, error) {
 	query = strings.TrimSpace(query)
 	channel = strings.TrimSpace(channel)
 	actor = strings.TrimSpace(actor)
-	if query == "" && channel == "" && actor == "" && since.IsZero() {
+	if query == "" && channel == "" && actor == "" && since.IsZero() && !hasMedia {
 		return nil, nil
 	}
 	if limit <= 0 || limit > 50 {
 		limit = 20
 	}
 
-	// Try FTS5 first when there is a plain query without extra actor/time filters.
-	if query != "" && actor == "" && since.IsZero() && !strings.Contains(query, " ") {
+	// Try FTS5 first when there is a plain query without extra actor/time/media filters.
+	if query != "" && actor == "" && since.IsZero() && !hasMedia && !strings.Contains(query, " ") {
 		ftsQuery := `"` + strings.ReplaceAll(query, `"`, `""`) + `"`
 		var rows *sql.Rows
 		var err error
@@ -279,7 +285,7 @@ func (s *Store) SearchHistoryFiltered(query, channel, actor string, since time.T
 		}
 	}
 
-	// Flexible SQL fallback supporting multi-term CJK substrings + actor/channel/since filters.
+	// Flexible SQL fallback supporting multi-term CJK substrings + actor/channel/since/media filters.
 	var conds []string
 	var args []any
 	if channel != "" {
@@ -295,10 +301,13 @@ func (s *Store) SearchHistoryFiltered(query, channel, actor string, since time.T
 		conds = append(conds, "ts >= ?")
 		args = append(args, since.UTC().Format(time.RFC3339Nano))
 	}
+	if hasMedia {
+		conds = append(conds, "media_json NOT IN ('', '[]', 'null')")
+	}
 	for _, tok := range strings.Fields(query) {
 		like := "%" + tok + "%"
-		conds = append(conds, "(content LIKE ? OR actor_name LIKE ?)")
-		args = append(args, like, like)
+		conds = append(conds, "(content LIKE ? OR actor_name LIKE ? OR media_json LIKE ?)")
+		args = append(args, like, like, like)
 	}
 	sqlStr := `SELECT id, source, channel, role, actor_id, actor_name, kind, content, media_json, ts FROM events`
 	if len(conds) > 0 {

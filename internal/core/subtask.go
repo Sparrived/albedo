@@ -118,8 +118,22 @@ func (b *Being) RunBackgroundTask(req BackgroundTaskRequest) {
 	var totalPrompt int
 	var finalText string
 	var runErr error
+	var llmDur time.Duration
+	var toolDur time.Duration
+	stepsUsed := 0
+
+	workerModel := strings.TrimSpace(b.Config.LLM.WorkerTask)
+	if workerModel == "" {
+		workerModel = b.Config.LLM.ChatTask
+	}
+	b.captionMu.Lock()
+	if workerModel != b.Config.LLM.ChatTask && time.Now().Before(b.workerUnboundUntil) {
+		workerModel = b.Config.LLM.ChatTask
+	}
+	b.captionMu.Unlock()
 
 	for step := 0; step < maxSteps; step++ {
+		stepsUsed = step + 1
 		if ctx.Err() != nil {
 			runErr = ctx.Err()
 			break
@@ -127,12 +141,27 @@ func (b *Being) RunBackgroundTask(req BackgroundTaskRequest) {
 		if step > 0 {
 			pruneOldVisionMessages(messages, 2)
 		}
+		llmStart := time.Now()
 		res, err := b.LLM.Chat(ctx, llm.ChatRequest{
-			Model:        b.Config.LLM.ChatTask,
+			Model:        workerModel,
 			SystemPrompt: sys.String(),
 			Messages:     messages,
 			Tools:        workerDefs,
 		})
+		if err != nil && workerModel != b.Config.LLM.ChatTask && isUnconfiguredTaskErr(err) {
+			b.captionMu.Lock()
+			b.workerUnboundUntil = time.Now().Add(30 * time.Minute)
+			b.captionMu.Unlock()
+			b.Logger.Info("worker_task not bound in AMKR yet, falling back to chat_task for 30m", "task", workerModel, "fallback", b.Config.LLM.ChatTask)
+			workerModel = b.Config.LLM.ChatTask
+			res, err = b.LLM.Chat(ctx, llm.ChatRequest{
+				Model:        workerModel,
+				SystemPrompt: sys.String(),
+				Messages:     messages,
+				Tools:        workerDefs,
+			})
+		}
+		llmDur += time.Since(llmStart)
 		if err != nil {
 			runErr = err
 			break
@@ -148,6 +177,9 @@ func (b *Being) RunBackgroundTask(req BackgroundTaskRequest) {
 		wireCalls := make([]llm.WireToolCall, 0, len(res.ToolCalls))
 		for _, call := range res.ToolCalls {
 			wireCalls = append(wireCalls, call.ToWire())
+			if !excluded[call.Name] {
+				calledTools = append(calledTools, call.Name)
+			}
 		}
 		messages = append(messages, llm.Message{
 			Role:      "assistant",
@@ -155,20 +187,13 @@ func (b *Being) RunBackgroundTask(req BackgroundTaskRequest) {
 			ToolCalls: wireCalls,
 		})
 
+		results, stepToolDur := b.executeToolBatch(ctx, tc, res.ToolCalls, excluded)
+		toolDur += stepToolDur
+
 		var visionPaths []string
 		var audioPaths []string
-		for _, call := range res.ToolCalls {
-			if excluded[call.Name] {
-				messages = append(messages, llm.Message{
-					Role:       "tool",
-					ToolCallID: call.ID,
-					Name:       call.Name,
-					Content:    "后台分身不能直接调用该工具，请把结果写进最终摘要交回主意识处理。",
-				})
-				continue
-			}
-			calledTools = append(calledTools, call.Name)
-			result := b.Tools.Execute(ctx, tc, call.Name, call.Arguments)
+		for i, call := range res.ToolCalls {
+			result := results[i]
 			out := result.Output
 			if len(out) > 12000 {
 				out = out[:12000] + "\n...(工具输出已截断)"
@@ -225,10 +250,14 @@ func (b *Being) RunBackgroundTask(req BackgroundTaskRequest) {
 		"background task finished",
 		"task_id", req.TaskID,
 		"channel", targetCh,
+		"model", workerModel,
 		"status", status,
+		"steps", stepsUsed,
 		"tools", len(calledTools),
 		"prompt", totalPrompt,
-		"elapsed_sec", int(time.Since(started).Seconds()),
+		"elapsed_ms", time.Since(started).Milliseconds(),
+		"llm_ms", llmDur.Milliseconds(),
+		"tool_ms", toolDur.Milliseconds(),
 	)
 
 	summary := fmt.Sprintf(

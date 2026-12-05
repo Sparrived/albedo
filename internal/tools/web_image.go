@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Sparrived/albedo/internal/channel"
@@ -42,7 +43,8 @@ var (
 	scriptStyleRe = regexp.MustCompile(`(?is)<(script|style|noscript)[^>]*>.*?</(script|style|noscript)>`)
 	htmlTagRe     = regexp.MustCompile(`<[^>]+>`)
 	multiSpaceRe  = regexp.MustCompile(`[ \t]+`)
-	multiNewline  = regexp.MustCompile(`\n{3,}`)
+	multiNewline = regexp.MustCompile(`\n{3,}`)
+	githubRepoRe = regexp.MustCompile(`^https?://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/?$`)
 )
 
 func (t *webFetchTool) Execute(ctx context.Context, _ *core.TurnContext, raw json.RawMessage) core.ToolResult {
@@ -57,6 +59,19 @@ func (t *webFetchTool) Execute(ctx context.Context, _ *core.TurnContext, raw jso
 	if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
 		return core.ToolResult{Output: "仅支持 http:// 或 https:// URL", IsError: true}
 	}
+	limit := args.MaxChars
+	if limit <= 0 || limit > 24000 {
+		limit = 12000
+	}
+
+	// Fast-path for GitHub repository root URLs: fetch compact API metadata + raw README concurrently
+	// instead of downloading and regex-stripping a heavy 500KB HTML page.
+	if m := githubRepoRe.FindStringSubmatch(u); len(m) == 3 {
+		if out, ok := fetchGitHubRepoFast(ctx, m[1], strings.TrimSuffix(m[2], ".git"), limit); ok {
+			return core.ToolResult{Output: out}
+		}
+	}
+
 	reqCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, u, nil)
@@ -83,14 +98,92 @@ func (t *webFetchTool) Execute(ctx context.Context, _ *core.TurnContext, raw jso
 		text = multiNewline.ReplaceAllString(text, "\n\n")
 		text = strings.TrimSpace(text)
 	}
-	limit := args.MaxChars
-	if limit <= 0 || limit > 24000 {
-		limit = 12000
-	}
 	if r := []rune(text); len(r) > limit {
 		text = string(r[:limit]) + "\n...(内容过长已截断)"
 	}
 	return core.ToolResult{Output: fmt.Sprintf("HTTP %d\n%s", resp.StatusCode, text)}
+}
+
+func fetchGitHubRepoFast(ctx context.Context, owner, repo string, limit int) (string, bool) {
+	reqCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+
+	var metaSummary string
+	var readmeText string
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, fmt.Sprintf("https://api.github.com/repos/%s/%s", owner, repo), nil)
+		if err != nil {
+			return
+		}
+		req.Header.Set("User-Agent", "Albedo/1.0")
+		req.Header.Set("Accept", "application/vnd.github+json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil || resp.StatusCode >= 400 {
+			if resp != nil {
+				resp.Body.Close()
+			}
+			return
+		}
+		defer resp.Body.Close()
+		var meta struct {
+			FullName    string   `json:"full_name"`
+			Description string   `json:"description"`
+			Language    string   `json:"language"`
+			Stars       int      `json:"stargazers_count"`
+			Topics      []string `json:"topics"`
+			PushedAt    string   `json:"pushed_at"`
+		}
+		if json.NewDecoder(io.LimitReader(resp.Body, 128*1024)).Decode(&meta) == nil && meta.FullName != "" {
+			metaSummary = fmt.Sprintf("GitHub Repo: %s | Stars: %d | Language: %s | Updated: %s\nDescription: %s",
+				meta.FullName, meta.Stars, meta.Language, meta.PushedAt, meta.Description)
+			if len(meta.Topics) > 0 {
+				metaSummary += "\nTopics: " + strings.Join(meta.Topics, ", ")
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for _, fname := range []string{"README.md", "readme.md"} {
+			req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, fmt.Sprintf("https://raw.githubusercontent.com/%s/%s/HEAD/%s", owner, repo, fname), nil)
+			if err != nil {
+				continue
+			}
+			req.Header.Set("User-Agent", "Albedo/1.0")
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				continue
+			}
+			raw, rerr := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+			resp.Body.Close()
+			if resp.StatusCode == http.StatusOK && rerr == nil && len(raw) > 0 {
+				readmeText = strings.TrimSpace(string(raw))
+				return
+			}
+		}
+	}()
+	wg.Wait()
+
+	if metaSummary == "" && readmeText == "" {
+		return "", false
+	}
+	var out strings.Builder
+	out.WriteString("HTTP 200 (GitHub Fast-Path)\n")
+	if metaSummary != "" {
+		out.WriteString(metaSummary)
+		out.WriteString("\n\n")
+	}
+	if readmeText != "" {
+		out.WriteString("## README\n")
+		out.WriteString(readmeText)
+	}
+	text := out.String()
+	if r := []rune(text); len(r) > limit {
+		text = string(r[:limit]) + "\n...(内容过长已截断)"
+	}
+	return text, true
 }
 
 // ---------------------------------------------------------------------------
@@ -104,28 +197,58 @@ func (t *readImageTool) Definition() llm.ToolDefinition {
 		Type: "function",
 		Function: llm.ToolFunction{
 			Name:        "read_image",
-			Description: "把你家目录、立绘库或缓存中的一张本地图片读进视觉通道直接查看。",
+			Description: "把你家目录、立绘库或缓存中的一张或多张本地图片读进视觉通道直接查看（支持 path 单张或 paths 批量一次读最多 6 张）。",
 			Parameters: schema(map[string]any{
-				"path": map[string]any{"type": "string", "description": "本地图片路径（支持 ~/ 开头）"},
-			}, "path"),
+				"path":  map[string]any{"type": "string", "description": "单张本地图片路径（支持 ~/ 开头，与 paths 二选一）"},
+				"paths": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：批量一次查看的多张本地图片路径（最多 6 张）"},
+			}),
 		},
 	}
 }
 
 func (t *readImageTool) Execute(_ context.Context, tc *core.TurnContext, raw json.RawMessage) core.ToolResult {
 	var args struct {
-		Path string `json:"path"`
+		Path  string   `json:"path"`
+		Paths []string `json:"paths"`
 	}
 	if err := json.Unmarshal(raw, &args); err != nil {
 		return core.ToolResult{Output: err.Error(), IsError: true}
 	}
-	resolved, err := resolveReadableMediaPath(tc.Being, args.Path)
-	if err != nil {
-		return core.ToolResult{Output: err.Error(), IsError: true}
+	var rawPaths []string
+	if p := strings.TrimSpace(args.Path); p != "" {
+		rawPaths = append(rawPaths, p)
+	}
+	for _, p := range args.Paths {
+		if p = strings.TrimSpace(p); p != "" {
+			rawPaths = append(rawPaths, p)
+		}
+	}
+	if len(rawPaths) == 0 {
+		return core.ToolResult{Output: "path 或 paths 不能为空", IsError: true}
+	}
+	if len(rawPaths) > 6 {
+		rawPaths = rawPaths[:6]
+	}
+	var resolved []string
+	var errs []string
+	for _, p := range rawPaths {
+		rp, err := resolveReadableMediaPath(tc.Being, p)
+		if err != nil {
+			errs = append(errs, err.Error())
+			continue
+		}
+		resolved = append(resolved, rp)
+	}
+	if len(resolved) == 0 {
+		return core.ToolResult{Output: strings.Join(errs, "; "), IsError: true}
+	}
+	out := "已加载图片到视觉通道: " + strings.Join(resolved, ", ")
+	if len(errs) > 0 {
+		out += "（部分跳过：" + strings.Join(errs, "; ") + "）"
 	}
 	return core.ToolResult{
-		Output:     "已加载图片到视觉通道: " + resolved,
-		ImagePaths: []string{resolved},
+		Output:     out,
+		ImagePaths: resolved,
 	}
 }
 

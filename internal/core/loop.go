@@ -64,6 +64,7 @@ type Being struct {
 	captionFailedUntil  map[string]time.Time
 	captionUnboundUntil time.Time
 	glanceUnboundUntil  time.Time
+	workerUnboundUntil  time.Time
 }
 
 type stickerCaptionJob struct {
@@ -598,18 +599,24 @@ func (b *Being) ProcessBatch(ctx context.Context, batch []Event) {
 	var calledTools []string
 	var lastThought string
 	turnStarted := time.Now()
+	var llmDur time.Duration
+	var toolDur time.Duration
+	stepsUsed := 0
 	longTurnHintSent := false
 
 	for step := 0; step < maxSteps; step++ {
+		stepsUsed = step + 1
 		if step > 0 {
 			pruneOldVisionMessages(messages, 2)
 		}
+		llmStart := time.Now()
 		res, err := b.LLM.Chat(ctx, llm.ChatRequest{
 			Model:        b.Config.LLM.ChatTask,
 			SystemPrompt: systemPrompt,
 			Messages:     messages,
 			Tools:        toolDefs,
 		})
+		llmDur += time.Since(llmStart)
 		if err != nil {
 			b.Logger.Error("llm chat failed", "step", step, "channel", primary.Channel, "err", err)
 			if primary.Kind == "wake_due" && tc.SentCount == 0 && !containsTool(calledTools, "schedule_wake") {
@@ -633,6 +640,7 @@ func (b *Being) ProcessBatch(ctx context.Context, batch []Event) {
 		wireCalls := make([]llm.WireToolCall, 0, len(res.ToolCalls))
 		for _, call := range res.ToolCalls {
 			wireCalls = append(wireCalls, call.ToWire())
+			calledTools = append(calledTools, call.Name)
 		}
 		messages = append(messages, llm.Message{
 			Role:      "assistant",
@@ -640,12 +648,14 @@ func (b *Being) ProcessBatch(ctx context.Context, batch []Event) {
 			ToolCalls: wireCalls,
 		})
 
+		results, stepToolDur := b.executeToolBatch(ctx, tc, res.ToolCalls, nil)
+		toolDur += stepToolDur
+
 		var visionPaths []string
 		var audioPaths []string
 		allEndTurn := true
-		for _, call := range res.ToolCalls {
-			calledTools = append(calledTools, call.Name)
-			result := b.Tools.Execute(ctx, tc, call.Name, call.Arguments)
+		for i, call := range res.ToolCalls {
+			result := results[i]
 			if result.IsError || !result.EndTurn {
 				allEndTurn = false
 			}
@@ -713,6 +723,10 @@ func (b *Being) ProcessBatch(ctx context.Context, batch []Event) {
 		"channel", primary.Channel,
 		"source", primary.Source,
 		"kind", primary.Kind,
+		"steps", stepsUsed,
+		"elapsed_ms", time.Since(turnStarted).Milliseconds(),
+		"llm_ms", llmDur.Milliseconds(),
+		"tool_ms", toolDur.Milliseconds(),
 		"tools", calledTools,
 		"prompt", totalPrompt,
 		"cached", totalCached,

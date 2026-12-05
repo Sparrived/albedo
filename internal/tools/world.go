@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Sparrived/albedo/internal/core"
@@ -220,11 +221,12 @@ func (t *webSearchTool) Definition() llm.ToolDefinition {
 		Type: "function",
 		Function: llm.ToolFunction{
 			Name:        "web_search",
-			Description: "在互联网上搜索实时信息、资料、新闻或文档，返回标题、链接与摘要。",
+			Description: "在互联网上搜索实时信息、资料、新闻或文档，返回快速摘要、标题、链接与正文片段。支持单条 query 或用 queries 一次并发搜最多 4 个关键词。",
 			Parameters: schema(map[string]any{
-				"query": map[string]any{"type": "string", "description": "搜索关键词"},
-				"limit": map[string]any{"type": "integer", "description": "返回结果条数（默认 6，最大 12）"},
-			}, "query"),
+				"query":   map[string]any{"type": "string", "description": "单条搜索关键词（与 queries 二选一）"},
+				"queries": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：批量并发搜索的关键词列表（最多 4 条），比连续多轮搜快得多"},
+				"limit":   map[string]any{"type": "integer", "description": "每条搜索返回结果条数（默认 6，最大 12）"},
+			}),
 		},
 	}
 }
@@ -237,47 +239,99 @@ type searchHit struct {
 
 func (t *webSearchTool) Execute(ctx context.Context, tc *core.TurnContext, raw json.RawMessage) core.ToolResult {
 	var args struct {
-		Query string `json:"query"`
-		Limit int    `json:"limit"`
+		Query   string   `json:"query"`
+		Queries []string `json:"queries"`
+		Limit   int      `json:"limit"`
 	}
-	if err := json.Unmarshal(raw, &args); err != nil || strings.TrimSpace(args.Query) == "" {
-		return core.ToolResult{Output: "query 不能为空", IsError: true}
+	if err := json.Unmarshal(raw, &args); err != nil {
+		return core.ToolResult{Output: err.Error(), IsError: true}
+	}
+	var qs []string
+	if q := strings.TrimSpace(args.Query); q != "" {
+		qs = append(qs, q)
+	}
+	for _, q := range args.Queries {
+		if q = strings.TrimSpace(q); q != "" {
+			qs = append(qs, q)
+		}
+	}
+	if len(qs) == 0 {
+		return core.ToolResult{Output: "query 或 queries 不能为空", IsError: true}
+	}
+	if len(qs) > 4 {
+		qs = qs[:4]
 	}
 	limit := args.Limit
 	if limit <= 0 || limit > 12 {
 		limit = 6
 	}
 
-	reqCtx, cancel := context.WithTimeout(ctx, 18*time.Second)
+	reqCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 
-	var hits []searchHit
-	var err error
-	if key := strings.TrimSpace(tc.Being.Config.Sensors.TavilyAPIKey); key != "" {
-		hits, err = searchTavily(reqCtx, key, args.Query, limit)
-	} else if ep := strings.TrimSpace(tc.Being.Config.Sensors.SearchEndpoint); ep != "" {
-		hits, err = searchSearXNG(reqCtx, ep, args.Query, limit)
-	} else {
-		hits, err = searchDuckDuckGoHTML(reqCtx, args.Query, limit)
-	}
-	if err != nil {
-		return core.ToolResult{Output: "搜索失败: " + err.Error(), IsError: true}
-	}
-	if len(hits) == 0 {
-		return core.ToolResult{Output: "没有搜到直接匹配的结果，可以换个关键词试试。"}
-	}
-	var lines []string
-	for i, h := range hits {
-		entry := fmt.Sprintf("%d. %s\n   %s", i+1, h.Title, h.URL)
-		if h.Snippet != "" {
-			entry += "\n   " + h.Snippet
+	runOne := func(q string) (string, []searchHit, error) {
+		if key := strings.TrimSpace(tc.Being.Config.Sensors.TavilyAPIKey); key != "" {
+			return searchTavilyWithAnswer(reqCtx, key, q, limit)
 		}
-		lines = append(lines, entry)
+		if ep := strings.TrimSpace(tc.Being.Config.Sensors.SearchEndpoint); ep != "" {
+			h, err := searchSearXNG(reqCtx, ep, q, limit)
+			return "", h, err
+		}
+		h, err := searchDuckDuckGoHTML(reqCtx, q, limit)
+		return "", h, err
 	}
-	return core.ToolResult{Output: strings.Join(lines, "\n")}
+
+	formatResult := func(answer string, hits []searchHit) string {
+		var lines []string
+		if strings.TrimSpace(answer) != "" {
+			lines = append(lines, "【快速摘要】"+strings.TrimSpace(answer))
+		}
+		for i, h := range hits {
+			entry := fmt.Sprintf("%d. %s\n   %s", i+1, h.Title, h.URL)
+			if h.Snippet != "" {
+				entry += "\n   " + h.Snippet
+			}
+			lines = append(lines, entry)
+		}
+		if len(lines) == 0 {
+			return "没有搜到直接匹配的结果，可以换个关键词试试。"
+		}
+		return strings.Join(lines, "\n")
+	}
+
+	if len(qs) == 1 {
+		ans, hits, err := runOne(qs[0])
+		if err != nil {
+			return core.ToolResult{Output: "搜索失败: " + err.Error(), IsError: true}
+		}
+		return core.ToolResult{Output: formatResult(ans, hits)}
+	}
+
+	sections := make([]string, len(qs))
+	var wg sync.WaitGroup
+	for i, q := range qs {
+		idx, query := i, q
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ans, hits, err := runOne(query)
+			if err != nil {
+				sections[idx] = fmt.Sprintf("### 搜索：%s\n搜索失败: %v", query, err)
+				return
+			}
+			sections[idx] = fmt.Sprintf("### 搜索：%s\n%s", query, formatResult(ans, hits))
+		}()
+	}
+	wg.Wait()
+	return core.ToolResult{Output: strings.Join(sections, "\n\n")}
 }
 
 func searchTavily(ctx context.Context, apiKey, query string, limit int) ([]searchHit, error) {
+	_, hits, err := searchTavilyWithAnswer(ctx, apiKey, query, limit)
+	return hits, err
+}
+
+func searchTavilyWithAnswer(ctx context.Context, apiKey, query string, limit int) (string, []searchHit, error) {
 	if limit <= 0 {
 		limit = 5
 	}
@@ -290,26 +344,27 @@ func searchTavily(ctx context.Context, apiKey, query string, limit int) ([]searc
 		"topic":          "general",
 		"search_depth":   "basic",
 		"max_results":    limit,
-		"include_answer": false,
+		"include_answer": true,
 	})
 	if err != nil {
-		return nil, err
+		return "", nil, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, tavilySearchURL, bytes.NewReader(payload))
 	if err != nil {
-		return nil, err
+		return "", nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return nil, err
+		return "", nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return nil, fmt.Errorf("tavily HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return "", nil, fmt.Errorf("tavily HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	var doc struct {
+		Answer  string `json:"answer"`
 		Results []struct {
 			Title   string `json:"title"`
 			URL     string `json:"url"`
@@ -317,7 +372,7 @@ func searchTavily(ctx context.Context, apiKey, query string, limit int) ([]searc
 		} `json:"results"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 512*1024)).Decode(&doc); err != nil {
-		return nil, err
+		return "", nil, err
 	}
 	hits := make([]searchHit, 0, len(doc.Results))
 	for _, r := range doc.Results {
@@ -334,7 +389,8 @@ func searchTavily(ctx context.Context, apiKey, query string, limit int) ([]searc
 			Snippet: snippet,
 		})
 	}
-	return hits, nil
+	answer := strings.TrimSpace(multiSpaceRe.ReplaceAllString(doc.Answer, " "))
+	return answer, hits, nil
 }
 
 func searchSearXNG(ctx context.Context, endpoint, query string, limit int) ([]searchHit, error) {
