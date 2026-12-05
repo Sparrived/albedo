@@ -18,30 +18,9 @@ var (
 	reWhitespace = regexp.MustCompile(`\s+`)
 )
 
-var zhStopwords = map[string]bool{
-	"什么": true, "怎么": true, "为什么": true, "这个": true, "那个": true, "这些": true, "那些": true,
-	"我们": true, "你们": true, "他们": true, "自己": true, "可以": true, "不是": true, "没有": true,
-	"就是": true, "还是": true, "或者": true, "因为": true, "所以": true, "但是": true, "如果": true,
-	"已经": true, "现在": true, "时候": true, "大家": true, "一下": true, "真的": true, "感觉": true,
-	"觉得": true, "知道": true, "应该": true, "可能": true, "这么": true, "那么": true, "东西": true,
-	"说话": true, "群友": true, "别人": true, "有人": true, "然后": true,
-}
-
 // NormalizeTerm trims whitespace, lowercases, and collapses internal whitespace for jargon keys.
 func NormalizeTerm(s string) string {
 	return strings.ToLower(strings.TrimSpace(reWhitespace.ReplaceAllString(s, " ")))
-}
-
-// NormalizeStyle strips punctuation, symbols, and whitespace and lowercases text for dedup/echo checks.
-func NormalizeStyle(s string) string {
-	var b strings.Builder
-	for _, r := range strings.ToLower(strings.TrimSpace(s)) {
-		if unicode.IsSpace(r) || unicode.IsPunct(r) || unicode.IsSymbol(r) {
-			continue
-		}
-		b.WriteRune(r)
-	}
-	return b.String()
 }
 
 func isASCIIAlnum(r rune) bool {
@@ -80,7 +59,7 @@ func hasOnlyCJK(s string) bool {
 	return true
 }
 
-// MatchesTerm performs boundary-safe matching of a jargon or trigger term in text.
+// MatchesTerm performs boundary-safe matching of a jargon term in text.
 //   - ASCII-only terms (e.g. "gg", "6") require non-alphanumeric boundaries on both ends.
 //   - 1-rune CJK terms or exact_punct terms require start/space/punct boundaries on both ends.
 //   - CJK >= 2 or mixed terms allow substring matching while preserving ASCII edge boundaries.
@@ -132,7 +111,6 @@ func MatchesTerm(text, term, matchMode string) bool {
 		if ok {
 			return true
 		}
-		// Advance by one rune past pos to inspect subsequent occurrences.
 		_, w := utf8.DecodeRuneInString(normText[pos:])
 		if w <= 0 {
 			w = 1
@@ -142,94 +120,6 @@ func MatchesTerm(text, term, matchMode string) bool {
 			return false
 		}
 	}
-}
-
-// ExtractTokens extracts lightweight pure-Go lexical tokens (ASCII words len>=2 + CJK 2/3-grams)
-// without requiring external tokenizers like jieba.
-func ExtractTokens(text string) map[string]struct{} {
-	tokens := make(map[string]struct{})
-	lower := strings.ToLower(text)
-
-	var asciiBuf strings.Builder
-	var cjkRunes []rune
-
-	flushASCII := func() {
-		if asciiBuf.Len() >= 2 {
-			tokens[asciiBuf.String()] = struct{}{}
-		}
-		asciiBuf.Reset()
-	}
-	flushCJK := func() {
-		n := len(cjkRunes)
-		if n >= 2 {
-			for i := 0; i <= n-2; i++ {
-				bg := string(cjkRunes[i : i+2])
-				if !zhStopwords[bg] {
-					tokens[bg] = struct{}{}
-				}
-			}
-			for i := 0; i <= n-3; i++ {
-				tg := string(cjkRunes[i : i+3])
-				if !zhStopwords[tg] {
-					tokens[tg] = struct{}{}
-				}
-			}
-		}
-		cjkRunes = cjkRunes[:0]
-	}
-
-	for _, r := range lower {
-		switch {
-		case isASCIIAlnum(r):
-			flushCJK()
-			asciiBuf.WriteRune(r)
-		case isCJK(r):
-			flushASCII()
-			cjkRunes = append(cjkRunes, r)
-		default:
-			flushASCII()
-			flushCJK()
-		}
-	}
-	flushASCII()
-	flushCJK()
-	return tokens
-}
-
-// BigramSet builds character 2-grams over the punctuation-stripped normalized text.
-func BigramSet(text string) map[string]struct{} {
-	norm := NormalizeStyle(text)
-	runes := []rune(norm)
-	out := make(map[string]struct{})
-	if len(runes) == 0 {
-		return out
-	}
-	if len(runes) == 1 {
-		out[string(runes)] = struct{}{}
-		return out
-	}
-	for i := 0; i < len(runes)-1; i++ {
-		out[string(runes[i:i+2])] = struct{}{}
-	}
-	return out
-}
-
-// Jaccard computes |A ∩ B| / |A ∪ B|, returning 0 when both sets are empty.
-func Jaccard(a, b map[string]struct{}) float64 {
-	if len(a) == 0 && len(b) == 0 {
-		return 0
-	}
-	inter := 0
-	for k := range a {
-		if _, ok := b[k]; ok {
-			inter++
-		}
-	}
-	union := len(a) + len(b) - inter
-	if union == 0 {
-		return 0
-	}
-	return float64(inter) / float64(union)
 }
 
 // CleanMessageForLearning strips URLs, fenced code blocks, and inline media placeholders.

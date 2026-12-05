@@ -69,7 +69,7 @@ func (e *Engine) learnJargons(ctx context.Context, entries []memory.HistoryEntry
 	countedPairs := make(map[string]bool)
 
 	// Step 1: Mechanical cache recall for existing terms so seen_count reflects real usage frequency.
-	snapshotJargons, _, err := e.store.Snapshot()
+	snapshotJargons, err := e.store.Snapshot()
 	if err == nil && len(snapshotJargons) > 0 {
 		for _, ln := range lines {
 			for _, j := range snapshotJargons {
@@ -370,7 +370,7 @@ func (e *Engine) MatchJargons(currentTexts, recentTexts []string, maxCount, maxC
 	if maxChars <= 0 {
 		maxChars = 400
 	}
-	jargons, _, err := e.store.Snapshot()
+	jargons, err := e.store.Snapshot()
 	if err != nil || len(jargons) == 0 {
 		return nil
 	}

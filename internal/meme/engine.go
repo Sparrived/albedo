@@ -13,8 +13,8 @@ import (
 	"github.com/Sparrived/albedo/internal/memory"
 )
 
-// Engine coordinates background jargon/expression learning and zero-LLM turn hint injection
-// over a unified global library shared across all groups and private chats.
+// Engine coordinates background jargon learning and zero-LLM turn hint injection
+// over a unified global dictionary shared across all groups and private chats.
 type Engine struct {
 	cfg    *config.Config
 	llm    llm.Provider
@@ -24,7 +24,6 @@ type Engine struct {
 
 	mu             sync.Mutex
 	jargonInflight map[string]bool
-	exprInflight   map[string]bool
 	termMus        map[string]*sync.Mutex
 
 	taskMu               sync.Mutex
@@ -35,7 +34,7 @@ type Engine struct {
 	wg  sync.WaitGroup
 }
 
-// NewEngine initializes the meme Engine sharing hist's SQLite state.db.
+// NewEngine initializes the jargon Engine sharing hist's SQLite state.db.
 func NewEngine(cfg *config.Config, provider llm.Provider, hist *memory.Store, logger *slog.Logger) (*Engine, error) {
 	if cfg == nil {
 		cfg = config.Default()
@@ -57,7 +56,6 @@ func NewEngine(cfg *config.Config, provider llm.Provider, hist *memory.Store, lo
 		store:          st,
 		logger:         logger,
 		jargonInflight: make(map[string]bool),
-		exprInflight:   make(map[string]bool),
 		termMus:        make(map[string]*sync.Mutex),
 		sem:            make(chan struct{}, 2),
 	}, nil
@@ -71,7 +69,7 @@ func (e *Engine) Store() *Store {
 	return e.store
 }
 
-// Wait blocks until all currently queued background meme learner goroutines finish.
+// Wait blocks until all currently queued background jargon learner goroutines finish.
 func (e *Engine) Wait() {
 	if e == nil {
 		return
@@ -101,9 +99,8 @@ func (e *Engine) shouldSkipChannel(channel string) bool {
 	return e.cfg.Meme.IsChannelDisabled(ch)
 }
 
-// ObserveChannel checks per-channel jargon and expression cursors independently and
-// dispatches background learning when enough unread user messages have accumulated.
-// Works uniformly for both group chats and private chats.
+// ObserveChannel checks the per-channel jargon cursor and dispatches background learning
+// when enough unread user messages have accumulated (works for both group and private chats).
 func (e *Engine) ObserveChannel(ctx context.Context, channel string) {
 	if e.shouldSkipChannel(channel) || e.llm == nil {
 		return
@@ -116,10 +113,7 @@ func (e *Engine) ObserveChannel(ctx context.Context, channel string) {
 	if cooldown <= 0 {
 		cooldown = 120 * time.Second
 	}
-	now := time.Now().UTC()
-
-	e.maybeDispatchLearner(ctx, channel, LearnerJargon, minMsgs, cooldown, now)
-	e.maybeDispatchLearner(ctx, channel, LearnerExpression, minMsgs, cooldown, now)
+	e.maybeDispatchLearner(ctx, channel, minMsgs, cooldown, time.Now().UTC())
 }
 
 // FlushIdleChannels checks active channels from the past 24h and flushes pending messages
@@ -153,19 +147,18 @@ func (e *Engine) FlushIdleChannels(ctx context.Context, now time.Time) {
 		if err != nil || lastTS.IsZero() || now.UTC().Sub(lastTS) < idleWindow {
 			continue
 		}
-		e.maybeDispatchLearner(ctx, ch, LearnerJargon, minIdle, cooldown, now.UTC())
-		e.maybeDispatchLearner(ctx, ch, LearnerExpression, minIdle, cooldown, now.UTC())
+		e.maybeDispatchLearner(ctx, ch, minIdle, cooldown, now.UTC())
 	}
 }
 
 func (e *Engine) maybeDispatchLearner(
 	ctx context.Context,
-	channel, learner string,
+	channel string,
 	minMsgs int,
 	cooldown time.Duration,
 	now time.Time,
 ) {
-	lastSeq, lastRun, err := e.store.GetCursor(channel, learner)
+	lastSeq, lastRun, err := e.store.GetCursor(channel, LearnerJargon)
 	if err != nil {
 		return
 	}
@@ -178,15 +171,11 @@ func (e *Engine) maybeDispatchLearner(
 	}
 
 	e.mu.Lock()
-	inflightMap := e.jargonInflight
-	if learner == LearnerExpression {
-		inflightMap = e.exprInflight
-	}
-	if inflightMap[channel] {
+	if e.jargonInflight[channel] {
 		e.mu.Unlock()
 		return
 	}
-	inflightMap[channel] = true
+	e.jargonInflight[channel] = true
 	e.mu.Unlock()
 
 	if ctx == nil {
@@ -197,7 +186,7 @@ func (e *Engine) maybeDispatchLearner(
 		defer e.wg.Done()
 		defer func() {
 			e.mu.Lock()
-			delete(inflightMap, channel)
+			delete(e.jargonInflight, channel)
 			e.mu.Unlock()
 		}()
 
@@ -208,21 +197,20 @@ func (e *Engine) maybeDispatchLearner(
 		}
 		defer func() { <-e.sem }()
 
-		e.runLearnerOnce(ctx, channel, learner)
+		e.runLearnerOnce(ctx, channel)
 	}()
 }
 
-// RunChannelBatchNow runs both jargon and expression learners synchronously for channel (for tests/CLI).
+// RunChannelBatchNow runs the jargon learner synchronously for channel (for tests/CLI).
 func (e *Engine) RunChannelBatchNow(ctx context.Context, channel string) {
 	if e.shouldSkipChannel(channel) || e.llm == nil {
 		return
 	}
-	e.runLearnerOnce(ctx, channel, LearnerJargon)
-	e.runLearnerOnce(ctx, channel, LearnerExpression)
+	e.runLearnerOnce(ctx, channel)
 }
 
-func (e *Engine) runLearnerOnce(ctx context.Context, channel, learner string) {
-	lastSeq, _, err := e.store.GetCursor(channel, learner)
+func (e *Engine) runLearnerOnce(ctx context.Context, channel string) {
+	lastSeq, _, err := e.store.GetCursor(channel, LearnerJargon)
 	if err != nil {
 		return
 	}
@@ -235,16 +223,11 @@ func (e *Engine) runLearnerOnce(ctx context.Context, channel, learner string) {
 	runCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 
-	switch learner {
-	case LearnerJargon:
-		e.learnJargons(runCtx, entries)
-	case LearnerExpression:
-		e.learnExpressions(runCtx, entries)
-	}
-	_ = e.store.SetCursor(channel, learner, maxSeq, time.Now().UTC())
+	e.learnJargons(runCtx, entries)
+	_ = e.store.SetCursor(channel, LearnerJargon, maxSeq, time.Now().UTC())
 }
 
-// BuildTurnHint performs zero-LLM matching & selection and returns a compact reference block
+// BuildTurnHint performs zero-LLM jargon matching and returns a compact reference block
 // for buildTurnMessages (never touching buildSystemPrompt so KV cache stays warm).
 func (e *Engine) BuildTurnHint(in TurnInput) string {
 	if e.shouldSkipChannel(in.Channel) {
@@ -252,49 +235,25 @@ func (e *Engine) BuildTurnHint(in TurnInput) string {
 	}
 	totalBudget := e.cfg.Meme.MaxInjectChars
 	if totalBudget <= 0 {
-		totalBudget = 650
+		totalBudget = 450
 	}
 
-	jargonBudget := (totalBudget * 55) / 100
-	exprBudget := totalBudget - jargonBudget
-
-	matchedJargons := e.MatchJargons(in.CurrentTexts, in.RecentTexts, e.cfg.Meme.JargonMaxInject, jargonBudget)
-	cooldown := time.Duration(e.cfg.Meme.ExpressionCooldownSeconds) * time.Second
-	selectedExprs := e.SelectExpressions(
-		in.CurrentTexts,
-		in.RecentTexts,
-		in.RecentAssistantTexts,
-		e.cfg.Meme.ExpressionMaxInject,
-		cooldown,
-		exprBudget,
-	)
-
-	if len(matchedJargons) == 0 && len(selectedExprs) == 0 {
+	matchedJargons := e.MatchJargons(in.CurrentTexts, in.RecentTexts, e.cfg.Meme.JargonMaxInject, totalBudget)
+	if len(matchedJargons) == 0 {
 		return ""
 	}
 
 	var b strings.Builder
-	b.WriteString("[语境与梗参考（内部笔记，不必刻意提及）]")
-
-	if len(matchedJargons) > 0 {
-		b.WriteString("\n• 当前提及的常见梗/黑话（基于过往聊天推测，仅供参考，含义未必绝对准确）：")
-		for _, m := range matchedJargons {
-			j := m.Jargon
-			if j.Vibe != "" {
-				b.WriteString(fmt.Sprintf("\n  - 「%s」：%s（语境：%s）", j.Term, j.Meaning, j.Vibe))
-			} else {
-				b.WriteString(fmt.Sprintf("\n  - 「%s」：%s", j.Term, j.Meaning))
-			}
+	b.WriteString("[语境与梗参考（内部笔记，不必刻意提及，也无需科普词义）]")
+	b.WriteString("\n• 当前提及的常见黑话/梗（基于过往聊天推测，仅供参考，含义未必绝对准确；看懂气氛自然接梗即可）：")
+	for _, m := range matchedJargons {
+		j := m.Jargon
+		if j.Vibe != "" {
+			b.WriteString(fmt.Sprintf("\n  - 「%s」：%s（语境：%s）", j.Term, j.Meaning, j.Vibe))
+		} else {
+			b.WriteString(fmt.Sprintf("\n  - 「%s」：%s", j.Term, j.Meaning))
 		}
 	}
-
-	if len(selectedExprs) > 0 {
-		b.WriteString("\n• 契合当前话题的接梗灵感（仅作氛围参考；一切以你原本的性格与说话习惯为准，气氛合适就顺嘴自然化用，不合适直接忽略，切忌生硬套模板或复读）：")
-		for _, s := range selectedExprs {
-			b.WriteString(fmt.Sprintf("\n  - 当「%s」时，常接/调侃：「%s」", s.Expression.Situation, s.Expression.Style))
-		}
-	}
-
 	return truncateRunes(b.String(), totalBudget)
 }
 

@@ -11,23 +11,12 @@ const (
 	JargonDisabled  = "disabled"
 	JargonPinned    = "pinned"
 
-	// Expression lifecycle statuses.
-	ExprCandidate = "candidate"
-	ExprActive    = "active"
-	ExprDisabled  = "disabled"
-	ExprPinned    = "pinned"
-
-	// Expression kinds.
-	ExprKindRiff     = "riff"
-	ExprKindPhrasing = "phrasing"
-
 	// Term matching modes.
 	MatchAuto       = "auto"
 	MatchExactPunct = "exact_punct"
 
-	// Learner cursor names.
-	LearnerJargon     = "jargon"
-	LearnerExpression = "expression"
+	// Learner cursor name.
+	LearnerJargon = "jargon"
 )
 
 // Jargon represents a learned group/chat slang term or inside joke in the unified global pool.
@@ -47,23 +36,6 @@ type Jargon struct {
 	UpdatedAt         time.Time `json:"updated_at"`
 }
 
-// Expression represents a learned situational riff or natural phrasing habit in the unified global pool.
-type Expression struct {
-	ID         int64     `json:"id"`
-	Kind       string    `json:"kind"`
-	Situation  string    `json:"situation"`
-	Triggers   []string  `json:"triggers"`
-	Style      string    `json:"style"`
-	StyleNorm  string    `json:"style_norm"`
-	Status     string    `json:"status"`
-	SeenCount  int       `json:"seen_count"`
-	SourceSeq  int64     `json:"source_seq"`
-	CreatedBy  string    `json:"created_by"`
-	LastSeenAt time.Time `json:"last_seen_at"`
-	LastUsedAt time.Time `json:"last_used_at"`
-	UpdatedAt  time.Time `json:"updated_at"`
-}
-
 // InferenceLog records one three-stage self-consistency jargon inference run for inspection.
 type InferenceLog struct {
 	ID           int64     `json:"id"`
@@ -76,7 +48,7 @@ type InferenceLog struct {
 	CreatedAt    time.Time `json:"created_at"`
 }
 
-// Stats summarizes the global meme & expression library state.
+// Stats summarizes the global jargon dictionary state.
 type Stats struct {
 	JargonTotal     int `json:"jargon_total"`
 	JargonActive    int `json:"jargon_active"`
@@ -84,10 +56,6 @@ type Stats struct {
 	JargonCandidate int `json:"jargon_candidate"`
 	JargonRejected  int `json:"jargon_rejected"`
 	JargonDisabled  int `json:"jargon_disabled"`
-	ExprTotal       int `json:"expr_total"`
-	ExprActive      int `json:"expr_active"`
-	ExprPinned      int `json:"expr_pinned"`
-	ExprDisabled    int `json:"expr_disabled"`
 }
 
 // MatchedJargon is a scored jargon entry matched against the current conversation window.
@@ -96,16 +64,9 @@ type MatchedJargon struct {
 	Score  float64
 }
 
-// SelectedExpression is a scored expression entry selected for the current turn.
-type SelectedExpression struct {
-	Expression Expression
-	Score      float64
-}
-
-// TurnInput carries zero-LLM turn texts used to match jargons and select expressions.
+// TurnInput carries zero-LLM turn texts used to match jargons.
 type TurnInput struct {
-	Channel              string
-	CurrentTexts         []string
-	RecentTexts          []string
-	RecentAssistantTexts []string
+	Channel      string
+	CurrentTexts []string
+	RecentTexts  []string
 }

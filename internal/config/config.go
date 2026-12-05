@@ -135,32 +135,24 @@ type PollSensor struct {
 	Description     string            `yaml:"description"`
 }
 
-// MemeConfig controls background jargon/expression learning and zero-LLM turn injection.
+// MemeConfig controls background jargon learning and zero-LLM turn injection.
 type MemeConfig struct {
-	Enabled                   *bool    `yaml:"enabled"`
-	DisabledChannels          []string `yaml:"disabled_channels"`
-	MinMessagesPerBatch       int      `yaml:"min_messages_per_batch"`
-	IdleFlushMinMessages      int      `yaml:"idle_flush_min_messages"`
-	IdleFlushMinutes          int      `yaml:"idle_flush_minutes"`
-	LearnCooldownSeconds      int      `yaml:"learn_cooldown_seconds"`
-	JargonThresholds          []int    `yaml:"jargon_thresholds"`
-	JargonMaxInject           int      `yaml:"jargon_max_inject"`
-	ExpressionMaxInject       int      `yaml:"expression_max_inject"`
-	ExpressionCooldownSeconds int      `yaml:"expression_cooldown_seconds"`
-	ExpressionSelfReflect     *bool    `yaml:"expression_self_reflect"`
-	MaxInjectChars            int      `yaml:"max_inject_chars"`
+	Enabled              *bool    `yaml:"enabled"`
+	DisabledChannels     []string `yaml:"disabled_channels"`
+	MinMessagesPerBatch  int      `yaml:"min_messages_per_batch"`
+	IdleFlushMinMessages int      `yaml:"idle_flush_min_messages"`
+	IdleFlushMinutes     int      `yaml:"idle_flush_minutes"`
+	LearnCooldownSeconds int      `yaml:"learn_cooldown_seconds"`
+	JargonThresholds     []int    `yaml:"jargon_thresholds"`
+	JargonMaxInject      int      `yaml:"jargon_max_inject"`
+	MaxInjectChars       int      `yaml:"max_inject_chars"`
 }
 
 func boolPtr(v bool) *bool { return &v }
 
-// IsEnabled reports whether the meme & expression module is enabled (defaults to true).
+// IsEnabled reports whether the meme jargon module is enabled (defaults to true).
 func (m MemeConfig) IsEnabled() bool {
 	return m.Enabled == nil || *m.Enabled
-}
-
-// SelfReflectEnabled reports whether Fail-Closed AI pre-review is enabled for learned expressions (defaults to true).
-func (m MemeConfig) SelfReflectEnabled() bool {
-	return m.ExpressionSelfReflect == nil || *m.ExpressionSelfReflect
 }
 
 // IsChannelDisabled reports whether learning/injection is explicitly disabled for channel.
@@ -252,17 +244,14 @@ func Default() *Config {
 			MaxConcurrentBackground:     4,
 		},
 		Meme: MemeConfig{
-			Enabled:                   boolPtr(true),
-			MinMessagesPerBatch:       12,
-			IdleFlushMinMessages:      6,
-			IdleFlushMinutes:          5,
-			LearnCooldownSeconds:      120,
-			JargonThresholds:          []int{3, 8, 20, 60},
-			JargonMaxInject:           6,
-			ExpressionMaxInject:       2,
-			ExpressionCooldownSeconds: 900,
-			ExpressionSelfReflect:     boolPtr(true),
-			MaxInjectChars:            650,
+			Enabled:              boolPtr(true),
+			MinMessagesPerBatch:  12,
+			IdleFlushMinMessages: 6,
+			IdleFlushMinutes:     5,
+			LearnCooldownSeconds: 120,
+			JargonThresholds:     []int{3, 8, 20, 60},
+			JargonMaxInject:      6,
+			MaxInjectChars:       450,
 		},
 	}
 }
@@ -299,9 +288,6 @@ func (c *Config) Validate() error {
 	if c.Meme.Enabled == nil {
 		c.Meme.Enabled = boolPtr(true)
 	}
-	if c.Meme.ExpressionSelfReflect == nil {
-		c.Meme.ExpressionSelfReflect = boolPtr(true)
-	}
 	if c.Meme.MinMessagesPerBatch <= 0 {
 		c.Meme.MinMessagesPerBatch = 12
 	}
@@ -320,14 +306,8 @@ func (c *Config) Validate() error {
 	if c.Meme.JargonMaxInject <= 0 {
 		c.Meme.JargonMaxInject = 6
 	}
-	if c.Meme.ExpressionMaxInject <= 0 {
-		c.Meme.ExpressionMaxInject = 2
-	}
-	if c.Meme.ExpressionCooldownSeconds <= 0 {
-		c.Meme.ExpressionCooldownSeconds = 900
-	}
 	if c.Meme.MaxInjectChars <= 0 {
-		c.Meme.MaxInjectChars = 650
+		c.Meme.MaxInjectChars = 450
 	}
 	return nil
 }

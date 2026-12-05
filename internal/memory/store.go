@@ -730,25 +730,6 @@ func (s *Store) EventWindowAroundSeq(centerSeq int64, radius int) ([]HistoryEntr
 	return append(before, after...), nil
 }
 
-// RecentAssistantMessages returns up to limit recent assistant messages in channel (newest first).
-func (s *Store) RecentAssistantMessages(channel string, limit int) ([]HistoryEntry, error) {
-	if limit <= 0 {
-		limit = 6
-	}
-	rows, err := s.db.Query(
-		`SELECT seq, id, source, channel, role, actor_id, actor_name, kind, content, media_json, ts
-		 FROM events
-		 WHERE channel = ? AND role = 'assistant'
-		 ORDER BY seq DESC LIMIT ?`,
-		channel, limit,
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	return scanHistory(rows)
-}
-
 // ActiveChatChannelsSince returns distinct non-internal chat channels active since the given time.
 func (s *Store) ActiveChatChannelsSince(since time.Time) ([]string, error) {
 	rows, err := s.db.Query(

@@ -63,17 +63,13 @@ func TestMemeInjectionPreservesStaticSystemPromptAndGlanceHint(t *testing.T) {
 		Kind: "message", Content: "月白今天天气怎么样", AddressedToSelf: true, Timestamp: time.Now().UTC(),
 	}})
 
-	// Teach a jargon + expression in the unified global pool via Store.
+	// Teach a jargon in the unified global pool via Store.
 	_, err := being.Meme.Store().PinJargon("草台班子", "调侃大公司或系统表面光鲜内部混乱", "吐槽事故常用", "auto", time.Now().UTC())
 	if err != nil {
 		t.Fatalf("PinJargon: %v", err)
 	}
-	_, _, err = being.Meme.Store().UpsertExpression("riff", "有人立会翻车的flag", []string{"稳了"}, "先截个图留证", "pinned", "master", 0, time.Now().UTC())
-	if err != nil {
-		t.Fatalf("UpsertExpression: %v", err)
-	}
 
-	// Turn 2: Matches both jargon and expression in a DIFFERENT private channel (unified pool!).
+	// Turn 2: Matches jargon in a DIFFERENT private channel (unified pool!).
 	being.ProcessBatch(context.Background(), []core.Event{{
 		ID: "kv2", Source: "qq", Channel: "qq:private:10001",
 		Actor: core.Actor{ID: "10001", Name: "临雀", IsMaster: true},
@@ -99,8 +95,8 @@ func TestMemeInjectionPreservesStaticSystemPromptAndGlanceHint(t *testing.T) {
 		t.Fatalf("SystemPrompt must stay 100%% static and never include dynamic memes")
 	}
 	lastMsg, _ := chatReqs[1].Messages[len(chatReqs[1].Messages)-1].Content.(string)
-	if !strings.Contains(lastMsg, "[语境与梗参考") || !strings.Contains(lastMsg, "草台班子") || !strings.Contains(lastMsg, "先截个图留证") {
-		t.Fatalf("expected Turn 2 user message to carry meme hint, got:\n%s", lastMsg)
+	if !strings.Contains(lastMsg, "[语境与梗参考") || !strings.Contains(lastMsg, "草台班子") {
+		t.Fatalf("expected Turn 2 user message to carry jargon hint, got:\n%s", lastMsg)
 	}
 
 	// Verify ambient glance also receives lightweight jargon gloss (default GlanceMinMessages = 5).
@@ -163,13 +159,13 @@ func TestManageMemeToolMasterOnlyGuardAndPrivateAutoLearn(t *testing.T) {
 	if resMaster.IsError {
 		t.Fatalf("expected master teach_jargon to succeed, got: %s", resMaster.Output)
 	}
-	listRaw, _ := json.Marshal(map[string]any{"action": "list", "kind": "jargon"})
+	listRaw, _ := json.Marshal(map[string]any{"action": "list"})
 	lres := being.Tools.Execute(context.Background(), masterTC, "manage_meme", string(listRaw))
 	if !strings.Contains(lres.Output, "毒梗") {
 		t.Fatalf("expected taught jargon in list output, got: %s", lres.Output)
 	}
 
-	// Private chat messages automatically trigger meme learning once MinMessagesPerBatch=4 is reached.
+	// Private chat messages automatically trigger jargon learning once MinMessagesPerBatch=4 is reached.
 	for i := 0; i < 4; i++ {
 		being.ProcessBatch(context.Background(), []core.Event{{
 			ID: fmt.Sprintf("pr-%d", i), Source: "qq", Channel: "qq:private:10001",
@@ -188,7 +184,7 @@ func TestManageMemeToolMasterOnlyGuardAndPrivateAutoLearn(t *testing.T) {
 		}
 	}
 	prov.mu.Unlock()
-	if memeLearnCalls < 2 {
+	if memeLearnCalls < 1 {
 		t.Fatalf("expected private chat batch to trigger background meme_learn calls, got %d", memeLearnCalls)
 	}
 }

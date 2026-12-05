@@ -9,18 +9,17 @@ import (
 	"time"
 )
 
-// Store persists unified global jargons, expressions, per-channel learning cursors,
-// and inference audit logs inside Albedo's shared SQLite database, backed by an in-memory read cache.
+// Store persists unified global jargons, per-channel learning cursors, and inference audit logs
+// inside Albedo's shared SQLite database, backed by an in-memory read cache.
 type Store struct {
 	db *sql.DB
 
 	cacheMu    sync.RWMutex
 	cacheValid bool
 	jargons    []Jargon
-	exprs      []Expression
 }
 
-// NewStore initializes meme tables on db and returns a Store.
+// NewStore initializes meme jargon tables on db and returns a Store.
 func NewStore(db *sql.DB) (*Store, error) {
 	if db == nil {
 		return nil, fmt.Errorf("meme store requires non-nil db")
@@ -42,24 +41,6 @@ CREATE TABLE IF NOT EXISTS meme_jargons (
 	updated_at          TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_meme_jargons_status ON meme_jargons(status);
-
-CREATE TABLE IF NOT EXISTS meme_expressions (
-	id            INTEGER PRIMARY KEY AUTOINCREMENT,
-	kind          TEXT NOT NULL DEFAULT 'riff',
-	situation     TEXT NOT NULL,
-	triggers_json TEXT NOT NULL DEFAULT '[]',
-	style         TEXT NOT NULL,
-	style_norm    TEXT NOT NULL,
-	status        TEXT NOT NULL DEFAULT 'active',
-	seen_count    INTEGER NOT NULL DEFAULT 1,
-	source_seq    INTEGER NOT NULL DEFAULT 0,
-	created_by    TEXT NOT NULL DEFAULT 'ai',
-	last_seen_at  TEXT NOT NULL,
-	last_used_at  TEXT NOT NULL DEFAULT '',
-	updated_at    TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_meme_expressions_status ON meme_expressions(status);
-CREATE INDEX IF NOT EXISTS idx_meme_expressions_norm ON meme_expressions(style_norm);
 
 CREATE TABLE IF NOT EXISTS meme_cursors (
 	channel     TEXT NOT NULL,
@@ -100,33 +81,27 @@ func (s *Store) ensureCacheLocked() error {
 	if err != nil {
 		return err
 	}
-	exprs, err := s.loadAllExpressions()
-	if err != nil {
-		return err
-	}
 	s.jargons = jargons
-	s.exprs = exprs
 	s.cacheValid = true
 	return nil
 }
 
-// Snapshot returns copies of all cached jargons and expressions for zero-DB-hit turn matching.
-func (s *Store) Snapshot() ([]Jargon, []Expression, error) {
+// Snapshot returns a copy of all cached jargons for zero-DB-hit turn matching.
+func (s *Store) Snapshot() ([]Jargon, error) {
 	s.cacheMu.RLock()
 	if s.cacheValid {
 		j := append([]Jargon(nil), s.jargons...)
-		e := append([]Expression(nil), s.exprs...)
 		s.cacheMu.RUnlock()
-		return j, e, nil
+		return j, nil
 	}
 	s.cacheMu.RUnlock()
 
 	s.cacheMu.Lock()
 	defer s.cacheMu.Unlock()
 	if err := s.ensureCacheLocked(); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	return append([]Jargon(nil), s.jargons...), append([]Expression(nil), s.exprs...), nil
+	return append([]Jargon(nil), s.jargons...), nil
 }
 
 func (s *Store) loadAllJargons() ([]Jargon, error) {
@@ -139,18 +114,6 @@ func (s *Store) loadAllJargons() ([]Jargon, error) {
 	}
 	defer rows.Close()
 	return scanJargons(rows)
-}
-
-func (s *Store) loadAllExpressions() ([]Expression, error) {
-	rows, err := s.db.Query(
-		`SELECT id, kind, situation, triggers_json, style, style_norm, status, seen_count, source_seq, created_by, last_seen_at, last_used_at, updated_at
-		 FROM meme_expressions ORDER BY id ASC`,
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	return scanExpressions(rows)
 }
 
 func scanJargons(rows *sql.Rows) ([]Jargon, error) {
@@ -168,28 +131,6 @@ func scanJargons(rows *sql.Rows) ([]Jargon, error) {
 		j.LastSeenAt, _ = time.Parse(time.RFC3339Nano, lastSeen)
 		j.UpdatedAt, _ = time.Parse(time.RFC3339Nano, updated)
 		out = append(out, j)
-	}
-	return out, rows.Err()
-}
-
-func scanExpressions(rows *sql.Rows) ([]Expression, error) {
-	var out []Expression
-	for rows.Next() {
-		var e Expression
-		var trigJSON, lastSeen, lastUsed, updated string
-		if err := rows.Scan(
-			&e.ID, &e.Kind, &e.Situation, &trigJSON, &e.Style, &e.StyleNorm,
-			&e.Status, &e.SeenCount, &e.SourceSeq, &e.CreatedBy, &lastSeen, &lastUsed, &updated,
-		); err != nil {
-			return nil, err
-		}
-		_ = json.Unmarshal([]byte(trigJSON), &e.Triggers)
-		e.LastSeenAt, _ = time.Parse(time.RFC3339Nano, lastSeen)
-		if lastUsed != "" {
-			e.LastUsedAt, _ = time.Parse(time.RFC3339Nano, lastUsed)
-		}
-		e.UpdatedAt, _ = time.Parse(time.RFC3339Nano, updated)
-		out = append(out, e)
 	}
 	return out, rows.Err()
 }
@@ -425,178 +366,6 @@ func (s *Store) GetJargonByID(id int64) (Jargon, error) {
 	return items[0], nil
 }
 
-// UpsertExpression inserts a new expression or merges it into a similar existing entry.
-// Disabled entries still participate in similarity checks so rejected/muted phrasing is never resurrected.
-func (s *Store) UpsertExpression(kind, situation string, triggers []string, style, status, createdBy string, sourceSeq int64, now time.Time) (Expression, bool, error) {
-	situation = strings.TrimSpace(situation)
-	style = strings.TrimSpace(style)
-	norm := NormalizeStyle(style)
-	if situation == "" || norm == "" {
-		return Expression{}, false, fmt.Errorf("situation and style are required")
-	}
-	if kind != ExprKindPhrasing {
-		kind = ExprKindRiff
-	}
-	if status == "" {
-		status = ExprActive
-	}
-	if createdBy == "" {
-		createdBy = "ai"
-	}
-	cleanTrig := cleanTriggers(triggers)
-
-	existing, err := s.loadAllExpressions()
-	if err != nil {
-		return Expression{}, false, err
-	}
-	candStyleBG := BigramSet(style)
-	candSitBG := BigramSet(situation)
-
-	for _, ex := range existing {
-		matched := ex.StyleNorm == norm
-		if !matched && len(candStyleBG) >= 2 {
-			if Jaccard(candStyleBG, BigramSet(ex.Style)) >= 0.72 {
-				matched = true
-			}
-		}
-		if !matched && len(candSitBG) >= 2 && hasTriggerOverlap(cleanTrig, ex.Triggers) {
-			if Jaccard(candSitBG, BigramSet(ex.Situation)) >= 0.75 {
-				matched = true
-			}
-		}
-		if !matched {
-			continue
-		}
-		if ex.Status == ExprDisabled {
-			return ex, false, nil
-		}
-		mergedTrig := mergeTriggers(ex.Triggers, cleanTrig)
-		trigBytes, _ := json.Marshal(mergedTrig)
-		nowStr := now.UTC().Format(time.RFC3339Nano)
-		newStatus := ex.Status
-		if status == ExprPinned {
-			newStatus = ExprPinned
-		}
-		newCount := ex.SeenCount + 1
-		if _, uerr := s.db.Exec(
-			`UPDATE meme_expressions SET triggers_json = ?, seen_count = ?, status = ?, last_seen_at = ?, updated_at = ? WHERE id = ?`,
-			string(trigBytes), newCount, newStatus, nowStr, nowStr, ex.ID,
-		); uerr != nil {
-			return Expression{}, false, uerr
-		}
-		ex.Triggers = mergedTrig
-		ex.SeenCount = newCount
-		ex.Status = newStatus
-		ex.LastSeenAt = now.UTC()
-		ex.UpdatedAt = now.UTC()
-		s.invalidateCache()
-		return ex, false, nil
-	}
-
-	trigBytes, _ := json.Marshal(cleanTrig)
-	nowStr := now.UTC().Format(time.RFC3339Nano)
-	res, err := s.db.Exec(
-		`INSERT INTO meme_expressions (kind, situation, triggers_json, style, style_norm, status, seen_count, source_seq, created_by, last_seen_at, last_used_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, '', ?)`,
-		kind, situation, string(trigBytes), style, norm, status, sourceSeq, createdBy, nowStr, nowStr,
-	)
-	if err != nil {
-		return Expression{}, false, err
-	}
-	id, _ := res.LastInsertId()
-	s.invalidateCache()
-	return Expression{
-		ID:         id,
-		Kind:       kind,
-		Situation:  situation,
-		Triggers:   cleanTrig,
-		Style:      style,
-		StyleNorm:  norm,
-		Status:     status,
-		SeenCount:  1,
-		SourceSeq:  sourceSeq,
-		CreatedBy:  createdBy,
-		LastSeenAt: now.UTC(),
-		UpdatedAt:  now.UTC(),
-	}, true, nil
-}
-
-func cleanTriggers(in []string) []string {
-	seen := make(map[string]bool)
-	var out []string
-	for _, raw := range in {
-		t := strings.TrimSpace(raw)
-		n := NormalizeTerm(t)
-		if n == "" || seen[n] || len([]rune(n)) > 16 {
-			continue
-		}
-		seen[n] = true
-		out = append(out, t)
-		if len(out) >= 12 {
-			break
-		}
-	}
-	return out
-}
-
-func mergeTriggers(a, b []string) []string {
-	combined := make([]string, 0, len(a)+len(b))
-	combined = append(combined, a...)
-	combined = append(combined, b...)
-	return cleanTriggers(combined)
-}
-
-func hasTriggerOverlap(a, b []string) bool {
-	if len(a) == 0 || len(b) == 0 {
-		return false
-	}
-	set := make(map[string]bool, len(a))
-	for _, x := range a {
-		set[NormalizeTerm(x)] = true
-	}
-	for _, y := range b {
-		if set[NormalizeTerm(y)] {
-			return true
-		}
-	}
-	return false
-}
-
-// MarkExpressionsUsed updates last_used_at in both SQLite and the live read cache.
-func (s *Store) MarkExpressionsUsed(ids []int64, now time.Time) error {
-	if len(ids) == 0 {
-		return nil
-	}
-	nowUTC := now.UTC()
-	nowStr := nowUTC.Format(time.RFC3339Nano)
-	idSet := make(map[int64]bool, len(ids))
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	for _, id := range ids {
-		idSet[id] = true
-		if _, err := tx.Exec(`UPDATE meme_expressions SET last_used_at = ? WHERE id = ?`, nowStr, id); err != nil {
-			return err
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		return err
-	}
-
-	s.cacheMu.Lock()
-	if s.cacheValid {
-		for i := range s.exprs {
-			if idSet[s.exprs[i].ID] {
-				s.exprs[i].LastUsedAt = nowUTC
-			}
-		}
-	}
-	s.cacheMu.Unlock()
-	return nil
-}
-
 // SetJargonStatus updates the status of a jargon by ID.
 func (s *Store) SetJargonStatus(id int64, status string) (bool, error) {
 	res, err := s.db.Exec(
@@ -613,50 +382,26 @@ func (s *Store) SetJargonStatus(id int64, status string) (bool, error) {
 	return n > 0, nil
 }
 
-// SetExpressionStatus updates the status of an expression by ID.
-func (s *Store) SetExpressionStatus(id int64, status string) (bool, error) {
+// DisableByQuery disables matching jargon items containing query (case-insensitive).
+func (s *Store) DisableByQuery(query string) (int, error) {
+	q := strings.TrimSpace(query)
+	if q == "" {
+		return 0, fmt.Errorf("query is required")
+	}
+	like := "%" + q + "%"
+	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
 	res, err := s.db.Exec(
-		`UPDATE meme_expressions SET status = ?, updated_at = ? WHERE id = ?`,
-		status, time.Now().UTC().Format(time.RFC3339Nano), id,
+		`UPDATE meme_jargons SET status = ?, updated_at = ? WHERE status != ? AND (term LIKE ? OR term_norm LIKE ? OR meaning LIKE ?)`,
+		JargonDisabled, nowStr, JargonDisabled, like, "%"+NormalizeTerm(q)+"%", like,
 	)
 	if err != nil {
-		return false, err
+		return 0, err
 	}
 	n, _ := res.RowsAffected()
 	if n > 0 {
 		s.invalidateCache()
 	}
-	return n > 0, nil
-}
-
-// DisableByQuery disables matching jargon or expression items containing query (case-insensitive).
-func (s *Store) DisableByQuery(query string) (int, int, error) {
-	q := strings.TrimSpace(query)
-	if q == "" {
-		return 0, 0, fmt.Errorf("query is required")
-	}
-	like := "%" + q + "%"
-	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
-	res1, err := s.db.Exec(
-		`UPDATE meme_jargons SET status = ?, updated_at = ? WHERE status != ? AND (term LIKE ? OR term_norm LIKE ? OR meaning LIKE ?)`,
-		JargonDisabled, nowStr, JargonDisabled, like, "%"+NormalizeTerm(q)+"%", like,
-	)
-	if err != nil {
-		return 0, 0, err
-	}
-	res2, err := s.db.Exec(
-		`UPDATE meme_expressions SET status = ?, updated_at = ? WHERE status != ? AND (style LIKE ? OR situation LIKE ? OR triggers_json LIKE ?)`,
-		ExprDisabled, nowStr, ExprDisabled, like, like, like,
-	)
-	if err != nil {
-		return 0, 0, err
-	}
-	n1, _ := res1.RowsAffected()
-	n2, _ := res2.RowsAffected()
-	if n1 > 0 || n2 > 0 {
-		s.invalidateCache()
-	}
-	return int(n1), int(n2), nil
+	return int(n), nil
 }
 
 // ListJargons queries jargons optionally filtered by status and keyword, ordered by seen_count desc.
@@ -687,36 +432,6 @@ func (s *Store) ListJargons(status, query string, limit int) ([]Jargon, error) {
 	}
 	defer rows.Close()
 	return scanJargons(rows)
-}
-
-// ListExpressions queries expressions optionally filtered by status and keyword, ordered by seen_count desc.
-func (s *Store) ListExpressions(status, query string, limit int) ([]Expression, error) {
-	if limit <= 0 || limit > 200 {
-		limit = 50
-	}
-	var conds []string
-	var args []any
-	if strings.TrimSpace(status) != "" {
-		conds = append(conds, "status = ?")
-		args = append(args, strings.TrimSpace(status))
-	}
-	if strings.TrimSpace(query) != "" {
-		like := "%" + strings.TrimSpace(query) + "%"
-		conds = append(conds, "(situation LIKE ? OR style LIKE ? OR triggers_json LIKE ?)")
-		args = append(args, like, like, like)
-	}
-	q := `SELECT id, kind, situation, triggers_json, style, style_norm, status, seen_count, source_seq, created_by, last_seen_at, last_used_at, updated_at FROM meme_expressions`
-	if len(conds) > 0 {
-		q += " WHERE " + strings.Join(conds, " AND ")
-	}
-	q += " ORDER BY seen_count DESC, id DESC LIMIT ?"
-	args = append(args, limit)
-	rows, err := s.db.Query(q, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	return scanExpressions(rows)
 }
 
 // AppendInferenceLog stores one 3-stage inference trace and trims logs beyond the newest 200 entries.
@@ -765,18 +480,18 @@ func (s *Store) GetInferenceLogs(jargonID int64, limit int) ([]InferenceLog, err
 	return out, rows.Err()
 }
 
-// Stats returns counts grouped by status across jargons and expressions.
+// Stats returns counts grouped by status across jargons.
 func (s *Store) Stats() (Stats, error) {
 	var st Stats
 	rows, err := s.db.Query(`SELECT status, COUNT(*) FROM meme_jargons GROUP BY status`)
 	if err != nil {
 		return st, err
 	}
+	defer rows.Close()
 	for rows.Next() {
 		var status string
 		var cnt int
 		if err := rows.Scan(&status, &cnt); err != nil {
-			rows.Close()
 			return st, err
 		}
 		st.JargonTotal += cnt
@@ -793,29 +508,5 @@ func (s *Store) Stats() (Stats, error) {
 			st.JargonDisabled += cnt
 		}
 	}
-	rows.Close()
-
-	rows2, err := s.db.Query(`SELECT status, COUNT(*) FROM meme_expressions GROUP BY status`)
-	if err != nil {
-		return st, err
-	}
-	for rows2.Next() {
-		var status string
-		var cnt int
-		if err := rows2.Scan(&status, &cnt); err != nil {
-			rows2.Close()
-			return st, err
-		}
-		st.ExprTotal += cnt
-		switch status {
-		case ExprActive:
-			st.ExprActive += cnt
-		case ExprPinned:
-			st.ExprPinned += cnt
-		case ExprDisabled:
-			st.ExprDisabled += cnt
-		}
-	}
-	rows2.Close()
-	return st, nil
+	return st, rows.Err()
 }

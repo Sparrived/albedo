@@ -43,7 +43,7 @@ func main() {
 }
 
 func printUsage() {
-	fmt.Fprintf(os.Stderr, "Albedo — minimal event-driven autonomous companion runtime\n\nUsage:\n  albedo run  -config data/yuebai/config.yaml   Start the being with configured channels, MCP, and sensors\n  albedo chat -config data/yuebai/config.yaml   Interactive local terminal chat (for testing without QQ)\n  albedo meme <subcommand> [flags]              Inspect/teach/disable learned jargons and expressions\n")
+	fmt.Fprintf(os.Stderr, "Albedo — minimal event-driven autonomous companion runtime\n\nUsage:\n  albedo run  -config data/yuebai/config.yaml   Start the being with configured channels, MCP, and sensors\n  albedo chat -config data/yuebai/config.yaml   Interactive local terminal chat (for testing without QQ)\n  albedo meme <subcommand> [flags]              Inspect/teach/disable learned jargons\n")
 }
 
 func bootBeing(ctx context.Context, cfgPath string, logger *slog.Logger) (*core.Being, *mcp.Manager, func(), error) {
@@ -197,7 +197,6 @@ func memeCmd(args []string) {
 	sub := args[0]
 	fs := flag.NewFlagSet("meme "+sub, flag.ExitOnError)
 	cfgPath := fs.String("config", "data/yuebai/config.yaml", "path to config.yaml")
-	typ := fs.String("type", "all", "item type: jargon | expr | all")
 	status := fs.String("status", "", "filter by status")
 	query := fs.String("query", "", "keyword filter")
 	id := fs.Int64("id", 0, "item id")
@@ -236,30 +235,15 @@ func memeCmd(args []string) {
 		}
 		fmt.Printf("Jargons: total=%d active=%d pinned=%d candidate=%d rejected=%d disabled=%d\n",
 			s.JargonTotal, s.JargonActive, s.JargonPinned, s.JargonCandidate, s.JargonRejected, s.JargonDisabled)
-		fmt.Printf("Expressions: total=%d active=%d pinned=%d disabled=%d\n",
-			s.ExprTotal, s.ExprActive, s.ExprPinned, s.ExprDisabled)
 	case "list":
-		if *typ == "all" || *typ == "jargon" {
-			items, err := st.ListJargons(*status, *query, *limit)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "list jargons failed: %v\n", err)
-				os.Exit(1)
-			}
-			fmt.Printf("=== Jargons (%d) ===\n", len(items))
-			for _, j := range items {
-				fmt.Printf("#%d [%s | x%d | %s] %s: %s (vibe=%s)\n", j.ID, j.Status, j.SeenCount, j.MatchMode, j.Term, j.Meaning, j.Vibe)
-			}
+		items, err := st.ListJargons(*status, *query, *limit)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "list jargons failed: %v\n", err)
+			os.Exit(1)
 		}
-		if *typ == "all" || *typ == "expr" || *typ == "expression" {
-			items, err := st.ListExpressions(*status, *query, *limit)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "list expressions failed: %v\n", err)
-				os.Exit(1)
-			}
-			fmt.Printf("=== Expressions (%d) ===\n", len(items))
-			for _, e := range items {
-				fmt.Printf("#%d [%s/%s | x%d] %s | triggers=%v -> %s\n", e.ID, e.Status, e.Kind, e.SeenCount, e.Situation, e.Triggers, e.Style)
-			}
+		fmt.Printf("=== Jargons (%d) ===\n", len(items))
+		for _, j := range items {
+			fmt.Printf("#%d [%s | x%d | %s] %s: %s (vibe=%s)\n", j.ID, j.Status, j.SeenCount, j.MatchMode, j.Term, j.Meaning, j.Vibe)
 		}
 	case "inspect":
 		if *id <= 0 {
@@ -281,32 +265,17 @@ func memeCmd(args []string) {
 		}
 	case "disable", "enable", "pin":
 		if *id <= 0 && sub == "disable" && strings.TrimSpace(*query) != "" {
-			n1, n2, err := st.DisableByQuery(*query)
+			n, err := st.DisableByQuery(*query)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "disable failed: %v\n", err)
 				os.Exit(1)
 			}
-			fmt.Printf("Disabled %d jargon(s) and %d expression(s) matching %q\n", n1, n2, *query)
+			fmt.Printf("Disabled %d jargon(s) matching %q\n", n, *query)
 			return
 		}
 		if *id <= 0 {
 			fmt.Fprintln(os.Stderr, "requires -id <id>")
 			os.Exit(1)
-		}
-		if *typ == "expr" || *typ == "expression" {
-			target := meme.ExprActive
-			if sub == "disable" {
-				target = meme.ExprDisabled
-			} else if sub == "pin" {
-				target = meme.ExprPinned
-			}
-			ok, err := st.SetExpressionStatus(*id, target)
-			if err != nil || !ok {
-				fmt.Fprintf(os.Stderr, "update expression #%d failed: ok=%v err=%v\n", *id, ok, err)
-				os.Exit(1)
-			}
-			fmt.Printf("Expression #%d -> %s\n", *id, target)
-			return
 		}
 		target := meme.JargonActive
 		if sub == "disable" {

@@ -140,7 +140,6 @@ func TestJargonLearningThreeStageSelfConsistencyAndCacheRecall(t *testing.T) {
 		})
 	}
 
-	// Run jargon learner directly via RunChannelBatchNow.
 	eng.RunChannelBatchNow(context.Background(), "qq:group:100")
 
 	dayao, err := eng.Store().GetJargonByNorm("大药")
@@ -167,7 +166,7 @@ func TestJargonLearningThreeStageSelfConsistencyAndCacheRecall(t *testing.T) {
 		t.Fatalf("expected ordinary word 苹果 to be rejected, got %+v", apple)
 	}
 
-	// Verify budget & matching across another channel (unified global pool).
+	// Verify matching across another channel (unified global pool).
 	hint := eng.BuildTurnHint(TurnInput{
 		Channel:      "qq:private:200",
 		CurrentTexts: []string{"听说今晚有大药，顺便吃苹果"},
@@ -177,119 +176,50 @@ func TestJargonLearningThreeStageSelfConsistencyAndCacheRecall(t *testing.T) {
 	}
 }
 
-func TestExpressionSelfReflectDedupAndAntiCringeGates(t *testing.T) {
-	failReview := false
-	prov := &scriptedMemeLLM{}
-	prov.handler = func(req llm.ChatRequest) (*llm.ChatResult, error) {
-		if strings.Contains(req.SystemPrompt, "接梗与表达习惯提炼器") {
-			return &llm.ChatResult{Content: `[
-				{"kind":"riff","situation":"群友立下必翻车flag","triggers":["flag","稳了","绝对不会"],"style":"先截个图留证","msg_id":1},
-				{"kind":"phrasing","situation":"吐槽不合适的话","triggers":["哈哈"],"style":"这是能说的吗脏话版","msg_id":2}
-			]`}, nil
-		}
-		if strings.Contains(req.SystemPrompt, "表达风格审核员") {
-			if failReview {
-				return &llm.ChatResult{Content: "not-valid-json"}, nil
-			}
-			return &llm.ChatResult{Content: `{"results":[{"idx":0,"suitable":true,"reason":"自然幽默"},{"idx":1,"suitable":false,"reason":"包含脏话不合适"}]}`}, nil
-		}
-		return &llm.ChatResult{Content: `[]`}, nil
+func TestJargonPinDisableAndGlobalPool(t *testing.T) {
+	eng, _, _ := newTestMemeEnv(t, &scriptedMemeLLM{})
+	now := time.Now().UTC()
+
+	// Pin a single-char jargon with auto exact_punct detection.
+	pinned, err := eng.Store().PinJargon("典", "指经典复刻/又来了", "起哄调侃常用", "", now)
+	if err != nil {
+		t.Fatalf("PinJargon: %v", err)
+	}
+	if pinned.MatchMode != MatchExactPunct || pinned.Status != JargonPinned {
+		t.Fatalf("expected single-CJK pinned jargon with exact_punct, got %+v", pinned)
 	}
 
-	eng, hist, _ := newTestMemeEnv(t, prov)
-	base := time.Now().UTC().Add(-5 * time.Minute)
-	// Seed private chat messages (verifying private chat learns too!).
-	privMsgs := []string{
-		"这把稳了绝对不会翻车",
-		"哈哈哈太离谱了",
-		"立这么大flag不怕打脸吗",
-		"赶紧截图留念",
+	// Unrelated substring "字典" must not match, while "典！" in another channel must match.
+	noHit := eng.BuildTurnHint(TurnInput{
+		Channel:      "qq:group:999",
+		CurrentTexts: []string{"查一下新华字典"},
+	})
+	if noHit != "" {
+		t.Fatalf("expected no match for 字典, got: %s", noHit)
 	}
-	for i, txt := range privMsgs {
-		_ = hist.AppendEvent(memory.HistoryEntry{
-			ID:        fmt.Sprintf("p-%d", i),
-			Source:    "qq",
-			Channel:   "qq:private:10001",
-			Role:      "user",
-			ActorID:   "10001",
-			ActorName: "临雀",
-			Kind:      "message",
-			Content:   txt,
-			Timestamp: base.Add(time.Duration(i) * time.Second),
-		})
+	hit := eng.BuildTurnHint(TurnInput{
+		Channel:      "qq:private:12345",
+		CurrentTexts: []string{"典！太典了"},
+	})
+	if !strings.Contains(hit, "典") || !strings.Contains(hit, "经典复刻") {
+		t.Fatalf("expected unified global pool match in private channel, got: %s", hit)
 	}
 
-	// First test Fail-Closed when AI review output is malformed.
-	failReview = true
-	eng.RunChannelBatchNow(context.Background(), "qq:private:10001")
-	list0, _ := eng.Store().ListExpressions("", "", 10)
-	if len(list0) != 0 {
-		t.Fatalf("expected 0 expressions when AI review fails (fail-closed), got %+v", list0)
+	// Disable and ensure sighting never reactivates it.
+	n, err := eng.Store().DisableByQuery("典")
+	if err != nil || n != 1 {
+		t.Fatalf("expected 1 disabled jargon, got n=%d err=%v", n, err)
 	}
-
-	// Reset cursor by testing on a fresh channel or advancing new messages with valid review.
-	failReview = false
-	for i, txt := range privMsgs {
-		_ = hist.AppendEvent(memory.HistoryEntry{
-			ID:        fmt.Sprintf("p2-%d", i),
-			Source:    "qq",
-			Channel:   "qq:private:10001",
-			Role:      "user",
-			ActorID:   "10001",
-			ActorName: "临雀",
-			Kind:      "message",
-			Content:   txt,
-			Timestamp: base.Add(time.Duration(10+i) * time.Second),
-		})
+	afterSight, err := eng.Store().RecordJargonSighting("典", 42, now.Add(time.Minute))
+	if err != nil || afterSight.Status != JargonDisabled {
+		t.Fatalf("expected disabled jargon to stay disabled on sighting, got %+v err=%v", afterSight, err)
 	}
-	eng.RunChannelBatchNow(context.Background(), "qq:private:10001")
-
-	exprs, err := eng.Store().ListExpressions("", "", 10)
-	if err != nil || len(exprs) != 1 {
-		t.Fatalf("expected 1 approved active expression from private chat, got %+v err=%v", exprs, err)
-	}
-	if exprs[0].Status != ExprActive || exprs[0].Style != "先截个图留证" {
-		t.Fatalf("unexpected expression stored: %+v", exprs[0])
-	}
-
-	// Gate 1: Zero relevance -> MUST return empty (no top-count fallback!).
-	none := eng.SelectExpressions([]string{"今天晚上吃什么晚饭好呢"}, nil, nil, 2, 15*time.Minute, 260)
-	if len(none) != 0 {
-		t.Fatalf("expected 0 expressions on unrelated topic, got %+v", none)
-	}
-
-	// Gate 2: Self-echo suppression -> skipped if assistant already said it recently.
-	echoed := eng.SelectExpressions([]string{"这把稳了"}, nil, []string{"哈哈那我先截个图留证哦"}, 2, 15*time.Minute, 260)
-	if len(echoed) != 0 {
-		t.Fatalf("expected self-echo suppression to skip recently used style, got %+v", echoed)
-	}
-
-	// Valid relevant hit in a group chat (unified global pool across private->group).
-	hit := eng.SelectExpressions([]string{"这次绝对不会翻车，稳了！"}, nil, nil, 2, 15*time.Minute, 260)
-	if len(hit) != 1 || hit[0].Expression.ID != exprs[0].ID {
-		t.Fatalf("expected relevant hit across unified global pool, got %+v", hit)
-	}
-
-	// Gate 3: Cooldown -> immediate repeat call must be suppressed.
-	again := eng.SelectExpressions([]string{"这把也稳了！"}, nil, nil, 2, 15*time.Minute, 260)
-	if len(again) != 0 {
-		t.Fatalf("expected cooldown to suppress immediate reuse, got %+v", again)
-	}
-
-	// Dedup check: upserting near-duplicate style increments seen_count instead of inserting new row.
-	merged, created, err := eng.Store().UpsertExpression(ExprKindRiff, "有人立flag", []string{"立flag"}, "先截个图留证！", ExprActive, "ai", 0, time.Now().UTC())
-	if err != nil || created || merged.SeenCount != 2 {
-		t.Fatalf("expected near-duplicate style to merge (created=%v seen=%d err=%v)", created, merged.SeenCount, err)
-	}
-
-	// Disabled items must stay disabled and never be resurrected.
-	n1, n2, err := eng.Store().DisableByQuery("截个图")
-	if err != nil || n1 != 0 || n2 != 1 {
-		t.Fatalf("expected DisableByQuery to disable 1 expression, got n1=%d n2=%d err=%v", n1, n2, err)
-	}
-	resurrected, _, err := eng.Store().UpsertExpression(ExprKindRiff, "群友立下必翻车flag", []string{"稳了"}, "先截个图留证", ExprActive, "ai", 0, time.Now().UTC())
-	if err != nil || resurrected.Status != ExprDisabled {
-		t.Fatalf("expected disabled expression never to resurrect, got %+v err=%v", resurrected, err)
+	afterDisable := eng.BuildTurnHint(TurnInput{
+		Channel:      "qq:group:999",
+		CurrentTexts: []string{"典！"},
+	})
+	if afterDisable != "" {
+		t.Fatalf("expected disabled jargon not to inject, got: %s", afterDisable)
 	}
 }
 
@@ -324,7 +254,7 @@ func TestObserveChannelAsyncRespectsBotsAndTriggersInBackground(t *testing.T) {
 	prov.mu.Lock()
 	nCalls := len(prov.calls)
 	prov.mu.Unlock()
-	if nCalls < 2 {
-		t.Fatalf("expected both jargon and expression learners to run asynchronously, got %d LLM calls", nCalls)
+	if nCalls < 1 {
+		t.Fatalf("expected jargon learner to run asynchronously, got %d LLM calls", nCalls)
 	}
 }

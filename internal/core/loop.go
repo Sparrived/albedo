@@ -1101,19 +1101,10 @@ func (b *Being) buildTurnMessages(batch []Event, now time.Time, partnerTurn bool
 			if len(recentTexts) > 3 {
 				recentTexts = recentTexts[len(recentTexts)-3:]
 			}
-			var recentAssistantTexts []string
-			if ahist, aerr := b.Store.RecentAssistantMessages(primary.Channel, 6); aerr == nil {
-				for _, ah := range ahist {
-					if strings.TrimSpace(ah.Content) != "" {
-						recentAssistantTexts = append(recentAssistantTexts, ah.Content)
-					}
-				}
-			}
 			if memeHint := b.Meme.BuildTurnHint(meme.TurnInput{
-				Channel:              primary.Channel,
-				CurrentTexts:         currentTexts,
-				RecentTexts:          recentTexts,
-				RecentAssistantTexts: recentAssistantTexts,
+				Channel:      primary.Channel,
+				CurrentTexts: currentTexts,
+				RecentTexts:  recentTexts,
 			}); memeHint != "" {
 				textBuf.WriteString(memeHint + "\n\n")
 			}
