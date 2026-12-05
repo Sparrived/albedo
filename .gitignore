@@ -9,3 +9,8 @@ __pycache__/
 .venv/
 third_party/
 
+# 产品介绍首页（site/）的依赖与构建产物
+site/node_modules/
+site/dist/
+site/public/fonts/
+

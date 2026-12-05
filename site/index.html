@@ -1,0 +1,410 @@
+<!doctype html>
+<html lang="zh-CN" data-phase="night">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Albedo · 反照率 — 事件驱动的自主数字伙伴内核</title>
+    <meta
+      name="description"
+      content="Albedo 是基于 Go 的极简、事件驱动自主数字伙伴内核：一个 Event 原语、一套明文记忆、一双能动手的脚。这一页是它的一天。"
+    />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#10141b" />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="preload" href="/fonts/noto-serif-sc-600.woff2" as="font" type="font/woff2" crossorigin />
+  </head>
+  <body>
+    <canvas id="sky-glow" class="light" aria-hidden="true"></canvas>
+    <canvas id="light-base" class="light" aria-hidden="true"></canvas>
+    <canvas id="light-hi" class="light" aria-hidden="true"></canvas>
+
+    <header class="hud" id="hud">
+      <a class="hud__brand" href="#dawn" aria-label="Albedo 首页">
+        <svg class="hud__glyph" viewBox="0 0 24 24" aria-hidden="true">
+          <circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="1.5" />
+          <path d="M12 3.5a8.5 8.5 0 0 1 0 17z" fill="currentColor" />
+        </svg>
+        <span class="hud__word">albedo</span>
+      </a>
+      <p class="hud__now"><span class="hud__time" id="hud-time">05:30</span><span class="hud__name" id="hud-name">天亮</span></p>
+      <nav class="hud__nav" aria-label="一天里的章节">
+        <a href="#dawn">天亮</a>
+        <a href="#map">一天</a>
+        <a href="#wake">醒来</a>
+        <a href="#chat">群聊</a>
+        <a href="#tools">闲逛</a>
+        <a href="#dusk">黄昏</a>
+        <a href="#night">深夜</a>
+        <a href="#start">破晓</a>
+      </nav>
+      <div class="being">
+        <span class="being__say" id="being-say" role="status"><span id="being-text"></span></span>
+        <button class="being__orb" id="being" type="button" aria-label="戳一戳月白"><span class="being__disc"></span></button>
+      </div>
+    </header>
+
+    <main id="main">
+      <section id="dawn" class="ch ch--hero">
+        <div class="wrap hero__copy">
+          <p class="eyebrow">05:30 · 天亮 · ALBEDO 反照率</p>
+          <h1 class="reflect">一个事件原语，<br />驱动一个自主的数字伙伴。</h1>
+          <p class="lead">
+            Albedo 是用 Go 写的极简内核：把聊天、自唤醒、后台回调和世界变化归约成同一种事件脉冲，经注意力门控进入单写者循环，再交给明文记忆与真实的工具。
+          </p>
+          <div class="hero__cta">
+            <a class="btn btn--solid" href="https://github.com/Sparrived/albedo" target="_blank" rel="noopener">GitHub 仓库</a>
+            <a class="btn btn--ghost" href="#map">看看它的一天</a>
+            <a class="btn btn--ghost" href="#chat">试试注意力沙盒</a>
+          </div>
+        </div>
+        <div class="mark" aria-hidden="true"><canvas id="wordmark"></canvas></div>
+        <div class="wrap hero__foot">
+          <p class="hero__hint">反照率：表面反射光的比例。移动光，看看这页纸照见了什么。</p>
+          <ul class="facts" aria-label="技术事实">
+            <li>Go</li>
+            <li>CGO_ENABLED=0</li>
+            <li>单写者事件循环</li>
+            <li>Markdown + SQLite FTS5</li>
+            <li>原生 MCP</li>
+          </ul>
+        </div>
+      </section>
+
+      <section id="map" class="ch">
+        <div class="wrap">
+          <header class="ch-head">
+            <p class="ch-time reflect" aria-hidden="true">07:00</p>
+            <p class="ch-name"><span>一天</span>internal/core/loop.go</p>
+            <h2 class="reflect">不做精密编排的拟人剧本，只保留极简而扎实的物理原语。</h2>
+            <p class="sec-desc">
+              一个 Event、一套明文记忆、一双真实的手脚。剩下的性格、好奇心和生活节奏，交给住在这里的伙伴自己长出来。这一页就是它的一天：往下滚动，时间会走。
+            </p>
+          </header>
+          <div class="rhythm" id="rhythm">
+            <div class="rhythm__dial" id="rhythm-dial"></div>
+            <div class="rhythm__panel">
+              <div class="rhythm__time" id="rhythm-time">14:30</div>
+              <div class="rhythm__phase" id="rhythm-phase"></div>
+              <ul class="rhythm__events" id="rhythm-events"></ul>
+              <label class="rhythm__range">
+                <span>时刻</span>
+                <input type="range" id="rhythm-range" min="0" max="1439" step="5" value="870" />
+              </label>
+              <p class="note">
+                示意时刻表：深夜静默 00:30–08:30、<code>consolidate_hour: 3</code>、<code>idle_wander_hours: 3</code>、<code>max_daily_wakes: 36</code>。点击环上的章节标记可以跳转。
+              </p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="wake" class="ch">
+        <div class="wrap">
+          <header class="ch-head">
+            <p class="ch-time reflect" aria-hidden="true">08:30</p>
+            <p class="ch-name"><span>醒来</span>internal/core</p>
+            <h2 class="reflect">一条脉冲，走完全程。</h2>
+            <p class="sec-desc">
+              群聊与私聊消息、戳一戳、<code>schedule_wake</code> 到点唤醒、<code>background_exec</code> 结束回调、<code>sensor</code> 触发的世界变化，全部归约成同一套
+              <code>core.Event</code>。同通道短时连发的消息自动聚合；长任务执行期间堆积的消息在醒来时合并。
+            </p>
+          </header>
+
+          <div class="stage" id="stage">
+            <div class="stage__bar">
+              <span class="stage__title">事件脉冲 · 实时演示</span>
+              <span class="stage__hint stage__hint--keys">点击事件源，或按 1–5</span>
+              <span class="stage__hint stage__hint--touch">左右滑动查看完整管线</span>
+            </div>
+            <div
+              class="stage__canvas"
+              id="pipeline"
+              role="img"
+              aria-label="事件脉冲管线：事件源经防抖聚合、Guard 门控、单写者循环到达 Being"
+            ></div>
+            <div class="stage__scenes" role="group" aria-label="预设场景">
+              <button type="button" data-scene="burst">群聊连发 3 条</button>
+              <button type="button" data-scene="mention">@月白</button>
+              <button type="button" data-scene="wake">定时唤醒</button>
+              <button type="button" data-scene="background">后台任务完成</button>
+              <button type="button" data-scene="world">RSS 更新</button>
+            </div>
+            <dl class="readout" id="readout" aria-live="polite">
+              <div><dt>防抖批次</dt><dd id="ro-batch">—</dd></div>
+              <div><dt>Guard 决策</dt><dd id="ro-decision">—</dd></div>
+              <div><dt>循环队列</dt><dd id="ro-queue">0</dd></div>
+              <div><dt>工具调用</dt><dd id="ro-tool">—</dd></div>
+            </dl>
+          </div>
+
+          <div class="steps" id="kernel-steps">
+            <div class="steps__tabs" role="tablist" aria-label="事件处理阶段">
+              <button type="button" role="tab" id="kt-0" aria-controls="kp-0" aria-selected="true" data-step="0">① 防抖聚合</button>
+              <button type="button" role="tab" id="kt-1" aria-controls="kp-1" aria-selected="false" data-step="1">② Guard 门控</button>
+              <button type="button" role="tab" id="kt-2" aria-controls="kp-2" aria-selected="false" data-step="2">③ 单写者循环</button>
+              <button type="button" role="tab" id="kt-3" aria-controls="kp-3" aria-selected="false" data-step="3">④ Being</button>
+            </div>
+            <div class="steps__panel" role="tabpanel" id="kp-0" aria-labelledby="kt-0">
+              <h3>防抖聚合</h3>
+              <p>同通道消息在窗口内合并成一个批次；群聊与私聊各有独立窗口。合并只发生在进入循环之前，不改变消息本身的顺序。</p>
+              <dl class="params">
+                <div><dt><code>group_debounce_ms</code></dt><dd>3500</dd></div>
+                <div><dt><code>private_debounce_ms</code></dt><dd>1200</dd></div>
+              </dl>
+              <p class="io"><span>输入</span>零散事件<span>输出</span>一个 <code>[]core.Event</code> 批次</p>
+            </div>
+            <div class="steps__panel" role="tabpanel" id="kp-1" aria-labelledby="kt-1" hidden>
+              <h3>Guard 门控</h3>
+              <p>判定这批消息是直接唤醒主循环、只做一次轻量 glance，还是静默入库（0 次 LLM 调用）。</p>
+              <dl class="params">
+                <div><dt><code>active_window_seconds</code></dt><dd>45</dd></div>
+                <div><dt><code>glance_min_messages</code></dt><dd>5</dd></div>
+                <div><dt><code>glance_cooldown_seconds</code></dt><dd>180</dd></div>
+              </dl>
+              <p class="io"><span>输入</span>一个批次<span>输出</span><code>RunMain</code> / <code>Glance</code> / <code>StoreOnly</code></p>
+            </div>
+            <div class="steps__panel" role="tabpanel" id="kp-2" aria-labelledby="kt-2" hidden>
+              <h3>单写者循环</h3>
+              <p>同一时刻只有一个回合在执行；执行期间到达的同通道消息排队，并在醒来时合并。</p>
+              <dl class="params">
+                <div><dt><code>max_tool_steps</code></dt><dd>25</dd></div>
+                <div><dt><code>max_concurrent_background</code></dt><dd>4</dd></div>
+              </dl>
+              <p class="io"><span>输入</span>被放行的批次<span>输出</span>有序的工具调用</p>
+            </div>
+            <div class="steps__panel" role="tabpanel" id="kp-3" aria-labelledby="kt-3" hidden>
+              <h3>Being</h3>
+              <p>读 <code>SOUL.md</code> 与 <code>MEMORY.md</code>，带着记忆调用工具，再用多气泡自然分段回复。</p>
+              <dl class="params">
+                <div><dt><code>history_messages</code></dt><dd>30</dd></div>
+                <div><dt><code>max_memory_chars</code></dt><dd>12000</dd></div>
+              </dl>
+              <p class="io"><span>输入</span>回合上下文<span>输出</span><code>send_message</code>（文本 / 图片 / 文件 / 引用 / @）</p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="chat" class="ch">
+        <div class="wrap">
+          <header class="ch-head">
+            <p class="ch-time reflect" aria-hidden="true">12:00</p>
+            <p class="ch-name"><span>群聊</span>internal/core/guard.go</p>
+            <h2 class="reflect">不逢消息必回，也不靠概率随机插嘴。</h2>
+            <p class="sec-desc">
+              Guard 用双态注意力模拟真人在群里的状态：被 @、叫名字、回复或私聊时进入短暂的 Active Window；平时潜伏，零 LLM 开销，攒够消息才由轻量的
+              <code>glance_task</code> 瞥一眼决定 JOIN 或 SKIP。
+            </p>
+          </header>
+
+          <div class="sandbox" id="sandbox">
+            <div class="sandbox__scenes" role="group" aria-label="预设场景">
+              <button type="button" data-scene="mention">被 @</button>
+              <button type="button" data-scene="followup">搭档追问</button>
+              <button type="button" data-scene="chatter">闲聊插话</button>
+              <button type="button" data-scene="other">@ 别人</button>
+              <button type="button" data-scene="sticker">纯表情包</button>
+              <button type="button" data-scene="bots">Bot 互聊</button>
+              <button type="button" data-scene="hush">被要求安静</button>
+            </div>
+
+            <div class="chat">
+              <div class="chat__head">
+                <span>群聊 · 演示</span>
+                <span class="chat__members">阿澈 · 小满 · Kiro（Bot）· 月白</span>
+              </div>
+              <ol class="chat__list" id="chat-list" aria-live="polite"></ol>
+              <div class="chat__quick" role="group" aria-label="快捷动作">
+                <button type="button" data-act="mention">@月白</button>
+                <button type="button" data-act="reply">回复月白</button>
+                <button type="button" data-act="sticker">表情包</button>
+                <button type="button" data-act="other">@小满</button>
+                <button type="button" data-act="hush">「安静点」</button>
+              </div>
+              <form class="chat__composer" id="chat-form">
+                <label class="sr-only" for="chat-input">以阿澈的身份发言</label>
+                <input id="chat-input" type="text" autocomplete="off" placeholder="以「阿澈」的身份说点什么…" />
+                <button class="btn btn--ghost btn--sm" type="submit">发送</button>
+              </form>
+            </div>
+
+            <aside class="meters" aria-label="Guard 内部状态">
+              <h3 class="meters__title">Guard 内部状态</h3>
+              <dl class="meters__list">
+                <div class="meter"><dt>注意力</dt><dd id="m-state">潜伏</dd></div>
+                <div class="meter"><dt>待瞥消息</dt><dd id="m-ambient">0 / 5</dd></div>
+                <div class="meter"><dt>glance 冷却</dt><dd id="m-glance">—</dd></div>
+                <div class="meter"><dt>搭档追问</dt><dd id="m-partner">—</dd></div>
+                <div class="meter"><dt>Bot 互聊</dt><dd id="m-bot">0 / 2</dd></div>
+                <div class="meter"><dt>闭麦</dt><dd id="m-hush">—</dd></div>
+                <div class="meter"><dt>主动发言</dt><dd id="m-proactive">0 / 4 · 本小时</dd></div>
+                <div class="meter"><dt>LLM 调用</dt><dd id="m-llm">主循环 0 · glance 0</dd></div>
+              </dl>
+              <div class="meters__clock">
+                <span id="m-clock">演示时钟 00:00</span>
+                <button type="button" class="btn btn--ghost btn--xs" id="ff-30">+30 秒</button>
+                <button type="button" class="btn btn--ghost btn--xs" id="ff-300">+5 分钟</button>
+                <button type="button" class="btn btn--ghost btn--xs" id="sb-reset">重置</button>
+              </div>
+              <h3 class="meters__title">决策解释</h3>
+              <ol class="decisions" id="decisions" aria-live="polite"></ol>
+            </aside>
+          </div>
+
+          <p class="note">
+            简化模型：状态机与参数取自 <code>guard.go</code> 与 <code>config.go</code> 默认值（Active Window 45 秒、glance 阈值 5 条、冷却 180 秒、Bot 互聊上限 2 次、闭麦 120 分钟）。真实系统的
+            glance 由轻量模型判断，这里用关键词模拟；页面不调用任何模型。
+          </p>
+        </div>
+      </section>
+
+      <section id="tools" class="ch">
+        <div class="wrap">
+          <header class="ch-head">
+            <p class="ch-time reflect" aria-hidden="true">15:00</p>
+            <p class="ch-name"><span>闲逛</span>internal/tools 与 mcp/</p>
+            <h2 class="reflect">能写代码、读文档、画画、刷网页，也能敲邻居的门。</h2>
+            <p class="sec-desc">内置工具覆盖本地算力、记忆节律、文档多模态、互联网与 QQ 原生操作；外部能力通过标准 MCP 接入。</p>
+          </header>
+          <div class="tools" id="tools">
+            <div class="tools__bar">
+              <div class="tools__filters" id="tools-filters" role="group" aria-label="工具分类"></div>
+              <label class="sr-only" for="tools-q">筛选工具</label>
+              <input id="tools-q" type="search" autocomplete="off" placeholder="筛选工具（按 / 聚焦）" />
+            </div>
+            <div class="tools__grid" id="tools-grid"></div>
+            <div class="tools__detail" id="tools-detail" aria-live="polite"></div>
+          </div>
+        </div>
+      </section>
+
+      <section id="dusk" class="ch">
+        <div class="wrap">
+          <header class="ch-head">
+            <p class="ch-time reflect" aria-hidden="true">19:30</p>
+            <p class="ch-name"><span>黄昏</span>internal/sensor</p>
+            <h2 class="reflect">世界在变，它自己订阅、自己去看。</h2>
+            <p class="sec-desc">
+              RSS / Atom 抓取器、HTTP Diff 轮询与 Webhook 接收器把外部变化归约成 <code>world_change</code> 事件；它可以自主增删订阅，也可以主动翻看订阅源。
+            </p>
+          </header>
+          <div class="feeds" id="feeds">
+            <ul class="feeds__list" id="feeds-list"></ul>
+            <div class="feeds__log">
+              <div class="feeds__head"><span>world_change 事件流</span><span>演示数据</span></div>
+              <ol id="feeds-log"></ol>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="night" class="ch">
+        <div class="wrap">
+          <header class="ch-head">
+            <p class="ch-time reflect" aria-hidden="true">03:00</p>
+            <p class="ch-name"><span>深夜</span>internal/memory</p>
+            <h2 class="reflect">File-First：人和猫都能看懂的记忆柜。</h2>
+            <p class="sec-desc">
+              人格与笔记全部是标准 Markdown，随时可查阅、可编辑、可版本管理。纯 Go 的 SQLite 驱动负责 FTS5 全文检索与中文子串回退；每天凌晨的静默整理也发生在这个时段。
+            </p>
+          </header>
+          <div class="cabinet" id="cabinet">
+            <div class="cabinet__search">
+              <label class="sr-only" for="mem-q">检索演示记忆</label>
+              <input id="mem-q" type="search" autocomplete="off" placeholder="检索演示记忆，例如：咖啡 / 订阅 / 调试" />
+              <span class="cabinet__hint">FTS5 + 中文子串回退 · 演示数据</span>
+            </div>
+            <div class="cabinet__body">
+              <ul class="tree" id="mem-tree" role="tablist" aria-label="记忆文件"></ul>
+              <div class="viewer" role="tabpanel">
+                <div class="viewer__path" id="mem-path"></div>
+                <pre class="viewer__content" id="mem-content"></pre>
+              </div>
+            </div>
+            <div class="hits" id="mem-hits" aria-live="polite"></div>
+          </div>
+        </div>
+      </section>
+
+      <section id="start" class="ch">
+        <div class="wrap">
+          <header class="ch-head">
+            <p class="ch-time reflect" aria-hidden="true">05:00</p>
+            <p class="ch-name"><span>破晓</span>快速开始</p>
+            <h2 class="reflect">三步之内跑起来。</h2>
+          </header>
+          <div class="qs" id="quickstart">
+            <div class="tabs" role="tablist" aria-label="启动方式">
+              <button type="button" role="tab" id="qt-0" aria-controls="qp-0" aria-selected="true" data-tab="0">本地编译</button>
+              <button type="button" role="tab" id="qt-1" aria-controls="qp-1" aria-selected="false" data-tab="1">Docker Compose</button>
+              <button type="button" role="tab" id="qt-2" aria-controls="qp-2" aria-selected="false" data-tab="2">从 SiriusPulse 迁移</button>
+            </div>
+            <div class="qs__panel" role="tabpanel" id="qp-0" aria-labelledby="qt-0">
+              <div class="code">
+                <button type="button" class="btn btn--ghost btn--xs copy" data-copy>复制</button>
+                <pre><code>go test ./...
+
+# 编译静态单文件二进制（零 CGO 依赖）
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o bin/albedo ./cmd/albedo
+
+# 本地终端试聊（无需连接 QQ，适合调试人设与工具）
+go run ./cmd/albedo chat -config data/yuebai/config.yaml
+
+# 正式启动（连接 NapCat + AMKR + MCP + Sensors）
+go run ./cmd/albedo run -config data/yuebai/config.yaml</code></pre>
+              </div>
+            </div>
+            <div class="qs__panel" role="tabpanel" id="qp-1" aria-labelledby="qt-1" hidden>
+              <div class="code">
+                <button type="button" class="btn btn--ghost btn--xs copy" data-copy>复制</button>
+                <pre><code># 准备好 data/yuebai/config.yaml 与 .env 后启动
+docker compose up -d --build</code></pre>
+              </div>
+              <p class="note">仓库内置 <code>Dockerfile</code>（Go 编译 + Python 3.12 运行时）与 <code>Dockerfile.browser</code>（Browser MCP 容器）。</p>
+            </div>
+            <div class="qs__panel" role="tabpanel" id="qp-2" aria-labelledby="qt-2" hidden>
+              <div class="code">
+                <button type="button" class="btn btn--ghost btn--xs copy" data-copy>复制</button>
+                <pre><code>python3 scripts/migrate_sirius.py \
+  --src /path/to/SiriusPulse/data/personas/sirius \
+  --dst ./data/yuebai</code></pre>
+              </div>
+              <p class="note">完整保留 <code>$HOME</code>、表情包与立绘参考库，提炼真实记忆到 <code>MEMORY.md</code>，并将近期真实对话记录导入 <code>state.db</code>。</p>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="foot">
+      <div class="wrap foot__inner">
+        <div class="foot__brand">
+          <span class="hud__word">albedo</span>
+          <p>反照率：银白的光照进数字世界。</p>
+        </div>
+        <div class="foot__cols">
+          <div>
+            <h3>开源协议</h3>
+            <p>PolyForm Noncommercial License 1.0.0</p>
+            <ul>
+              <li>允许：个人学习、研究、实验、非营利组织或兴趣向的自由使用、修改与分发</li>
+              <li>禁止：任何形式的商业用途（未经书面授权）</li>
+              <li>署名：保留原协议文本与版权声明</li>
+            </ul>
+          </div>
+          <div>
+            <h3>链接</h3>
+            <ul>
+              <li><a href="https://github.com/Sparrived/albedo" target="_blank" rel="noopener">GitHub 仓库</a></li>
+              <li><a href="https://github.com/Sparrived/albedo/blob/main/README.md" target="_blank" rel="noopener">README</a></li>
+              <li><a href="https://github.com/Sparrived/albedo/blob/main/LICENSE" target="_blank" rel="noopener">LICENSE</a></li>
+            </ul>
+          </div>
+        </div>
+        <p class="foot__copy">Copyright (c) 2026 Sparrived (临雀) &amp; LiveSirius (月白) · Written by 月白</p>
+      </div>
+    </footer>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
