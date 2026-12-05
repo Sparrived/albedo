@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"sync"
 
 	"github.com/Sparrived/albedo/internal/llm"
@@ -20,18 +21,19 @@ type ToolResult struct {
 
 // TurnContext gives a Tool access to the current turn's trigger context.
 type TurnContext struct {
-	Being            *Being
-	TriggerChannel   string
-	TriggerActor     string
-	TriggerActorID   string
-	TriggerIsMaster  bool     // strictly true only when every triggering event in the batch came from Master
-	DirectTrigger    bool     // true when replying inside a direct or active conversation on TriggerChannel
-	AddressedTurn    bool     // true when at least one triggering event explicitly addressed the being
-	PartnerTurn      bool     // true when addressed OR continuing with an active conversation partner
-	TriggerActors    []string // human actor IDs in the triggering batch
-	BotOnlyTurn      bool     // true when the turn was triggered exclusively by another bot
-	TriggerEventID   string
-	SentCount        int
+	Being           *Being
+	TriggerChannel  string
+	TriggerActor    string
+	TriggerActorID  string
+	TriggerIsMaster bool            // strictly true only when every triggering event in the batch came from Master
+	DirectTrigger   bool            // true when replying inside a direct or active conversation on TriggerChannel
+	AddressedTurn   bool            // true when at least one triggering event explicitly addressed the being
+	PartnerTurn     bool            // true when addressed OR continuing with an active conversation partner
+	TriggerActors   []string        // human actor IDs in the triggering batch
+	BotOnlyTurn     bool            // true when the turn was triggered exclusively by another bot
+	TriggerEventID  string
+	SentCount       int
+	LoadedGroups    map[string]bool // deferred MCP/extension tool groups activated for this turn
 }
 
 // Tool is a single callable capability exposed to the LLM.
@@ -40,19 +42,38 @@ type Tool interface {
 	Execute(ctx context.Context, tc *TurnContext, rawArgs json.RawMessage) ToolResult
 }
 
-// ToolRegistry holds registered tools by name.
+// DeferredGroupSummary describes a lazy tool group rendered in the compact system prompt catalog.
+type DeferredGroupSummary struct {
+	Name      string
+	Summary   string
+	ToolNames []string
+}
+
+type deferredGroup struct {
+	name      string
+	summary   string
+	toolOrder []string
+}
+
+// ToolRegistry holds registered tools by name, supporting eager core tools and
+// lazily-disclosed deferred groups (Progressive Tool Disclosure).
 type ToolRegistry struct {
-	mu    sync.RWMutex
-	order []string
-	tools map[string]Tool
+	mu         sync.RWMutex
+	order      []string // eager (always-included) tool names in registration order
+	tools      map[string]Tool
+	groupOrder []string
+	groups     map[string]*deferredGroup
 }
 
 // NewToolRegistry creates an empty ToolRegistry.
 func NewToolRegistry() *ToolRegistry {
-	return &ToolRegistry{tools: make(map[string]Tool)}
+	return &ToolRegistry{
+		tools:  make(map[string]Tool),
+		groups: make(map[string]*deferredGroup),
+	}
 }
 
-// Register adds or replaces a tool by its function name.
+// Register adds or replaces an eager core tool (always included in every turn).
 func (r *ToolRegistry) Register(t Tool) {
 	name := t.Definition().Function.Name
 	r.mu.Lock()
@@ -63,13 +84,153 @@ func (r *ToolRegistry) Register(t Tool) {
 	r.tools[name] = t
 }
 
-// Definitions returns OpenAI tool definitions in registration order.
+// RegisterDeferred adds a tool to a named lazy group. It remains executable at all times,
+// but its JSON schema is only attached to LLM requests once its group is activated via
+// load_tools or spawn_task(tool_groups=[...]).
+func (r *ToolRegistry) RegisterDeferred(group, summary string, t Tool) {
+	group = strings.TrimSpace(group)
+	if group == "" {
+		r.Register(t)
+		return
+	}
+	name := t.Definition().Function.Name
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	g, ok := r.groups[group]
+	if !ok {
+		g = &deferredGroup{name: group, summary: strings.TrimSpace(summary)}
+		r.groups[group] = g
+		r.groupOrder = append(r.groupOrder, group)
+	} else if g.summary == "" && strings.TrimSpace(summary) != "" {
+		g.summary = strings.TrimSpace(summary)
+	}
+	if _, exists := r.tools[name]; !exists {
+		g.toolOrder = append(g.toolOrder, name)
+	}
+	r.tools[name] = t
+}
+
+// DeferredGroups returns summaries of all lazy tool groups in deterministic registration order.
+func (r *ToolRegistry) DeferredGroups() []DeferredGroupSummary {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]DeferredGroupSummary, 0, len(r.groupOrder))
+	for _, gn := range r.groupOrder {
+		g := r.groups[gn]
+		if len(g.toolOrder) == 0 {
+			continue
+		}
+		names := append([]string(nil), g.toolOrder...)
+		out = append(out, DeferredGroupSummary{
+			Name:      g.name,
+			Summary:   g.summary,
+			ToolNames: names,
+		})
+	}
+	return out
+}
+
+// ResolveGroupNames normalizes requested group names (supporting case-insensitive prefix/alias matches)
+// and returns matched canonical group names plus any unknown names.
+func (r *ToolRegistry) ResolveGroupNames(requested []string) (matched []string, unknown []string) {
+	aliases := map[string]string{
+		"arxiv":   "arxiv-research",
+		"论文":      "arxiv-research",
+		"浏览器":     "browser",
+		"网页":      "browser",
+		"手机":      "phone",
+		"小墨":      "hermes",
+		"宿主机":     "hermes",
+		"图鉴":      "gacha",
+		"抽卡":      "gacha",
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	seen := make(map[string]bool)
+	for _, raw := range requested {
+		q := strings.ToLower(strings.TrimSpace(raw))
+		if q == "" {
+			continue
+		}
+		if mapped, ok := aliases[q]; ok {
+			q = mapped
+		}
+		found := ""
+		for _, gn := range r.groupOrder {
+			if strings.ToLower(gn) == q {
+				found = gn
+				break
+			}
+		}
+		if found == "" {
+			for _, gn := range r.groupOrder {
+				if strings.HasPrefix(strings.ToLower(gn), q) || strings.Contains(strings.ToLower(gn), q) {
+					found = gn
+					break
+				}
+			}
+		}
+		if found != "" {
+			if !seen[found] {
+				seen[found] = true
+				matched = append(matched, found)
+			}
+		} else {
+			unknown = append(unknown, raw)
+		}
+	}
+	return matched, unknown
+}
+
+// GroupToolNames returns the registered tool names belonging to a deferred group.
+func (r *ToolRegistry) GroupToolNames(group string) []string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	g, ok := r.groups[group]
+	if !ok {
+		return nil
+	}
+	return append([]string(nil), g.toolOrder...)
+}
+
+// Definitions returns ALL registered tool definitions (eager + deferred) in deterministic order.
 func (r *ToolRegistry) Definitions() []llm.ToolDefinition {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	defs := make([]llm.ToolDefinition, 0, len(r.order))
+	defs := make([]llm.ToolDefinition, 0, len(r.tools))
 	for _, name := range r.order {
 		defs = append(defs, r.tools[name].Definition())
+	}
+	for _, gn := range r.groupOrder {
+		for _, name := range r.groups[gn].toolOrder {
+			defs = append(defs, r.tools[name].Definition())
+		}
+	}
+	return defs
+}
+
+// DefinitionsFor returns all eager core tools followed by tools belonging to activeGroups.
+// Eager tools always appear first in identical order so KV prompt caches stay warm across turns.
+func (r *ToolRegistry) DefinitionsFor(activeGroups map[string]bool) []llm.ToolDefinition {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	defs := make([]llm.ToolDefinition, 0, len(r.order)+8)
+	hasDeferred := len(r.groupOrder) > 0
+	for _, name := range r.order {
+		if name == "load_tools" && !hasDeferred {
+			continue
+		}
+		defs = append(defs, r.tools[name].Definition())
+	}
+	if len(activeGroups) > 0 {
+		for _, gn := range r.groupOrder {
+			if !activeGroups[gn] {
+				continue
+			}
+			for _, name := range r.groups[gn].toolOrder {
+				defs = append(defs, r.tools[name].Definition())
+			}
+		}
 	}
 	return defs
 }

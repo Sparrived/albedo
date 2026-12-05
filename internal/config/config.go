@@ -111,6 +111,7 @@ type MCPServer struct {
 	Headers       map[string]string `yaml:"headers"`
 	Allow         []string          `yaml:"allow"`
 	Deny          []string          `yaml:"deny"`
+	Eager         bool              `yaml:"eager"` // false (default): register as lazy deferred group via load_tools; true: always include in every turn
 }
 
 // SensorsConfig configures lightweight external world event inputs and RSS/Atom feeds.

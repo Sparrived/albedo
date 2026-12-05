@@ -566,6 +566,17 @@ func (b *Being) ProcessBatch(ctx context.Context, batch []Event) {
 	systemPrompt := b.buildSystemPrompt(now, includeWorkContext)
 	messages := b.buildTurnMessages(batch, now, partnerTurn)
 
+	loadedGroups := make(map[string]bool)
+	if primary.Source == "sensor:hermes" {
+		for _, g := range matchedGroups(b.Tools, "hermes") {
+			loadedGroups[g] = true
+		}
+	} else if primary.Source == "sensor:gacha" {
+		for _, g := range matchedGroups(b.Tools, "gacha") {
+			loadedGroups[g] = true
+		}
+	}
+
 	tc := &TurnContext{
 		Being:           b,
 		TriggerChannel:  primary.Channel,
@@ -578,12 +589,12 @@ func (b *Being) ProcessBatch(ctx context.Context, batch []Event) {
 		TriggerActors:   humanActors,
 		BotOnlyTurn:     botOnlyTurn,
 		TriggerEventID:  primary.ID,
+		LoadedGroups:    loadedGroups,
 	}
 
-	toolDefs := b.Tools.Definitions()
 	maxSteps := b.Config.Guard.MaxToolSteps
 	if maxSteps <= 0 {
-		maxSteps = 50
+		maxSteps = 25
 	}
 
 	inbox := b.attachActiveTurn(primary.Channel, strings.Contains(primary.Channel, ":group:"), humanActors, allMaster)
@@ -609,6 +620,7 @@ func (b *Being) ProcessBatch(ctx context.Context, batch []Event) {
 		if step > 0 {
 			pruneOldVisionMessages(messages, 2)
 		}
+		toolDefs := b.Tools.DefinitionsFor(tc.LoadedGroups)
 		llmStart := time.Now()
 		res, err := b.LLM.Chat(ctx, llm.ChatRequest{
 			Model:        b.Config.LLM.ChatTask,
@@ -826,6 +838,16 @@ func (b *Being) buildSystemPrompt(now time.Time, includeWorkContext bool) string
 		}
 		sort.Strings(chars)
 		env.WriteString("- 已有立绘参考的人物（用 generate_image 画他们时填 characters 即可自动带参考图保持长相一致）：" + strings.Join(chars, "、") + "\n")
+	}
+	if groups := b.Tools.DeferredGroups(); len(groups) > 0 {
+		env.WriteString("- 按需扩展工具包（需要时先调 `load_tools(groups=[...])` 挂载，或派后台任务直接传 `spawn_task(tool_groups=[...])`）：\n")
+		for _, g := range groups {
+			if g.Summary != "" {
+				env.WriteString(fmt.Sprintf("  - `%s`：%s\n", g.Name, g.Summary))
+			} else {
+				env.WriteString(fmt.Sprintf("  - `%s`（%d 个工具）\n", g.Name, len(g.ToolNames)))
+			}
+		}
 	}
 	env.WriteString("- 对外说话调用 `send_message`；直接输出的普通正文只留作内部思考，不会发给任何人。群里与你无关的闲聊不调 `send_message` 即静默。\n")
 	env.WriteString("- 接到需要多步上网深搜、翻网页、查论文、逛手机或较复杂的长任务时，优先先用 `send_message` 随口应一声，同时调用 `spawn_task` 派后台分身去做并立刻结束本轮；这样后台干活期间你仍可照常陪大家聊天，分身完成后会自动把结果带回来。\n")
@@ -1234,6 +1256,14 @@ func (b *Being) maybeRetryFailedWake(ev Event, cause error) {
 		"due_at", dueAt.Format(time.RFC3339),
 		"err", cause,
 	)
+}
+
+func matchedGroups(reg *ToolRegistry, names ...string) []string {
+	if reg == nil {
+		return nil
+	}
+	m, _ := reg.ResolveGroupNames(names)
+	return m
 }
 
 func containsTool(tools []string, name string) bool {

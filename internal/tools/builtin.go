@@ -21,6 +21,7 @@ import (
 // RegisterBuiltin installs all core Albedo affordances onto a Being.
 func RegisterBuiltin(b *core.Being) {
 	b.Tools.Register(&sendMessageTool{})
+	b.Tools.Register(&loadToolsTool{})
 	b.Tools.Register(&bashTool{})
 	b.Tools.Register(&backgroundExecTool{})
 	b.Tools.Register(&spawnTaskTool{})
@@ -383,6 +384,55 @@ func (t *backgroundExecTool) Execute(_ context.Context, tc *core.TurnContext, ra
 	return core.ToolResult{Output: fmt.Sprintf("已提交后台任务 %s，完成后会自动唤醒你。", jobID)}
 }
 
+type loadToolsTool struct{}
+
+func (t *loadToolsTool) Definition() llm.ToolDefinition {
+	return llm.ToolDefinition{
+		Type: "function",
+		Function: llm.ToolFunction{
+			Name:        "load_tools",
+			Description: "按需挂载扩展工具包（如 phone、browser、arxiv-research、hermes、gacha）到本轮上下文，挂载后下一步即可直接调用里面的完整工具。",
+			Parameters: schema(map[string]any{
+				"groups": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "要挂载的工具包名称列表，如 [\"phone\"]、[\"browser\"]、[\"arxiv-research\"]"},
+			}, "groups"),
+		},
+	}
+}
+
+func (t *loadToolsTool) Execute(_ context.Context, tc *core.TurnContext, raw json.RawMessage) core.ToolResult {
+	var args struct {
+		Groups []string `json:"groups"`
+	}
+	if err := json.Unmarshal(raw, &args); err != nil || len(args.Groups) == 0 {
+		return core.ToolResult{Output: "groups 不能为空", IsError: true}
+	}
+	matched, unknown := tc.Being.Tools.ResolveGroupNames(args.Groups)
+	if len(matched) == 0 {
+		var avail []string
+		for _, g := range tc.Being.Tools.DeferredGroups() {
+			avail = append(avail, g.Name)
+		}
+		return core.ToolResult{
+			Output:  fmt.Sprintf("未找到工具包 %v，可用扩展包：%s", unknown, strings.Join(avail, "、")),
+			IsError: true,
+		}
+	}
+	if tc.LoadedGroups == nil {
+		tc.LoadedGroups = make(map[string]bool)
+	}
+	var lines []string
+	for _, g := range matched {
+		tc.LoadedGroups[g] = true
+		names := tc.Being.Tools.GroupToolNames(g)
+		lines = append(lines, fmt.Sprintf("- %s：%s", g, strings.Join(names, "、")))
+	}
+	out := "已挂载以下扩展工具包，下一轮可直接调用：\n" + strings.Join(lines, "\n")
+	if len(unknown) > 0 {
+		out += fmt.Sprintf("\n（未识别：%v）", unknown)
+	}
+	return core.ToolResult{Output: out}
+}
+
 type spawnTaskTool struct{}
 
 func (t *spawnTaskTool) Definition() llm.ToolDefinition {
@@ -390,11 +440,12 @@ func (t *spawnTaskTool) Definition() llm.ToolDefinition {
 		Type: "function",
 		Function: llm.ToolFunction{
 			Name:        "spawn_task",
-			Description: "派出一个后台异步任务分身去执行耗时较长的多步任务（如深度上网搜图/查资料、翻多个网页、查论文、看手机、批量处理文件等），立刻释放聊天主循环让你能正常陪群里聊天。任务完成后会自动把结果与保存的文件路径带回当前频道。",
+			Description: "派出一个后台异步任务分身去执行耗时较长的多步任务（如深度上网搜图/查资料、翻多个网页、查论文、看手机、批量处理文件等），立刻释放聊天主循环让你能正常陪群里聊天。若任务需要浏览器/手机/论文/小墨等扩展能力，直接通过 tool_groups 预挂载，分身启动即可用。",
 			Parameters: schema(map[string]any{
-				"goal":      map[string]any{"type": "string", "description": "明确的任务目标（要查什么、找什么、做到什么程度、结果存哪里）"},
-				"context":   map[string]any{"type": "string", "description": "可选：必要的对话背景、群友要求或本地参考文件路径"},
-				"max_steps": map[string]any{"type": "integer", "description": "可选：后台分身最大工具步数（默认 18，最大 25）"},
+				"goal":        map[string]any{"type": "string", "description": "明确的任务目标（要查什么、找什么、做到什么程度、结果存哪里）"},
+				"context":     map[string]any{"type": "string", "description": "可选：必要的对话背景、群友要求或本地参考文件路径"},
+				"tool_groups": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：需要预挂载给后台分身的扩展工具包（如 [\"browser\"]、[\"arxiv-research\"]、[\"phone\"]、[\"hermes\"]）"},
+				"max_steps":   map[string]any{"type": "integer", "description": "可选：后台分身最大工具步数（默认 18，最大 25）"},
 			}, "goal"),
 		},
 	}
@@ -402,9 +453,10 @@ func (t *spawnTaskTool) Definition() llm.ToolDefinition {
 
 func (t *spawnTaskTool) Execute(_ context.Context, tc *core.TurnContext, raw json.RawMessage) core.ToolResult {
 	var args struct {
-		Goal     string `json:"goal"`
-		Context  string `json:"context"`
-		MaxSteps int    `json:"max_steps"`
+		Goal       string   `json:"goal"`
+		Context    string   `json:"context"`
+		ToolGroups []string `json:"tool_groups"`
+		MaxSteps   int      `json:"max_steps"`
 	}
 	if err := json.Unmarshal(raw, &args); err != nil || strings.TrimSpace(args.Goal) == "" {
 		return core.ToolResult{Output: "goal 不能为空", IsError: true}
@@ -426,6 +478,7 @@ func (t *spawnTaskTool) Execute(_ context.Context, tc *core.TurnContext, raw jso
 		TriggerActorID:  tc.TriggerActorID,
 		TriggerIsMaster: tc.TriggerIsMaster,
 		DirectTrigger:   tc.DirectTrigger,
+		ToolGroups:      args.ToolGroups,
 		MaxSteps:        args.MaxSteps,
 	}
 	go tc.Being.RunBackgroundTask(req)

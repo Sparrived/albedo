@@ -23,6 +23,7 @@ type BackgroundTaskRequest struct {
 	TriggerActorID  string
 	TriggerIsMaster bool
 	DirectTrigger   bool
+	ToolGroups      []string // optional deferred MCP tool groups to pre-load on step 0
 	MaxSteps        int
 	Timeout         time.Duration
 }
@@ -69,11 +70,11 @@ func (b *Being) RunBackgroundTask(req BackgroundTaskRequest) {
 		"schedule_wake": true,
 		"cancel_wake":   true,
 	}
-	allDefs := b.Tools.Definitions()
-	workerDefs := make([]llm.ToolDefinition, 0, len(allDefs))
-	for _, d := range allDefs {
-		if !excluded[d.Function.Name] {
-			workerDefs = append(workerDefs, d)
+	loadedGroups := make(map[string]bool)
+	if len(req.ToolGroups) > 0 {
+		matched, _ := b.Tools.ResolveGroupNames(req.ToolGroups)
+		for _, g := range matched {
+			loadedGroups[g] = true
 		}
 	}
 
@@ -87,6 +88,14 @@ func (b *Being) RunBackgroundTask(req BackgroundTaskRequest) {
 		}
 		sort.Strings(chars)
 		sys.WriteString("- 已有立绘参考的人物：" + strings.Join(chars, "、") + "\n")
+	}
+	if groups := b.Tools.DeferredGroups(); len(groups) > 0 {
+		sys.WriteString("- 可按需挂载的扩展工具包（需要但未预挂载时可调 `load_tools(groups=[...])`）：")
+		var parts []string
+		for _, g := range groups {
+			parts = append(parts, g.Name)
+		}
+		sys.WriteString(strings.Join(parts, "、") + "\n")
 	}
 	sys.WriteString("- 专注高效完成给定目标，不要做多余的兜圈子；拿到关键结果、生成或下载好图片/文件后立即汇总。\n")
 	sys.WriteString("- 完成后直接输出清晰、精炼的最终结果摘要（务必写明保存到 `~/` 下的图片或文件完整路径，方便主意识直接发到群里）。\n")
@@ -111,6 +120,7 @@ func (b *Being) RunBackgroundTask(req BackgroundTaskRequest) {
 		AddressedTurn:   true,
 		PartnerTurn:     true,
 		TriggerEventID:  req.TaskID,
+		LoadedGroups:    loadedGroups,
 	}
 
 	messages := []llm.Message{{Role: "user", Content: userPrompt.String()}}
@@ -140,6 +150,13 @@ func (b *Being) RunBackgroundTask(req BackgroundTaskRequest) {
 		}
 		if step > 0 {
 			pruneOldVisionMessages(messages, 2)
+		}
+		rawDefs := b.Tools.DefinitionsFor(tc.LoadedGroups)
+		workerDefs := make([]llm.ToolDefinition, 0, len(rawDefs))
+		for _, d := range rawDefs {
+			if !excluded[d.Function.Name] {
+				workerDefs = append(workerDefs, d)
+			}
 		}
 		llmStart := time.Now()
 		res, err := b.LLM.Chat(ctx, llm.ChatRequest{

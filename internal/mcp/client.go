@@ -74,6 +74,7 @@ func (m *Manager) ConnectAll(ctx context.Context, servers []config.MCPServer, be
 		}
 		allowSet := toSet(srv.Allow)
 		denySet := toSet(srv.Deny)
+		groupSummary := mcpGroupSummary(srv.Name, tools)
 		registered := 0
 		for _, td := range tools {
 			if len(allowSet) > 0 && !allowSet[td.Name] {
@@ -82,19 +83,50 @@ func (m *Manager) ConnectAll(ctx context.Context, servers []config.MCPServer, be
 			if denySet[td.Name] {
 				continue
 			}
-			being.Tools.Register(&mcpToolAdapter{
+			adapter := &mcpToolAdapter{
 				client:     client,
 				serverName: srv.Name,
 				tool:       td,
-			})
+			}
+			if srv.Eager {
+				being.Tools.Register(adapter)
+			} else {
+				being.Tools.RegisterDeferred(srv.Name, groupSummary, adapter)
+			}
 			registered++
 		}
 		m.clients = append(m.clients, client)
 		if strings.TrimSpace(srv.SlashURL) != "" && len(srv.SlashPrefixes) > 0 {
 			being.RegisterSlashRoute(srv.SlashPrefixes, srv.SlashURL, srv.Headers)
 		}
-		m.logger.Info("mcp server connected", "server", srv.Name, "tools", registered)
+		m.logger.Info("mcp server connected", "server", srv.Name, "tools", registered, "deferred", !srv.Eager)
 	}
+}
+
+func mcpGroupSummary(serverName string, tools []ToolDesc) string {
+	switch strings.ToLower(strings.TrimSpace(serverName)) {
+	case "phone":
+		return "操控专属安卓手机（看屏、点击、滑动、刷视频、查看通知、传文件）"
+	case "browser":
+		return "无头浏览器交互（打开动态网页、截图、点击、填表、批量操作）"
+	case "arxiv-research", "arxiv":
+		return "arXiv 论文检索、章节精读、引文追踪与 GitHub 仓库深度探测"
+	case "hermes":
+		return "找宿主机运维伙伴小墨协作、派发宿主机任务"
+	case "gacha":
+		return "群友图鉴自然语言操作（/抽卡 /图鉴 等斜杠命令已自动直出）"
+	}
+	names := make([]string, 0, min(len(tools), 5))
+	for _, t := range tools {
+		if len(names) >= 5 {
+			break
+		}
+		names = append(names, t.Name)
+	}
+	if len(names) > 0 {
+		return "外部 MCP 工具（" + strings.Join(names, "、") + " 等）"
+	}
+	return "外部 MCP 扩展工具"
 }
 
 // Close shuts down all connected MCP servers.
