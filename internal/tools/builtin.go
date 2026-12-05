@@ -89,11 +89,10 @@ func (t *sendMessageTool) Definition() llm.ToolDefinition {
 		Type: "function",
 		Function: llm.ToolFunction{
 			Name:        "send_message",
-			Description: "向指定通道发送消息（支持文字、本地图片、本地文件、表情包、引用回复、@某人、戳一戳）。发消息前先选好 mode：日常闲聊用 chat（简短自然），认真答疑/分析/写代码/汇报任务用 work（充分展开）。不传 channel 时默认发回触发本轮的通道。",
+			Description: "向指定通道发送消息（支持文字、本地图片、本地文件、表情包、引用回复、@某人、戳一戳）。不传 channel 时默认发回触发本轮的通道。",
 			Parameters: schema(map[string]any{
-				"mode":          map[string]any{"type": "string", "enum": []string{"chat", "work"}, "description": "发言场景：chat=日常闲聊/接梗/吐槽/打招呼（只接最戳你的 1 个点，像真人随手打一句短话，通常 5~35 字，不要用“话说/倒是/至于/对了”把两个话题硬缝成一段）；work=回答提问、查资料、分析对比、写攻略/代码或汇报任务结果（不限字数，充分展开、条理清晰）"},
 				"channel":       map[string]any{"type": "string", "description": "目标通道 ID，如 qq:private:123456 或 qq:group:987654；留空则发回当前通道"},
-				"text":          map[string]any{"type": "string", "description": "要发出去的纯口语或工作正文，只写说出口的话；严格匹配所选 mode 的篇幅（chat 简短单点，work 正常详尽；可为空）"},
+				"text":          map[string]any{"type": "string", "description": "要发出去的纯口语聊天正文，只写说出口的话；平时闲聊轻松简短即可，真需要认真解答或写代码时再展开（可为空）"},
 				"images":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "要发送的本地图片路径列表（支持 ~/ 开头）"},
 				"files":         map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "要发送的本地文件路径列表（支持 ~/ 开头）"},
 				"stickers":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：情绪到位、想皮一下时偶尔附带的表情包名；平时正常文字聊天留空即可"},
@@ -108,7 +107,6 @@ func (t *sendMessageTool) Definition() llm.ToolDefinition {
 
 func (t *sendMessageTool) Execute(ctx context.Context, tc *core.TurnContext, raw json.RawMessage) core.ToolResult {
 	var args struct {
-		Mode         string   `json:"mode"`
 		Channel      string   `json:"channel"`
 		Text         string   `json:"text"`
 		Images       []string `json:"images"`
@@ -180,7 +178,6 @@ func (t *sendMessageTool) Execute(ctx context.Context, tc *core.TurnContext, raw
 		ReplyToID:    strings.TrimSpace(args.ReplyTo),
 		MentionIDs:   args.Mentions,
 		PokeUserID:   strings.TrimSpace(args.PokeUser),
-		NoSplit:      strings.EqualFold(strings.TrimSpace(args.Mode), "work"),
 	})
 	if err != nil {
 		return core.ToolResult{Output: "发送失败（未确认送达，不要声称已发）: " + err.Error(), IsError: true}

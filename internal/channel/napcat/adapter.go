@@ -1088,16 +1088,9 @@ func (a *Adapter) Send(ctx context.Context, msg channel.OutgoingMessage) (string
 	}
 
 	// 2b. Ordinary casual chat text (naturally packed bubbles + human-like typing cadence).
-	// Work-mode replies stay intact as a single structured message (or Markdown card above).
 	var chunks []string
 	if !sentTextAsCard {
-		if msg.NoSplit {
-			if t := strings.TrimSpace(msg.Text); t != "" {
-				chunks = []string{t}
-			}
-		} else {
-			chunks = splitForDelivery(msg.Text)
-		}
+		chunks = splitForDelivery(msg.Text)
 	}
 	for i, chunk := range chunks {
 		var segs []map[string]any

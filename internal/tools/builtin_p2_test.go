@@ -92,13 +92,4 @@ func TestSendMessagePersistsMediaJSONAndMemoryReadQueryFilters(t *testing.T) {
 	if _, err := sensor.ParseFeedXML("NASA APOD", []byte("<!doctype html><html><body>Moved</body></html>")); err == nil || !strings.Contains(err.Error(), "HTML") {
 		t.Fatalf("expected clear HTML rejection error, got %v", err)
 	}
-
-	// 4. send_message mode="work" sets NoSplit=true while mode="chat" keeps NoSplit=false
-	workArgs, _ := json.Marshal(map[string]any{"mode": "work", "text": "第一点。\n第二点。"})
-	chatArgs, _ := json.Marshal(map[string]any{"mode": "chat", "text": "哈哈收到喵"})
-	_ = being.Tools.Execute(context.Background(), tc, "send_message", string(workArgs))
-	_ = being.Tools.Execute(context.Background(), tc, "send_message", string(chatArgs))
-	if len(ch.sent) != 3 || !ch.sent[1].NoSplit || ch.sent[2].NoSplit {
-		t.Fatalf("expected work NoSplit=true and chat NoSplit=false, got %+v", ch.sent)
-	}
 }

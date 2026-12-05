@@ -12,7 +12,6 @@ type OutgoingMessage struct {
 	ReplyToID     string   // optional platform message ID to quote/reply
 	MentionIDs    []string // optional platform user IDs to @mention
 	PokeUserID    string   // optional platform user ID to poke
-	NoSplit       bool     // true for work/structured replies: send intact without casual chat bubble splitting
 }
 
 // Channel is the minimal contract every external platform adapter implements.
