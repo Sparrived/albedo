@@ -1,5 +1,5 @@
 bin/
-data/
+/data/
 .env
 *.db
 *.db-shm
