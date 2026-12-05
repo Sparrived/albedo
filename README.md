@@ -131,7 +131,7 @@ go run ./cmd/albedo run -config data/yuebai/config.yaml
 
 ### Docker Compose 一键部署
 
-仓库内置 `Dockerfile`（Go 编译 + Python 3.12 运行时，方便伙伴在 `$HOME` 里跑脚本和画图）与 `Dockerfile.browser`（Browser MCP 容器）：
+仓库内置 `Dockerfile`（Go 编译 + Python 3.12 运行时，方便伙伴在 `$HOME` 里跑脚本和画图）与各 MCP Sidecar 容器定义，完整生产部署、环境变量、AMKR 模型绑定、Sidecar 配置及运维排障请参阅 **[部署与运维指南](docs/DEPLOYMENT.md)**：
 
 ```bash
 # 准备好 data/yuebai/config.yaml 与 .env 后启动
