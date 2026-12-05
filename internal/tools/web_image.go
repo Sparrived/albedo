@@ -405,13 +405,24 @@ func (t *generateImageTool) Execute(ctx context.Context, tc *core.TurnContext, r
 		sizeStr := strings.TrimSpace(args.Size)
 		qualityStr := strings.TrimSpace(args.Quality)
 		jobID := fmt.Sprintf("imgjob-%d", time.Now().UnixNano())
+		autoSend := caption != "" && targetCh != "" && targetCh != "internal"
+		being.TrackBackgroundJob(core.ActiveBackgroundJob{
+			ID:        jobID,
+			Kind:      "generate_image",
+			Channel:   targetCh,
+			Summary:   promptText,
+			AutoSend:  autoSend,
+			StartedAt: time.Now().UTC(),
+		})
 
 		go func() {
 			defer being.ReleaseBackgroundSlot()
+			defer being.FinishBackgroundJob(jobID)
 			runCtx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 			defer cancel()
 			outPath, note, err := runGenerateAndSave(runCtx, being, task, promptText, sizeStr, qualityStr, refs, matchedChars)
 			if err != nil {
+				being.FinishBackgroundJob(jobID)
 				being.Submit(core.Event{
 					ID:        "jobdone:" + jobID,
 					Source:    "job",
@@ -423,12 +434,13 @@ func (t *generateImageTool) Execute(ctx context.Context, tc *core.TurnContext, r
 				})
 				return
 			}
-			if caption != "" && targetCh != "" && targetCh != "internal" {
+			if autoSend {
 				if derr := deliverGeneratedImage(runCtx, being, targetCh, directTrigger, botOnlyTurn, addressedTurn, partnerTurn, triggerActors, outPath, caption); derr == nil {
 					being.Logger.Info("async generated image delivered directly", "channel", targetCh, "path", outPath)
 					return
 				}
 			}
+			being.FinishBackgroundJob(jobID)
 			being.Submit(core.Event{
 				ID:        "jobdone:" + jobID,
 				Source:    "job",

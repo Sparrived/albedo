@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -550,5 +551,104 @@ func TestWakeDueRetriesBoundedlyOnLLMFailure(t *testing.T) {
 	pending2, err := being.Store.ListPendingWakes()
 	if err != nil || len(pending2) != 0 {
 		t.Fatalf("expected no further retries after attempt 3, got %+v err=%v", pending2, err)
+	}
+}
+
+type capturePromptProvider struct {
+	mu      sync.Mutex
+	prompts []string
+	imgHold chan struct{}
+	imgDone chan struct{}
+}
+
+func (p *capturePromptProvider) Chat(_ context.Context, req llm.ChatRequest) (*llm.ChatResult, error) {
+	p.mu.Lock()
+	idx := len(p.prompts)
+	var lastText string
+	if len(req.Messages) > 0 {
+		if s, ok := req.Messages[len(req.Messages)-1].Content.(string); ok {
+			lastText = s
+		}
+	}
+	p.prompts = append(p.prompts, lastText)
+	p.mu.Unlock()
+
+	if idx == 0 {
+		return &llm.ChatResult{
+			ToolCalls: []llm.ToolCall{{
+				ID:        "c1",
+				Name:      "generate_image",
+				Arguments: `{"prompt":"月白版呆萌小黄团子","async":true,"caption":"出炉啦喵~"}`,
+			}},
+		}, nil
+	}
+	return &llm.ChatResult{Content: "看到了正在后台画图，就不重复画啦"}, nil
+}
+
+func (p *capturePromptProvider) GenerateImage(_ context.Context, _ llm.ImageRequest) (*llm.ImageResult, error) {
+	<-p.imgHold
+	defer close(p.imgDone)
+	return &llm.ImageResult{Bytes: []byte("\x89PNG\r\n\x1a\nimg"), MimeType: "image/png"}, nil
+}
+
+func TestActiveBackgroundJobsInjectedIntoNextTurn(t *testing.T) {
+	prov := &capturePromptProvider{
+		imgHold: make(chan struct{}),
+		imgDone: make(chan struct{}),
+	}
+	being, _ := newTestBeing(t, prov)
+
+	// Turn 1 starts async generate_image on qq:group:999 (blocked on imgHold).
+	being.ProcessBatch(context.Background(), []core.Event{{
+		ID: "bg1", Source: "qq", Channel: "qq:group:999",
+		Actor: core.Actor{ID: "10001", Name: "临雀", IsMaster: true},
+		Kind: "message", Content: "月白改成你", AddressedToSelf: true, Timestamp: time.Now().UTC(),
+	}})
+
+	// Turn 2 in the SAME channel while image is still generating MUST see the active job notice.
+	being.ProcessBatch(context.Background(), []core.Event{{
+		ID: "bg2", Source: "qq", Channel: "qq:group:999",
+		Actor: core.Actor{ID: "10002", Name: "柚子"},
+		Kind: "message", Content: "这团子配上猫耳肯定好玩", AddressedToSelf: true, Timestamp: time.Now().UTC(),
+	}})
+
+	// Turn 3 in a DIFFERENT channel MUST NOT see qq:group:999's active job.
+	being.ProcessBatch(context.Background(), []core.Event{{
+		ID: "bg3", Source: "qq", Channel: "qq:group:888",
+		Actor: core.Actor{ID: "10001", Name: "临雀", IsMaster: true},
+		Kind: "message", Content: "月白在干嘛", AddressedToSelf: true, Timestamp: time.Now().UTC(),
+	}})
+
+	// Release background image generation and wait for cleanup.
+	close(prov.imgHold)
+	<-prov.imgDone
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && len(being.ActiveBackgroundJobs("qq:group:999")) > 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := being.ActiveBackgroundJobs("qq:group:999"); len(got) != 0 {
+		t.Fatalf("expected active background jobs cleared after completion, got %+v", got)
+	}
+
+	// Turn 4 after completion MUST NOT see the finished job anymore.
+	being.ProcessBatch(context.Background(), []core.Event{{
+		ID: "bg4", Source: "qq", Channel: "qq:group:999",
+		Actor: core.Actor{ID: "10001", Name: "临雀", IsMaster: true},
+		Kind: "message", Content: "月白画完了吗", AddressedToSelf: true, Timestamp: time.Now().UTC(),
+	}})
+
+	prov.mu.Lock()
+	defer prov.mu.Unlock()
+	if len(prov.prompts) != 4 {
+		t.Fatalf("expected 4 prompts, got %d", len(prov.prompts))
+	}
+	if !strings.Contains(prov.prompts[1], "当前正在后台运行的任务") || !strings.Contains(prov.prompts[1], "generate_image") || !strings.Contains(prov.prompts[1], "月白版呆萌小黄团子") {
+		t.Fatalf("expected turn 2 on same channel to include active generate_image notice, got:\n%s", prov.prompts[1])
+	}
+	if strings.Contains(prov.prompts[2], "当前正在后台运行的任务") {
+		t.Fatalf("expected turn 3 on different channel NOT to include qq:group:999 active job, got:\n%s", prov.prompts[2])
+	}
+	if strings.Contains(prov.prompts[3], "当前正在后台运行的任务") {
+		t.Fatalf("expected turn 4 after completion NOT to include finished job, got:\n%s", prov.prompts[3])
 	}
 }

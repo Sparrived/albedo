@@ -348,9 +348,17 @@ func (t *backgroundExecTool) Execute(_ context.Context, tc *core.TurnContext, ra
 	being := tc.Being
 	homeDir := being.Config.HomeDir
 	cmdStr := args.Command
+	being.TrackBackgroundJob(core.ActiveBackgroundJob{
+		ID:        jobID,
+		Kind:      "background_exec",
+		Channel:   channelID,
+		Summary:   cmdStr,
+		StartedAt: started,
+	})
 
 	go func() {
 		defer being.ReleaseBackgroundSlot()
+		defer being.FinishBackgroundJob(jobID)
 		runCtx, cancel := context.WithTimeout(context.Background(), time.Duration(timeout)*time.Second)
 		defer cancel()
 		out, exitCode, err := runShellCommand(runCtx, homeDir, cmdStr)
@@ -371,6 +379,7 @@ func (t *backgroundExecTool) Execute(_ context.Context, tc *core.TurnContext, ra
 			EndedAt:   time.Now().UTC(),
 		})
 		summary := fmt.Sprintf("job_id=%s | status=%s | exit_code=%d\n命令：%s\n输出：\n%s", jobID, status, exitCode, cmdStr, out)
+		being.FinishBackgroundJob(jobID)
 		being.Submit(core.Event{
 			ID:        "jobdone:" + jobID,
 			Source:    "job",
@@ -482,6 +491,13 @@ func (t *spawnTaskTool) Execute(_ context.Context, tc *core.TurnContext, raw jso
 		ToolGroups:      args.ToolGroups,
 		MaxSteps:        args.MaxSteps,
 	}
+	tc.Being.TrackBackgroundJob(core.ActiveBackgroundJob{
+		ID:        taskID,
+		Kind:      "spawn_task",
+		Channel:   targetCh,
+		Summary:   req.Goal,
+		StartedAt: time.Now().UTC(),
+	})
 	go tc.Being.RunBackgroundTask(req)
 	return core.ToolResult{
 		Output:  fmt.Sprintf("已派后台分身执行任务 %s，主循环已释放，完成后会自动把结果带回 %s。", taskID, targetCh),

@@ -53,6 +53,11 @@ type Being struct {
 	// Concurrency limiter for background shell jobs and async subtasks.
 	bgSem chan struct{}
 
+	// In-flight asynchronous background jobs (generate_image / spawn_task / background_exec),
+	// surfaced into subsequent turns on the same channel so the model does not submit duplicates.
+	bgJobsMu sync.RWMutex
+	bgJobs   map[string]ActiveBackgroundJob
+
 	// Lifecycle context set by Run() for background goroutines (slash fast-path, captions, subtasks).
 	runCtxMu sync.RWMutex
 	runCtx   context.Context
@@ -67,6 +72,17 @@ type Being struct {
 	captionUnboundUntil time.Time
 	glanceUnboundUntil  time.Time
 	workerUnboundUntil  time.Time
+}
+
+// ActiveBackgroundJob tracks an in-flight asynchronous job so subsequent turns
+// know what is already running in the background and avoid duplicate submissions.
+type ActiveBackgroundJob struct {
+	ID        string
+	Kind      string // "generate_image" | "spawn_task" | "background_exec"
+	Channel   string
+	Summary   string
+	AutoSend  bool // true when completion automatically delivers output to Channel
+	StartedAt time.Time
 }
 
 type stickerCaptionJob struct {
@@ -124,6 +140,7 @@ func NewBeing(
 		batches:            make(chan []Event, 128),
 		wakeNotify:         make(chan struct{}, 1),
 		bgSem:              make(chan struct{}, cfg.Guard.MaxConcurrentBackground),
+		bgJobs:             make(map[string]ActiveBackgroundJob),
 		captionCh:          make(chan stickerCaptionJob, 64),
 		captionInflight:    make(map[string]bool),
 		captionFailedUntil: make(map[string]time.Time),
@@ -183,6 +200,93 @@ func (b *Being) ReleaseBackgroundSlot() {
 	case <-b.bgSem:
 	default:
 	}
+}
+
+// TrackBackgroundJob registers an in-flight asynchronous job so subsequent turns
+// on the same channel can see it is already running.
+func (b *Being) TrackBackgroundJob(job ActiveBackgroundJob) {
+	if strings.TrimSpace(job.ID) == "" {
+		return
+	}
+	if job.StartedAt.IsZero() {
+		job.StartedAt = time.Now().UTC()
+	}
+	job.Summary = truncate(strings.ReplaceAll(strings.TrimSpace(job.Summary), "\n", " "), 120)
+	b.bgJobsMu.Lock()
+	if b.bgJobs == nil {
+		b.bgJobs = make(map[string]ActiveBackgroundJob)
+	}
+	b.bgJobs[job.ID] = job
+	b.bgJobsMu.Unlock()
+}
+
+// FinishBackgroundJob removes a completed or failed background job from the active registry.
+func (b *Being) FinishBackgroundJob(id string) {
+	if strings.TrimSpace(id) == "" {
+		return
+	}
+	b.bgJobsMu.Lock()
+	delete(b.bgJobs, id)
+	b.bgJobsMu.Unlock()
+}
+
+// ActiveBackgroundJobs returns a stable oldest-first snapshot of currently running
+// background jobs for the given channel (or all jobs when channel is empty/"internal").
+func (b *Being) ActiveBackgroundJobs(channelID string) []ActiveBackgroundJob {
+	b.bgJobsMu.RLock()
+	defer b.bgJobsMu.RUnlock()
+	if len(b.bgJobs) == 0 {
+		return nil
+	}
+	includeAll := channelID == "" || channelID == "internal"
+	out := make([]ActiveBackgroundJob, 0, len(b.bgJobs))
+	for _, j := range b.bgJobs {
+		if includeAll || j.Channel == channelID {
+			out = append(out, j)
+		}
+	}
+	sort.Slice(out, func(i, k int) bool {
+		if !out[i].StartedAt.Equal(out[k].StartedAt) {
+			return out[i].StartedAt.Before(out[k].StartedAt)
+		}
+		return out[i].ID < out[k].ID
+	})
+	return out
+}
+
+func formatActiveBackgroundJobs(jobs []ActiveBackgroundJob, now time.Time) string {
+	if len(jobs) == 0 {
+		return ""
+	}
+	var sb strings.Builder
+	sb.WriteString("[当前正在后台运行的任务（正在进行中，切勿重复发起同一任务！）]\n")
+	for _, j := range jobs {
+		elapsed := int(now.Sub(j.StartedAt).Seconds())
+		if elapsed < 0 {
+			elapsed = 0
+		}
+		var hint string
+		switch j.Kind {
+		case "generate_image":
+			if j.AutoSend {
+				hint = "画完会自动配文直发到本频道，不要再调用 generate_image 重复画"
+			} else {
+				hint = "画完后会自动通知你发图，不要再调用 generate_image 重复画"
+			}
+		case "spawn_task":
+			hint = "后台分身正在执行，完成后会自动把结果带回，不要重复调用 spawn_task"
+		case "background_exec":
+			hint = "后台命令运行中，完成后会自动唤醒并带回输出，不要重复提交"
+		default:
+			hint = "正在后台执行中，请勿重复提交"
+		}
+		summary := j.Summary
+		if summary == "" {
+			summary = "（无摘要）"
+		}
+		sb.WriteString(fmt.Sprintf("- [%s | %s | 已运行 %ds] %s（%s）\n", j.Kind, j.ID, elapsed, summary, hint))
+	}
+	return strings.TrimSpace(sb.String())
 }
 
 // Submit pushes a new Event into the Being. Chat messages are lightly debounced
@@ -1033,6 +1137,12 @@ func (b *Being) buildTurnMessages(batch []Event, now time.Time, partnerTurn bool
 		lines, imgs := formatEventLines(batch, now)
 		textBuf.WriteString(lines)
 		imagePaths = append(imagePaths, imgs...)
+	}
+
+	if primary.Kind != "consolidate" {
+		if activeNote := formatActiveBackgroundJobs(b.ActiveBackgroundJobs(primary.Channel), now); activeNote != "" {
+			textBuf.WriteString("\n\n" + activeNote)
+		}
 	}
 
 	if len(imagePaths) > 0 {

@@ -51,6 +51,14 @@ func (b *Being) RunBackgroundTask(req BackgroundTaskRequest) {
 	}
 
 	started := time.Now().UTC()
+	b.TrackBackgroundJob(ActiveBackgroundJob{
+		ID:        req.TaskID,
+		Kind:      "spawn_task",
+		Channel:   targetCh,
+		Summary:   req.Goal,
+		StartedAt: started,
+	})
+	defer b.FinishBackgroundJob(req.TaskID)
 	_ = b.Store.SaveJob(memory.BackgroundJob{
 		ID:        req.TaskID,
 		Command:   "spawn_task: " + truncate(req.Goal, 200),
@@ -287,6 +295,7 @@ func (b *Being) RunBackgroundTask(req BackgroundTaskRequest) {
 		targetCh,
 		req.TriggerActor,
 	)
+	b.FinishBackgroundJob(req.TaskID)
 	b.Submit(Event{
 		ID:        "jobdone:" + req.TaskID,
 		Source:    "job",
