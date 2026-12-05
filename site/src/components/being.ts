@@ -1,17 +1,30 @@
 import { CHAPTERS } from '../core/day'
+import { STICKERS } from '../data/stickers'
 import { qs } from '../lib/dom'
 
-const POKES: readonly string[] = ['喵？', '别戳，我在思考。', '收到一个 poke 事件。', '再戳就要触发 glance 了。', '在的。']
+const POKES: readonly (readonly [string, string])[] = [
+  ['喵？', 'surprised'],
+  ['别戳，我在思考。', 'angry'],
+  ['收到一个 poke 事件。', 'smug'],
+  ['再戳就要触发 glance 了。', 'sleepy'],
+]
 
 /** 顶栏里的月白：每到一章说一句话，戳一下会回应。 */
 export function initBeing(): void {
   const orb = qs<HTMLButtonElement>('#being')
   const bubble = qs('#being-say')
   const text = qs('#being-text')
+  const sticker = qs<HTMLImageElement>('#being-sticker')
   let hideTimer = 0
   let pokes = 0
 
-  function speak(line: string, hold = 5200): void {
+  function speak(line: string, hold = 5200, stickerId?: string): void {
+    const picked = stickerId ? STICKERS[stickerId] : undefined
+    sticker.hidden = picked === undefined
+    if (picked) {
+      sticker.src = picked.src
+      sticker.alt = '[表情包：' + picked.label + ']'
+    }
     text.textContent = line
     bubble.classList.add('is-on')
     clearTimeout(hideTimer)
@@ -29,7 +42,8 @@ export function initBeing(): void {
     if (chapter) speak(chapter.line)
   })
   orb.addEventListener('click', () => {
-    speak(POKES[pokes++ % POKES.length]!, 2600)
+    const [line, stickerId] = POKES[pokes++ % POKES.length]!
+    speak(line, 2600, stickerId)
     orb.classList.remove('is-poked')
     void orb.offsetWidth
     orb.classList.add('is-poked')

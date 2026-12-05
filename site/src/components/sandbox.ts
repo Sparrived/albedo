@@ -1,4 +1,5 @@
 import { Guard, MAX_PARTNER_FOLLOW_UPS, type IncomingEvent } from '../core/guard'
+import { AVATAR, HUMAN_STICKERS, STICKERS, type Sticker } from '../data/stickers'
 import { qs } from '../lib/dom'
 
 interface Actor {
@@ -27,7 +28,8 @@ const JOIN_HINT = /月白|临雀|猫|鱼|画|抽卡|？|\?/
 interface SayOptions {
   self?: boolean
   other?: boolean
-  sticker?: boolean
+  /** 表情包编号；带表情包的消息没有文字 */
+  sticker?: string
   reply?: boolean
 }
 
@@ -59,6 +61,7 @@ export function initSandbox(): void {
   let mainCalls = 0
   let glanceCalls = 0
   let hushPending = false
+  let botReplies = 0
   const timers = new Set<number>()
 
   const later = (fn: () => void, ms: number): void => {
@@ -97,19 +100,39 @@ export function initSandbox(): void {
     set(meters.clock, '演示时钟 ' + String(Math.floor(total / 60)).padStart(2, '0') + ':' + String(total % 60).padStart(2, '0'))
   }
 
-  function addMsg(actor: Actor, text: string, meta?: string): void {
+  function addMsg(actor: Actor, text: string, meta?: string, sticker?: Sticker): void {
     const li = document.createElement('li')
     li.className = 'msg' + (actor.self ? ' msg--self' : '') + (actor.isBot ? ' msg--bot' : '')
     const avatar = document.createElement('div')
     avatar.className = 'msg__avatar'
-    avatar.textContent = actor.avatar
+    if (actor.self) {
+      const face = document.createElement('img')
+      face.src = AVATAR
+      face.alt = ''
+      face.width = 32
+      face.height = 32
+      avatar.append(face)
+    } else {
+      avatar.textContent = actor.avatar
+    }
     const body = document.createElement('div')
     const metaEl = document.createElement('div')
     metaEl.className = 'msg__meta'
     metaEl.textContent = actor.name + (meta ? ' · ' + meta : '')
     const textEl = document.createElement('div')
     textEl.className = 'msg__text'
-    textEl.textContent = text
+    if (sticker) {
+      const img = document.createElement('img')
+      img.className = 'msg__sticker'
+      img.src = sticker.src
+      img.alt = '[表情包：' + sticker.label + ']'
+      img.width = 120
+      img.height = 120
+      img.loading = 'lazy'
+      textEl.append(img)
+    } else {
+      textEl.textContent = text
+    }
     body.append(metaEl, textEl)
     li.append(avatar, body)
     list.append(li)
@@ -134,14 +157,15 @@ export function initSandbox(): void {
   }
 
   function say(actor: Actor, text: string, opts: SayOptions = {}): void {
-    addMsg(actor, opts.sticker ? '[表情包]' : text, opts.reply ? '回复月白' : undefined)
+    const sticker = opts.sticker ? STICKERS[opts.sticker] : undefined
+    addMsg(actor, text, opts.reply ? '回复月白' : undefined, sticker)
     const ev: IncomingEvent = {
       actorId: actor.id,
       isBot: actor.isBot === true,
       addressedToSelf: opts.self === true,
       addressedToOther: opts.other === true,
-      content: opts.sticker ? '' : text,
-      stickerOnly: opts.sticker === true,
+      content: sticker ? '' : text,
+      stickerOnly: sticker !== undefined,
     }
     if (guard.noteIncoming(ev, now)) {
       hushPending = true
@@ -166,10 +190,16 @@ export function initSandbox(): void {
       mainCalls++
       const addressed = batch.some((e) => e.addressedToSelf)
       const partnerIds = [...new Set(batch.filter((e) => !e.isBot).map((e) => e.actorId))]
-      const line = hushPending ? '好，我先安静一会儿。' : addressed ? '在的，怎么啦？' : r.fromActivePartner ? '接着说，我听着。' : '我也这么觉得。'
+      const hushed = hushPending
+      const line = hushed ? '好，我先安静一会儿。' : addressed ? '在的，怎么啦？' : r.fromActivePartner ? '接着说，我听着。' : '我也这么觉得。'
       hushPending = false
       later(() => {
-        addMsg(ACTORS.self, line, '主循环')
+        if (r.botOnly) {
+          addMsg(ACTORS.self, '', '主循环', STICKERS[botReplies++ % 2 === 0 ? 'smug' : 'confused'])
+        } else {
+          addMsg(ACTORS.self, line, '主循环')
+          if (hushed) addMsg(ACTORS.self, '', '主循环', STICKERS.speechless)
+        }
         guard.markSpoke({ botOnlyTurn: r.botOnly, addressedTurn: addressed, partnerTurn: !addressed && r.fromActivePartner, partnerIds }, now)
         paint()
       }, REPLY_MS)
@@ -204,7 +234,7 @@ export function initSandbox(): void {
     input.value = ''
     if (act === 'mention') say(ACTORS.che, '@月白 ' + (text || '在吗'), { self: true })
     else if (act === 'reply') say(ACTORS.che, text || '那就这么定了', { self: true, reply: true })
-    else if (act === 'sticker') say(ACTORS.man, '', { sticker: true })
+    else if (act === 'sticker') say(ACTORS.man, '', { sticker: HUMAN_STICKERS[Math.floor(Math.random() * HUMAN_STICKERS.length)] })
     else if (act === 'other') say(ACTORS.che, '@小满 ' + (text || '你那边好了吗'), { other: true })
     else if (act === 'hush') say(ACTORS.che, '@月白 安静点', { self: true })
   }
@@ -226,7 +256,7 @@ export function initSandbox(): void {
       later(() => say(ACTORS.man, '火锅？'), 2000)
     },
     other: () => say(ACTORS.che, '@小满 你那边好了吗', { other: true }),
-    sticker: () => say(ACTORS.man, '', { sticker: true }),
+    sticker: () => say(ACTORS.man, '', { sticker: 'happy' }),
     bots: () => {
       say(ACTORS.kiro, '@月白 算一卦', { self: true })
       later(() => say(ACTORS.kiro, '@月白 再算一次', { self: true }), 2200)
@@ -234,7 +264,11 @@ export function initSandbox(): void {
     },
     hush: () => {
       say(ACTORS.che, '@月白 安静点', { self: true })
-      later(() => say(ACTORS.man, '继续聊'), 1800)
+      later(() => {
+        addSys('演示时钟快进 60 秒')
+        now += 60_000
+        say(ACTORS.man, '继续聊')
+      }, 1800)
     },
   }
 

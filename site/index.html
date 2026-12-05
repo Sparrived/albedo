@@ -38,8 +38,8 @@
         <a href="#start">破晓</a>
       </nav>
       <div class="being">
-        <span class="being__say" id="being-say" role="status"><span id="being-text"></span></span>
-        <button class="being__orb" id="being" type="button" aria-label="戳一戳月白"><span class="being__disc"></span></button>
+        <span class="being__say" id="being-say" role="status"><img class="being__sticker" id="being-sticker" alt="" width="40" height="40" hidden /><span id="being-text"></span></span>
+        <button class="being__orb" id="being" type="button" aria-label="戳一戳月白"><span class="being__disc"></span><img class="being__face" src="/assets/yuebai/avatar.webp" alt="" width="26" height="26" /></button>
       </div>
     </header>
 
@@ -274,6 +274,10 @@
             </div>
             <div class="tools__grid" id="tools-grid"></div>
             <div class="tools__detail" id="tools-detail" aria-live="polite"></div>
+          </div>
+          <div class="mcp" id="mcp">
+            <h3 class="mcp__title">MCP 桥接<span>标准协议接入的外部能力，Go 内核原生支持 Streamable HTTP</span></h3>
+            <ul class="mcp__list" id="mcp-list"></ul>
           </div>
         </div>
       </section>

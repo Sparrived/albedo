@@ -45,5 +45,5 @@ else
 fi
 
 cp "$BASE/conf/albedo.vhost.conf" "$CONF_D/$VHOST"
-setsid nohup bash -c 'docker exec jp-nginx nginx -t && docker exec jp-nginx nginx -s reload' >/dev/null 2>&1 &
+setsid nohup bash -c 'docker exec jp-nginx nginx -t && docker exec jp-nginx nginx -s reload && docker exec albedo-site nginx -t && docker exec albedo-site nginx -s reload' >/dev/null 2>&1 &
 echo "[remote] 已提交热加载：$REL"

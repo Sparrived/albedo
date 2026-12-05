@@ -5,6 +5,7 @@ import { initWorldFeed } from './components/world-feed'
 import { initHeroPipeline } from './components/hero-pipeline'
 import { initHeroWordmark } from './components/hero-wordmark'
 import { initLightField } from './components/light-field'
+import { initMcpShowcase } from './components/mcp-showcase'
 import { initMemoryCabinet } from './components/memory-cabinet'
 import { initReveal } from './components/nav'
 import { initQuickstart } from './components/quickstart'
@@ -34,6 +35,7 @@ safe('kernel', () => {
 })
 safe('sandbox', initSandbox)
 safe('tools', initToolWall)
+safe('mcp', initMcpShowcase)
 safe('feeds', initWorldFeed)
 safe('memory', initMemoryCabinet)
 safe('quickstart', initQuickstart)

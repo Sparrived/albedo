@@ -334,14 +334,20 @@ server {
 - **点阵随天色**：点阵颜色按所在高度取天空的颜色，夜里偏银蓝，黄昏偏粉。
 - **切换点**：日出与日落两个文字换色点上，天顶与地平线亮度接近（测试断言差值小于 0.12），换色瞬间页面上下都不会出现看不清的字。
 
-### 9.4 与方案的偏差
+### 9.4 第四轮：头像、表情包与 MCP 桥接
+
+- **头像与表情包**：顶栏月白与沙盒里的月白改用半身像头像；沙盒中的表情包消息显示真实图片，月白在 Bot 互聊与被要求安静时用表情包回应，戳一戳时气泡里带表情包。素材取自 12998 的月白半身像与表情包 v3 无标题版，裁切压缩为 WebP（头像 160px，表情包 256px）。
+- **MCP 桥接**：工具墙下方新增四张卡片（browser、hermes、phone、gacha），说明各自的来源文件、能力要点与示例调用；工具墙本身只保留内置工具。
+- **缓存**：构建产物（带哈希的 JS / CSS）长期缓存；头像与表情包不带哈希，只缓存一小时。
+
+### 9.5 与方案的偏差
 
 | 方案 | 实际 | 原因 |
 | :--- | :--- | :--- |
 | jp-nginx 直接以 `root` 指向静态目录 | 新增 `albedo-site` 静态容器（`127.0.0.1:18780`），jp-nginx 只新增 `78-albedo.conf` 反代 | jp-nginx 只挂载了 `conf.d`、`snippets`、`certs`、`logs`，静态根目录没有挂载进容器；重建 jp-nginx 会中断全部子域 |
 | 远程脚本内做 HTTP 探测 | 远程脚本不做探测，`nginx -t` 与热加载放到独立会话，结果从公网侧校验 | 主机安全策略会在本机 `curl`、`docker exec`、读取 `/root` 与 `/opt/jp-relay` 顶层文件之后断开 SSH 会话（原因未确认） |
 
-### 9.5 验收结果
+### 9.6 验收结果
 
 - 线上 8 个文件与本地 `dist` 的 SHA256 逐一一致。
 - 证书为 Let's Encrypt，SAN 含 `*.sparrived.xyz`，有效期 2026-12-03 至 2027-03-03。
@@ -349,7 +355,7 @@ server {
 - 真实浏览器（桌面与 390px 移动端）无控制台报错、无 CSP 违规、无横向溢出。
 - 抽查 `amkr`、`sparrived.xyz`、`api`、`dify` 子域状态码与部署前一致。
 
-### 9.6 发布与回滚
+### 9.7 发布与回滚
 
 ```bash
 pnpm --dir site build          # Windows 侧
@@ -359,10 +365,9 @@ bash site/scripts/deploy.sh    # WSL 侧；ALBEDO_IMAGE 可指定镜像
 - 回滚上一版本：`ssh jp4 "ln -sfn releases/<上一版本> /opt/jp-relay/sites/albedo/current"`。
 - 整体下线：`ssh jp4 "rm -f /opt/jp-relay/nginx/conf.d/78-albedo.conf && docker exec jp-nginx nginx -s reload && docker rm -f albedo-site"`。
 
-### 9.7 待办
+### 9.8 待办
 
-- 月白头像与表情包尚未接入（沙盒用文字头像，顶栏用一轮圆月）。
-- Phone Use / Gacha MCP 是否展示待定。
+- 仓库尚未推送：本地 `main` 领先 `origin/main`；头像、表情包与 MCP 桥接这一轮改动尚未提交。
 - 字体子集共约 380 KB，可改用可变字体或按字重拆分以进一步减重。
 - 缺 OG 社交卡片图。
 - 手机上事件脉冲管线需要左右滑动才能看全。

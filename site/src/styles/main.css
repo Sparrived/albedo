@@ -309,7 +309,10 @@ code {
 }
 
 .being__say {
-  max-width: 320px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 340px;
   padding: 7px 12px;
   border: 1px solid var(--line);
   border-radius: 12px 12px 2px 12px;
@@ -349,6 +352,31 @@ code {
   background: transparent;
   cursor: pointer;
   transition: transform 0.14s var(--ease-out);
+}
+
+.being__face {
+  position: absolute;
+  inset: 3px;
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  object-fit: cover;
+  transition: opacity 0.3s ease;
+}
+
+.being__sticker {
+  flex: none;
+  width: 40px;
+  height: 40px;
+  object-fit: contain;
+}
+
+.being__sticker[hidden] {
+  display: none;
+}
+
+html[data-phase='night'] .being__face {
+  opacity: 0.8;
 }
 
 .being__orb:active {
@@ -1021,6 +1049,21 @@ h3 {
   background: var(--hover);
 }
 
+.msg__avatar img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: 50%;
+  object-fit: cover;
+}
+
+.msg__sticker {
+  display: block;
+  width: 120px;
+  height: 120px;
+  object-fit: contain;
+}
+
 .msg--self .msg__avatar {
   background: var(--mark);
   border-color: var(--yuebai);
@@ -1616,6 +1659,96 @@ mark {
   font-size: 14px;
 }
 
+/* ---------- MCP 桥接 ---------- */
+.mcp {
+  margin-top: 40px;
+}
+
+.mcp__title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px 14px;
+  margin-bottom: 16px;
+  font: 500 13px/1 var(--font-mono);
+  letter-spacing: 0.08em;
+  color: var(--ink-2);
+}
+
+.mcp__title span {
+  font: 400 13px/1.5 var(--font-serif);
+  letter-spacing: 0;
+  color: var(--ink-3);
+}
+
+.mcp__list {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.mcp__card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 18px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--card);
+}
+
+.mcp__name {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px 10px;
+  font: 500 15px/1.2 var(--font-mono);
+}
+
+.mcp__file {
+  font: 400 11px/1.4 var(--font-mono);
+  color: var(--ink-3);
+}
+
+.mcp__desc {
+  font-size: 14.5px;
+}
+
+.mcp__points {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 13px;
+  color: var(--ink-2);
+}
+
+.mcp__points li {
+  position: relative;
+  padding-left: 14px;
+}
+
+.mcp__points li::before {
+  content: '';
+  position: absolute;
+  left: 2px;
+  top: 0.7em;
+  width: 5px;
+  height: 5px;
+  border-radius: 1px;
+  background: var(--yuebai);
+}
+
+.mcp__sample {
+  margin-top: auto;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--code-bg);
+  font: 400 11.5px/1.6 var(--font-mono);
+  color: var(--ink-2);
+  overflow-wrap: anywhere;
+}
+
 /* ---------- 世界感知 ---------- */
 .feeds {
   display: grid;
@@ -1852,6 +1985,12 @@ mark {
   }
 }
 
+@media (max-width: 1080px) {
+  .mcp__list {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
 @media (max-width: 980px) {
   .sandbox,
   .rhythm,
@@ -1910,6 +2049,10 @@ mark {
 
   .stage__hint--touch {
     display: inline;
+  }
+
+  .mcp__list {
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .cabinet__body {
