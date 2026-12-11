@@ -241,6 +241,23 @@ func (s *Store) RecentChannelEvents(channel string, limit int) ([]HistoryEntry, 
 	return items, nil
 }
 
+// ChannelEventsAfterSeq returns up to limit events for one channel strictly after afterSeq in chronological order.
+func (s *Store) ChannelEventsAfterSeq(channel string, afterSeq int64, limit int) ([]HistoryEntry, error) {
+	if limit <= 0 {
+		limit = 60
+	}
+	rows, err := s.db.Query(
+		`SELECT seq, id, source, channel, role, actor_id, actor_name, kind, content, media_json, ts
+		 FROM events WHERE channel = ? AND seq > ? ORDER BY seq ASC LIMIT ?`,
+		channel, afterSeq, limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanHistory(rows)
+}
+
 // SearchHistory searches events using FTS5 first, falling back to LIKE for CJK substrings.
 func (s *Store) SearchHistory(query, channel string, limit int) ([]HistoryEntry, error) {
 	return s.SearchHistoryFiltered(query, channel, "", time.Time{}, limit)

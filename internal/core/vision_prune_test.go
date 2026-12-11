@@ -41,3 +41,46 @@ func TestPruneOldVisionMessagesKeepsLatestAndFoldsEarlier(t *testing.T) {
 		t.Fatalf("expected latest vision message kept intact")
 	}
 }
+
+func TestPruneVisionMessagesBatchDelaysUntilThreshold(t *testing.T) {
+	makeMsgs := func(n int) []llm.Message {
+		var msgs []llm.Message
+		for i := 0; i < n; i++ {
+			msgs = append(msgs,
+				llm.Message{Role: "user", Content: []llm.ContentPart{
+					{Type: "text", Text: "看图"},
+					{Type: "image_url", ImageURL: &llm.ImageURL{URL: "/tmp/img.png"}},
+				}},
+				llm.Message{Role: "assistant", Content: "ok"},
+			)
+		}
+		return msgs
+	}
+
+	// Below or equal to maxInline=8: zero mutations so KV cache stays intact.
+	under := makeMsgs(6)
+	if pruned := pruneVisionMessagesBatch(under, 8, 2); pruned != 0 {
+		t.Fatalf("expected 0 pruned when inline media <= 8, got %d", pruned)
+	}
+	for i := 0; i < len(under); i += 2 {
+		if _, ok := under[i].Content.([]llm.ContentPart); !ok {
+			t.Fatalf("expected message %d to remain unmutated []ContentPart", i)
+		}
+	}
+
+	// Strictly above maxInline=8 (9 images): folds 7 earliest in a single batch, keeping latest 2.
+	over := makeMsgs(9)
+	if pruned := pruneVisionMessagesBatch(over, 8, 2); pruned != 7 {
+		t.Fatalf("expected 7 pruned in batch, got %d", pruned)
+	}
+	for i := 0; i < 7; i++ {
+		if _, ok := over[i*2].Content.(string); !ok {
+			t.Fatalf("expected image %d folded to string", i)
+		}
+	}
+	for i := 7; i < 9; i++ {
+		if _, ok := over[i*2].Content.([]llm.ContentPart); !ok {
+			t.Fatalf("expected recent image %d preserved as []ContentPart", i)
+		}
+	}
+}

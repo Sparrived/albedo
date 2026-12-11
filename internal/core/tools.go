@@ -33,7 +33,8 @@ type TurnContext struct {
 	BotOnlyTurn     bool            // true when the turn was triggered exclusively by another bot
 	TriggerEventID  string
 	SentCount       int
-	LoadedGroups    map[string]bool // deferred MCP/extension tool groups activated for this turn
+	LoadedGroups    map[string]bool // deferred MCP/extension tool groups disclosed during this turn
+	ExcludedTools   map[string]bool // optional tool names blocked in this turn (e.g. background workers)
 }
 
 // Tool is a single callable capability exposed to the LLM.
@@ -134,15 +135,29 @@ func (r *ToolRegistry) DeferredGroups() []DeferredGroupSummary {
 // and returns matched canonical group names plus any unknown names.
 func (r *ToolRegistry) ResolveGroupNames(requested []string) (matched []string, unknown []string) {
 	aliases := map[string]string{
-		"arxiv":   "arxiv-research",
-		"论文":      "arxiv-research",
-		"浏览器":     "browser",
-		"网页":      "browser",
-		"手机":      "phone",
-		"小墨":      "hermes",
-		"宿主机":     "hermes",
-		"图鉴":      "gacha",
-		"抽卡":      "gacha",
+		"arxiv":  "arxiv-research",
+		"论文":     "arxiv-research",
+		"浏览器":    "browser",
+		"网页":     "browser",
+		"手机":     "phone",
+		"小墨":     "hermes",
+		"宿主机":    "hermes",
+		"图鉴":     "gacha",
+		"抽卡":     "gacha",
+		"文件":     "workspace",
+		"本地文件":   "workspace",
+		"工作区":    "workspace",
+		"后台命令":   "workspace",
+		"文档":     "media",
+		"视频":     "media",
+		"看视频":    "media",
+		"读文档":    "media",
+		"世界":     "world",
+		"订阅":     "world",
+		"黑话":     "world",
+		"唤醒":     "world",
+		"自唤醒":    "world",
+		"备忘":     "world",
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -217,7 +232,7 @@ func (r *ToolRegistry) DefinitionsFor(activeGroups map[string]bool) []llm.ToolDe
 	defs := make([]llm.ToolDefinition, 0, len(r.order)+8)
 	hasDeferred := len(r.groupOrder) > 0
 	for _, name := range r.order {
-		if name == "load_tools" && !hasDeferred {
+		if (name == "load_tools" || name == "call_extension") && !hasDeferred {
 			continue
 		}
 		defs = append(defs, r.tools[name].Definition())
@@ -248,4 +263,51 @@ func (r *ToolRegistry) Execute(ctx context.Context, tc *TurnContext, name string
 		args = json.RawMessage("{}")
 	}
 	return t.Execute(ctx, tc, args)
+}
+
+// FormatGroupsSpec renders compact, deterministic parameter specifications for the requested
+// deferred tool groups so they can be disclosed inside tool outputs or triggering messages and
+// invoked via call_extension without ever mutating ChatRequest.Tools (preserving upstream KV cache).
+func (r *ToolRegistry) FormatGroupsSpec(groups []string, excluded map[string]bool) string {
+	if len(groups) == 0 {
+		return ""
+	}
+	want := make(map[string]bool, len(groups))
+	for _, g := range groups {
+		want[g] = true
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	var sb strings.Builder
+	for _, gn := range r.groupOrder {
+		if !want[gn] {
+			continue
+		}
+		g := r.groups[gn]
+		if g == nil || len(g.toolOrder) == 0 {
+			continue
+		}
+		var block strings.Builder
+		for _, name := range g.toolOrder {
+			if excluded != nil && excluded[name] {
+				continue
+			}
+			t, ok := r.tools[name]
+			if !ok {
+				continue
+			}
+			def := t.Definition().Function
+			paramsJSON, _ := json.Marshal(def.Parameters)
+			block.WriteString(fmt.Sprintf("- `%s`：%s\n  参数 JSON Schema：%s\n", def.Name, strings.TrimSpace(def.Description), string(paramsJSON)))
+		}
+		if block.Len() > 0 {
+			if sb.Len() > 0 {
+				sb.WriteString("\n")
+			}
+			sb.WriteString(fmt.Sprintf("### 工具包 `%s`\n", g.name))
+			sb.WriteString(block.String())
+		}
+	}
+	return strings.TrimSpace(sb.String())
 }

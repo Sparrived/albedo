@@ -10,10 +10,21 @@ import (
 
 // pruneOldVisionMessages folds inline image/audio parts in earlier user messages of a long
 // multi-step turn into lightweight text placeholders, keeping only the most recent keepLast
-// multimodal messages intact so prompt tokens never snowball across 10+ screenshot/read_image steps.
+// multimodal messages intact.
 func pruneOldVisionMessages(msgs []llm.Message, keepLast int) {
+	pruneVisionMessagesBatch(msgs, keepLast, keepLast)
+}
+
+// pruneVisionMessagesBatch delays folding inline multimodal messages until their count strictly
+// exceeds maxInline, then folds all earlier ones down to keepLast in a single batch.
+// This avoids mutating earlier prompt messages on every single read_image step (which repeatedly
+// invalidates downstream KV prompt caches on Gemini/OpenAI/Anthropic).
+func pruneVisionMessagesBatch(msgs []llm.Message, maxInline, keepLast int) int {
 	if keepLast < 1 {
 		keepLast = 1
+	}
+	if maxInline < keepLast {
+		maxInline = keepLast
 	}
 	var mediaIndices []int
 	for i, m := range msgs {
@@ -35,8 +46,8 @@ func pruneOldVisionMessages(msgs []llm.Message, keepLast int) {
 			mediaIndices = append(mediaIndices, i)
 		}
 	}
-	if len(mediaIndices) <= keepLast {
-		return
+	if len(mediaIndices) <= maxInline {
+		return 0
 	}
 	cutoff := len(mediaIndices) - keepLast
 	for _, idx := range mediaIndices[:cutoff] {
@@ -61,4 +72,5 @@ func pruneOldVisionMessages(msgs []llm.Message, keepLast int) {
 		}
 		msgs[idx].Content = strings.Join(folded, "\n")
 	}
+	return cutoff
 }

@@ -79,26 +79,20 @@ func (b *Being) RunBackgroundTask(req BackgroundTaskRequest) {
 		"cancel_wake":   true,
 	}
 	loadedGroups := make(map[string]bool)
+	var preloadedNames []string
 	if len(req.ToolGroups) > 0 {
 		matched, _ := b.Tools.ResolveGroupNames(req.ToolGroups)
 		for _, g := range matched {
 			loadedGroups[g] = true
+			preloadedNames = append(preloadedNames, g)
 		}
 	}
 
 	var sys strings.Builder
 	sys.WriteString(fmt.Sprintf("你是「%s」派出的后台任务分身，专门在后台安静完成耗时任务，不阻塞群聊。\n", b.Config.Name))
 	sys.WriteString(fmt.Sprintf("- 你的真实家目录 `$HOME`：%s。\n", b.Config.HomeDir))
-	if portraits := b.Workspace.ListPortraits(); len(portraits) > 0 {
-		chars := make([]string, 0, len(portraits))
-		for k := range portraits {
-			chars = append(chars, k)
-		}
-		sort.Strings(chars)
-		sys.WriteString("- 已有立绘参考的人物：" + strings.Join(chars, "、") + "\n")
-	}
 	if groups := b.Tools.DeferredGroups(); len(groups) > 0 {
-		sys.WriteString("- 可按需挂载的扩展工具包（需要但未预挂载时可调 `load_tools(groups=[...])`）：")
+		sys.WriteString("- 可按需查阅的扩展工具包（需要但未预披露时先调 `load_tools(groups=[...])`，再通过 `call_extension(tool, arguments)` 执行）：")
 		var parts []string
 		for _, g := range groups {
 			parts = append(parts, g.Name)
@@ -117,6 +111,17 @@ func (b *Being) RunBackgroundTask(req BackgroundTaskRequest) {
 	if req.TriggerActor != "" {
 		userPrompt.WriteString(fmt.Sprintf("\n\n【发起人】%s（频道：%s）", req.TriggerActor, targetCh))
 	}
+	if portraits := b.Workspace.ListPortraits(); len(portraits) > 0 {
+		chars := make([]string, 0, len(portraits))
+		for k := range portraits {
+			chars = append(chars, k)
+		}
+		sort.Strings(chars)
+		userPrompt.WriteString("\n\n【已有立绘参考的人物】" + strings.Join(chars, "、"))
+	}
+	if spec := b.Tools.FormatGroupsSpec(preloadedNames, excluded); spec != "" {
+		userPrompt.WriteString("\n\n【已预披露扩展工具（直接用 call_extension(tool, arguments) 调用）】\n" + spec)
+	}
 
 	tc := &TurnContext{
 		Being:           b,
@@ -129,11 +134,15 @@ func (b *Being) RunBackgroundTask(req BackgroundTaskRequest) {
 		PartnerTurn:     true,
 		TriggerEventID:  req.TaskID,
 		LoadedGroups:    loadedGroups,
+		ExcludedTools:   excluded,
 	}
 
 	messages := []llm.Message{{Role: "user", Content: userPrompt.String()}}
 	var calledTools []string
 	var totalPrompt int
+	var totalCached int
+	var step0Prompt int
+	var step0Cached int
 	var finalText string
 	var runErr error
 	var llmDur time.Duration
@@ -150,6 +159,16 @@ func (b *Being) RunBackgroundTask(req BackgroundTaskRequest) {
 	}
 	b.captionMu.Unlock()
 
+	// Keep worker tool definitions 100% static across all steps so upstream KV cache stays warm.
+	rawDefs := b.Tools.DefinitionsFor(nil)
+	workerDefs := make([]llm.ToolDefinition, 0, len(rawDefs))
+	for _, d := range rawDefs {
+		if !excluded[d.Function.Name] {
+			workerDefs = append(workerDefs, d)
+		}
+	}
+	cacheKey := "bg:" + req.TaskID
+
 	for step := 0; step < maxSteps; step++ {
 		stepsUsed = step + 1
 		if ctx.Err() != nil {
@@ -157,21 +176,15 @@ func (b *Being) RunBackgroundTask(req BackgroundTaskRequest) {
 			break
 		}
 		if step > 0 {
-			pruneOldVisionMessages(messages, 2)
-		}
-		rawDefs := b.Tools.DefinitionsFor(tc.LoadedGroups)
-		workerDefs := make([]llm.ToolDefinition, 0, len(rawDefs))
-		for _, d := range rawDefs {
-			if !excluded[d.Function.Name] {
-				workerDefs = append(workerDefs, d)
-			}
+			pruneVisionMessagesBatch(messages, 8, 2)
 		}
 		llmStart := time.Now()
 		res, err := b.LLM.Chat(ctx, llm.ChatRequest{
-			Model:        workerModel,
-			SystemPrompt: sys.String(),
-			Messages:     messages,
-			Tools:        workerDefs,
+			Model:          workerModel,
+			SystemPrompt:   sys.String(),
+			Messages:       messages,
+			Tools:          workerDefs,
+			PromptCacheKey: cacheKey,
 		})
 		if err != nil && workerModel != b.Config.LLM.ChatTask && isUnconfiguredTaskErr(err) {
 			b.captionMu.Lock()
@@ -180,10 +193,11 @@ func (b *Being) RunBackgroundTask(req BackgroundTaskRequest) {
 			b.Logger.Info("worker_task not bound in AMKR yet, falling back to chat_task for 30m", "task", workerModel, "fallback", b.Config.LLM.ChatTask)
 			workerModel = b.Config.LLM.ChatTask
 			res, err = b.LLM.Chat(ctx, llm.ChatRequest{
-				Model:        workerModel,
-				SystemPrompt: sys.String(),
-				Messages:     messages,
-				Tools:        workerDefs,
+				Model:          workerModel,
+				SystemPrompt:   sys.String(),
+				Messages:       messages,
+				Tools:          workerDefs,
+				PromptCacheKey: cacheKey,
 			})
 		}
 		llmDur += time.Since(llmStart)
@@ -192,6 +206,11 @@ func (b *Being) RunBackgroundTask(req BackgroundTaskRequest) {
 			break
 		}
 		totalPrompt += res.Usage.PromptTokens
+		totalCached += res.Usage.CachedPromptTokens()
+		if step == 0 {
+			step0Prompt = res.Usage.PromptTokens
+			step0Cached = res.Usage.CachedPromptTokens()
+		}
 		if strings.TrimSpace(res.Content) != "" {
 			finalText = strings.TrimSpace(res.Content)
 		}
@@ -271,6 +290,10 @@ func (b *Being) RunBackgroundTask(req BackgroundTaskRequest) {
 		EndedAt:   time.Now().UTC(),
 	})
 
+	cachePct := "0%"
+	if totalPrompt > 0 {
+		cachePct = fmt.Sprintf("%.0f%%", float64(totalCached)*100/float64(totalPrompt))
+	}
 	b.Logger.Info(
 		"background task finished",
 		"task_id", req.TaskID,
@@ -280,6 +303,10 @@ func (b *Being) RunBackgroundTask(req BackgroundTaskRequest) {
 		"steps", stepsUsed,
 		"tools", len(calledTools),
 		"prompt", totalPrompt,
+		"cached", totalCached,
+		"cache_hit", cachePct,
+		"s0_prompt", step0Prompt,
+		"s0_cached", step0Cached,
 		"elapsed_ms", time.Since(started).Milliseconds(),
 		"llm_ms", llmDur.Milliseconds(),
 		"tool_ms", toolDur.Milliseconds(),

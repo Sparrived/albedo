@@ -18,32 +18,43 @@ import (
 	"github.com/Sparrived/albedo/internal/memory"
 )
 
-// RegisterBuiltin installs all core Albedo affordances onto a Being.
+// RegisterBuiltin installs core Albedo affordances onto a Being.
+// High-frequency conversational/research/vision tools stay eager; rarely used
+// file/media/world/schedule tools are placed in deferred groups disclosed via
+// load_tools and invoked via call_extension so ChatRequest.Tools stays compact
+// and 100% immutable across turns (preserving upstream KV prompt caches).
 func RegisterBuiltin(b *core.Being) {
 	b.Tools.Register(&sendMessageTool{})
 	b.Tools.Register(&loadToolsTool{})
+	b.Tools.Register(&callExtensionTool{})
 	b.Tools.Register(&bashTool{})
-	b.Tools.Register(&backgroundExecTool{})
 	b.Tools.Register(&spawnTaskTool{})
-	b.Tools.Register(&fileReadTool{})
-	b.Tools.Register(&fileWriteTool{})
-	b.Tools.Register(&fileListTool{})
 	b.Tools.Register(&memoryReadTool{})
 	b.Tools.Register(&memoryWriteTool{})
 	b.Tools.Register(&searchHistoryTool{})
-	b.Tools.Register(&scheduleWakeTool{})
-	b.Tools.Register(&cancelWakeTool{})
 	b.Tools.Register(&webFetchTool{})
 	b.Tools.Register(&webSearchTool{})
-	b.Tools.Register(&browseWorldFeedTool{})
-	b.Tools.Register(&manageSubscriptionsTool{})
 	b.Tools.Register(&readImageTool{})
-	b.Tools.Register(&readDocumentTool{})
-	b.Tools.Register(&watchVideoTool{})
 	b.Tools.Register(&generateImageTool{})
 	b.Tools.Register(&managePortraitsTool{})
 	b.Tools.Register(&qqActionTool{})
-	b.Tools.Register(&manageMemeTool{})
+
+	const workspaceSummary = "读写家目录文件与提交后台长命令（file_read/file_write/file_list/background_exec）"
+	b.Tools.RegisterDeferred("workspace", workspaceSummary, &fileReadTool{})
+	b.Tools.RegisterDeferred("workspace", workspaceSummary, &fileWriteTool{})
+	b.Tools.RegisterDeferred("workspace", workspaceSummary, &fileListTool{})
+	b.Tools.RegisterDeferred("workspace", workspaceSummary, &backgroundExecTool{})
+
+	const mediaSummary = "阅读长文档（PDF/Office/纯文本）与快看视频/听原声（read_document/watch_video）"
+	b.Tools.RegisterDeferred("media", mediaSummary, &readDocumentTool{})
+	b.Tools.RegisterDeferred("media", mediaSummary, &watchVideoTool{})
+
+	const worldSummary = "翻阅世界动态订阅、管理订阅源、维护群黑话词典与定时自唤醒（browse_world_feed/manage_subscriptions/manage_meme/schedule_wake/cancel_wake）"
+	b.Tools.RegisterDeferred("world", worldSummary, &browseWorldFeedTool{})
+	b.Tools.RegisterDeferred("world", worldSummary, &manageSubscriptionsTool{})
+	b.Tools.RegisterDeferred("world", worldSummary, &manageMemeTool{})
+	b.Tools.RegisterDeferred("world", worldSummary, &scheduleWakeTool{})
+	b.Tools.RegisterDeferred("world", worldSummary, &cancelWakeTool{})
 }
 
 func schema(props map[string]any, required ...string) map[string]any {
@@ -401,9 +412,9 @@ func (t *loadToolsTool) Definition() llm.ToolDefinition {
 		Type: "function",
 		Function: llm.ToolFunction{
 			Name:        "load_tools",
-			Description: "按需挂载扩展工具包（如 phone、browser、arxiv-research、hermes、gacha）到本轮上下文，挂载后下一步即可直接调用里面的完整工具。",
+			Description: "查阅按需扩展工具包（如 phone、browser、arxiv-research、hermes、gacha、workspace、media、world）的完整工具名与参数说明，随后用 call_extension 调用，不破坏提示词缓存。",
 			Parameters: schema(map[string]any{
-				"groups": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "要挂载的工具包名称列表，如 [\"phone\"]、[\"browser\"]、[\"arxiv-research\"]"},
+				"groups": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "要查阅的工具包名称列表，如 [\"phone\"]、[\"browser\"]、[\"world\"]、[\"media\"]"},
 			}, "groups"),
 		},
 	}
@@ -430,17 +441,58 @@ func (t *loadToolsTool) Execute(_ context.Context, tc *core.TurnContext, raw jso
 	if tc.LoadedGroups == nil {
 		tc.LoadedGroups = make(map[string]bool)
 	}
-	var lines []string
 	for _, g := range matched {
 		tc.LoadedGroups[g] = true
-		names := tc.Being.Tools.GroupToolNames(g)
-		lines = append(lines, fmt.Sprintf("- %s：%s", g, strings.Join(names, "、")))
 	}
-	out := "已挂载以下扩展工具包，下一轮可直接调用：\n" + strings.Join(lines, "\n")
+	spec := tc.Being.Tools.FormatGroupsSpec(matched, tc.ExcludedTools)
+	out := "已展开以下扩展工具包参数说明，请直接通过 `call_extension(tool=\"<工具名>\", arguments={...})` 调用：\n\n" + spec
 	if len(unknown) > 0 {
-		out += fmt.Sprintf("\n（未识别：%v）", unknown)
+		out += fmt.Sprintf("\n\n（未识别：%v）", unknown)
 	}
 	return core.ToolResult{Output: out}
+}
+
+type callExtensionTool struct{}
+
+func (t *callExtensionTool) Definition() llm.ToolDefinition {
+	return llm.ToolDefinition{
+		Type: "function",
+		Function: llm.ToolFunction{
+			Name:        "call_extension",
+			Description: "调用按需扩展工具包中的任意工具（先通过 load_tools 或上下文预披露确认工具名与参数）。使用本工具代理执行可保持工具表静态不变，避免清空 KV 缓存。",
+			Parameters: schema(map[string]any{
+				"tool":      map[string]any{"type": "string", "description": "目标扩展工具完整名称，如 mcp_gacha_gacha、mcp_phone_app、watch_video、file_read"},
+				"arguments": map[string]any{"type": "object", "description": "传给目标工具的参数 JSON 对象；无参数时传 {} 或省略"},
+			}, "tool"),
+		},
+	}
+}
+
+func (t *callExtensionTool) Execute(ctx context.Context, tc *core.TurnContext, raw json.RawMessage) core.ToolResult {
+	var args struct {
+		Tool      string          `json:"tool"`
+		Arguments json.RawMessage `json:"arguments"`
+	}
+	if err := json.Unmarshal(raw, &args); err != nil {
+		return core.ToolResult{Output: fmt.Sprintf("invalid call_extension arguments: %v", err), IsError: true}
+	}
+	name := strings.TrimSpace(args.Tool)
+	if name == "" {
+		return core.ToolResult{Output: "tool 不能为空", IsError: true}
+	}
+	if name == "call_extension" {
+		return core.ToolResult{Output: "禁止递归调用 call_extension", IsError: true}
+	}
+	if tc.ExcludedTools != nil && tc.ExcludedTools[name] {
+		return core.ToolResult{
+			Output: "后台分身不能直接调用该工具，请把结果写进最终摘要交回主意识处理。",
+		}
+	}
+	rawArgs := strings.TrimSpace(string(args.Arguments))
+	if rawArgs == "" || rawArgs == "null" {
+		rawArgs = "{}"
+	}
+	return tc.Being.Tools.Execute(ctx, tc, name, rawArgs)
 }
 
 type spawnTaskTool struct{}

@@ -62,6 +62,12 @@ type Being struct {
 	runCtxMu sync.RWMutex
 	runCtx   context.Context
 
+	// Per-channel anchored history epochs (frozen messages[0] + append-only delta) for cross-turn KV caching.
+	epochMu       sync.Mutex
+	historyEpochs map[string]*channelHistoryEpoch
+	epochSeq      uint64
+	epochIdleTTL  time.Duration
+
 	// Async background sticker captioner (never blocks the single-writer chat loop).
 	captionCh           chan stickerCaptionJob
 	captionOnce         sync.Once
@@ -141,6 +147,8 @@ func NewBeing(
 		wakeNotify:         make(chan struct{}, 1),
 		bgSem:              make(chan struct{}, cfg.Guard.MaxConcurrentBackground),
 		bgJobs:             make(map[string]ActiveBackgroundJob),
+		historyEpochs:      make(map[string]*channelHistoryEpoch),
+		epochIdleTTL:       defaultEpochIdleTTL,
 		captionCh:          make(chan stickerCaptionJob, 64),
 		captionInflight:    make(map[string]bool),
 		captionFailedUntil: make(map[string]time.Time),
@@ -682,20 +690,30 @@ func (b *Being) ProcessBatch(ctx context.Context, batch []Event) {
 		}
 	}
 
-	includeWorkContext := primary.Source == "wake" || primary.Source == "job" || primary.Source == "memory" || strings.HasPrefix(primary.Source, "sensor") || primary.Channel == "internal"
-	systemPrompt := b.buildSystemPrompt(now, includeWorkContext)
-	messages := b.buildTurnMessages(batch, now, partnerTurn)
+	includeWorkContext := primary.Source == "wake" || primary.Source == "memory" || primary.Channel == "internal" || (strings.HasPrefix(primary.Source, "sensor") && primary.Channel == "internal")
 
 	loadedGroups := make(map[string]bool)
-	if primary.Source == "sensor:hermes" {
-		for _, g := range matchedGroups(b.Tools, "hermes") {
-			loadedGroups[g] = true
-		}
-	} else if primary.Source == "sensor:gacha" {
-		for _, g := range matchedGroups(b.Tools, "gacha") {
-			loadedGroups[g] = true
+	var preloadedGroupList []string
+	addPreload := func(names ...string) {
+		for _, g := range matchedGroups(b.Tools, names...) {
+			if !loadedGroups[g] {
+				loadedGroups[g] = true
+				preloadedGroupList = append(preloadedGroupList, g)
+			}
 		}
 	}
+	if primary.Source == "sensor:hermes" {
+		addPreload("hermes")
+	} else if primary.Source == "sensor:gacha" {
+		addPreload("gacha")
+	} else if primary.Source == "sensor:pet" {
+		addPreload("pet")
+	} else if primary.Kind == "wake_due" || primary.Kind == "consolidate" {
+		addPreload("world", "workspace", "phone", "pet")
+	}
+
+	systemPrompt := b.buildSystemPrompt()
+	messages, cacheKey := b.buildTurnMessages(batch, now, partnerTurn, includeWorkContext, preloadedGroupList)
 
 	tc := &TurnContext{
 		Being:           b,
@@ -727,6 +745,8 @@ func (b *Being) ProcessBatch(ctx context.Context, batch []Event) {
 	var totalTokens int
 	var totalPrompt int
 	var totalCached int
+	var step0Prompt int
+	var step0Cached int
 	var calledTools []string
 	var lastThought string
 	turnStarted := time.Now()
@@ -735,23 +755,27 @@ func (b *Being) ProcessBatch(ctx context.Context, batch []Event) {
 	stepsUsed := 0
 	longTurnHintSent := false
 
+	// Keep tool definitions 100% static across all steps and turns so upstream KV prompt caches
+	// are never invalidated by mid-turn load_tools calls (deferred tools run via call_extension).
+	toolDefs := b.Tools.DefinitionsFor(nil)
+
 	for step := 0; step < maxSteps; step++ {
 		stepsUsed = step + 1
 		if step > 0 {
-			pruneOldVisionMessages(messages, 2)
+			pruneVisionMessagesBatch(messages, 8, 2)
 		}
-		toolDefs := b.Tools.DefinitionsFor(tc.LoadedGroups)
 		llmStart := time.Now()
 		res, err := b.LLM.Chat(ctx, llm.ChatRequest{
-			Model:        b.Config.LLM.ChatTask,
-			SystemPrompt: systemPrompt,
-			Messages:     messages,
-			Tools:        toolDefs,
+			Model:          b.Config.LLM.ChatTask,
+			SystemPrompt:   systemPrompt,
+			Messages:       messages,
+			Tools:          toolDefs,
+			PromptCacheKey: cacheKey,
 		})
 		llmDur += time.Since(llmStart)
 		if err != nil {
 			b.Logger.Error("llm chat failed", "step", step, "channel", primary.Channel, "err", err)
-			if primary.Kind == "wake_due" && tc.SentCount == 0 && !containsTool(calledTools, "schedule_wake") {
+			if primary.Kind == "wake_due" && tc.SentCount == 0 && !containsTool(calledTools, "schedule_wake") && !containsTool(calledTools, "ext:schedule_wake") {
 				b.maybeRetryFailedWake(primary, err)
 			}
 			return
@@ -759,6 +783,10 @@ func (b *Being) ProcessBatch(ctx context.Context, batch []Event) {
 		totalTokens += res.Usage.TotalTokens
 		totalPrompt += res.Usage.PromptTokens
 		totalCached += res.Usage.CachedPromptTokens()
+		if step == 0 {
+			step0Prompt = res.Usage.PromptTokens
+			step0Cached = res.Usage.CachedPromptTokens()
+		}
 		if strings.TrimSpace(res.Content) != "" {
 			lastThought = strings.TrimSpace(res.Content)
 		}
@@ -772,7 +800,16 @@ func (b *Being) ProcessBatch(ctx context.Context, batch []Event) {
 		wireCalls := make([]llm.WireToolCall, 0, len(res.ToolCalls))
 		for _, call := range res.ToolCalls {
 			wireCalls = append(wireCalls, call.ToWire())
-			calledTools = append(calledTools, call.Name)
+			loggedName := call.Name
+			if call.Name == "call_extension" {
+				var extArgs struct {
+					Tool string `json:"tool"`
+				}
+				if err := json.Unmarshal([]byte(call.Arguments), &extArgs); err == nil && strings.TrimSpace(extArgs.Tool) != "" {
+					loggedName = "ext:" + strings.TrimSpace(extArgs.Tool)
+				}
+			}
+			calledTools = append(calledTools, loggedName)
 		}
 		messages = append(messages, llm.Message{
 			Role:      "assistant",
@@ -850,6 +887,10 @@ func (b *Being) ProcessBatch(ctx context.Context, batch []Event) {
 	if totalPrompt > 0 {
 		cachePct = fmt.Sprintf("%.0f%%", float64(totalCached)*100/float64(totalPrompt))
 	}
+	s0Pct := "0%"
+	if step0Prompt > 0 {
+		s0Pct = fmt.Sprintf("%.0f%%", float64(step0Cached)*100/float64(step0Prompt))
+	}
 	b.Logger.Info(
 		"turn finished",
 		"channel", primary.Channel,
@@ -863,6 +904,9 @@ func (b *Being) ProcessBatch(ctx context.Context, batch []Event) {
 		"prompt", totalPrompt,
 		"cached", totalCached,
 		"cache_hit", cachePct,
+		"s0_prompt", step0Prompt,
+		"s0_cached", step0Cached,
+		"s0_hit", s0Pct,
 		"tokens", totalTokens,
 		"thought", truncate(lastThought, 120),
 	)
@@ -932,7 +976,7 @@ func (b *Being) shouldJoinFromGlance(ctx context.Context, channelID string, now 
 	return strings.Contains(strings.ToUpper(strings.TrimSpace(res.Content)), "JOIN")
 }
 
-func (b *Being) buildSystemPrompt(now time.Time, includeWorkContext bool) string {
+func (b *Being) buildSystemPrompt() string {
 	var sections []string
 
 	if soul := b.Workspace.ReadSoul(); soul != "" {
@@ -941,11 +985,15 @@ func (b *Being) buildSystemPrompt(now time.Time, includeWorkContext bool) string
 		sections = append(sections, fmt.Sprintf("你是「%s」，一个独立、真实存在于这台 Linux 服务器和网络里的数字伙伴。", b.Config.Name))
 	}
 
-	// Keep the system prompt prefix 100% static across turns (SOUL -> static env -> MEMORY)
-	// so upstream KV/prompt caches stay warm across minutes/hours. Volatile timestamps live
-	// in the triggering user message instead.
+	// Keep the entire system prompt 100% static across turns, channels, and event sources
+	// (SOUL -> static env -> MEMORY) so upstream KV/prompt caches stay warm across minutes/hours.
+	// Volatile state (timestamps, portrait catalog, pending wakes, $HOME overview, unread feed)
+	// is injected strictly in the triggering user message tail instead.
 	var env strings.Builder
 	env.WriteString("# 基本环境\n")
+	if b.Config.HomeDir != "" {
+		env.WriteString(fmt.Sprintf("- 你的真实家目录 `$HOME`：%s（所有记录与行动均基于真实发生的事）。\n", b.Config.HomeDir))
+	}
 	if masterCh := b.Config.MasterChannel(); masterCh != "" {
 		env.WriteString(fmt.Sprintf("- 临雀私聊通道：%s\n", masterCh))
 	}
@@ -960,16 +1008,9 @@ func (b *Being) buildSystemPrompt(now time.Time, includeWorkContext bool) string
 		sort.Strings(names)
 		env.WriteString("- 可选表情包（情绪到位时偶尔附带）：" + strings.Join(names, "、") + "\n")
 	}
-	if portraits := b.Workspace.ListPortraits(); len(portraits) > 0 {
-		chars := make([]string, 0, len(portraits))
-		for k := range portraits {
-			chars = append(chars, k)
-		}
-		sort.Strings(chars)
-		env.WriteString("- 已有立绘参考的人物（用 generate_image 画他们时填 characters 即可自动带参考图保持长相一致）：" + strings.Join(chars, "、") + "\n")
-	}
+	env.WriteString("- 已有立绘参考的人物见每轮动态上下文附带的立绘列表（用 generate_image 画他们时填 characters 即可自动带参考图保持长相一致）。\n")
 	if groups := b.Tools.DeferredGroups(); len(groups) > 0 {
-		env.WriteString("- 按需扩展工具包（需要时先调 `load_tools(groups=[...])` 挂载，或派后台任务直接传 `spawn_task(tool_groups=[...])`）：\n")
+		env.WriteString("- 按需扩展工具包（需要时先调 `load_tools(groups=[...])` 查阅参数，再通过 `call_extension(tool, arguments)` 执行；派后台任务可直接传 `spawn_task(tool_groups=[...])`）：\n")
 		for _, g := range groups {
 			if g.Summary != "" {
 				env.WriteString(fmt.Sprintf("  - `%s`：%s\n", g.Name, g.Summary))
@@ -988,86 +1029,31 @@ func (b *Being) buildSystemPrompt(now time.Time, includeWorkContext bool) string
 		sections = append(sections, "# 你的记忆\n"+coreMem)
 	}
 
-	if includeWorkContext {
-		sections = append(sections, fmt.Sprintf("# 你的真实家目录\n- `$HOME` 路径：%s。你真实运行在 Linux 服务器和互联网里，所有记录与行动均基于真实发生的事。", b.Config.HomeDir))
-		if unread, err := b.Store.CountUnreadFeed(); err == nil && unread > 0 {
-			sections = append(sections, fmt.Sprintf("# 世界动态桌面\n- 桌上多了 %d 条未读订阅内容（可用 browse_world_feed 翻翻看，有意思再细读或分享，没兴趣直接略过；也可用 manage_subscriptions 调整你关注的源）。", unread))
-		}
-		if notes := b.Workspace.ListNotes(); len(notes) > 0 {
-			sections = append(sections, "# 记忆与技能文件\n- "+strings.Join(notes, "\n- "))
-		}
-		if home := b.Workspace.HomeOverview(now); home != "" {
-			sections = append(sections, "# 你的家目录概览 (~)\n"+home)
-		}
-	}
-
-	if wakes, err := b.Store.ListPendingWakes(); err == nil && len(wakes) > 0 {
-		var wb strings.Builder
-		wb.WriteString("# 你给自己留的待唤醒备忘\n")
-		for i, w := range wakes {
-			if i >= 6 {
-				break
-			}
-			wb.WriteString(fmt.Sprintf("- [%s] %s：%s\n", w.ID, w.DueAt.In(now.Location()).Format("01-02 15:04"), w.Note))
-		}
-		sections = append(sections, strings.TrimSpace(wb.String()))
-	}
-
 	return strings.Join(sections, "\n\n")
 }
 
-func (b *Being) buildTurnMessages(batch []Event, now time.Time, partnerTurn bool) []llm.Message {
+func (b *Being) buildTurnMessages(
+	batch []Event,
+	now time.Time,
+	partnerTurn bool,
+	includeWorkContext bool,
+	preloadedGroups []string,
+) ([]llm.Message, string) {
 	primary := batch[len(batch)-1]
 	batchIDs := make(map[string]bool, len(batch))
 	for _, ev := range batch {
 		batchIDs[ev.ID] = true
 	}
 
-	var msgs []llm.Message
-	var recentTexts []string
-
-	// Render recent channel history as a single timestamped transcript block rather than
-	// alternating user/assistant turns, preventing in-context few-shot cloning of prior replies.
-	if primary.Channel != "" && primary.Channel != "internal" {
-		if hist, err := b.Store.RecentChannelEvents(primary.Channel, b.Config.Loop.HistoryMessages+len(batch)); err == nil {
-			var histBuf strings.Builder
-			for _, h := range hist {
-				if batchIDs[h.ID] {
-					continue
-				}
-				if strings.TrimSpace(h.Content) != "" {
-					recentTexts = append(recentTexts, h.Content)
-				}
-				ts := h.Timestamp.In(now.Location()).Format("01-02 15:04")
-				body := truncate(strings.ReplaceAll(strings.TrimSpace(h.Content), "\n", " "), 240)
-				if mediaNote := formatHistoryMedia(h.MediaJSON); mediaNote != "" {
-					if body != "" {
-						body += " " + mediaNote
-					} else {
-						body = mediaNote
-					}
-				}
-				if h.Role == "assistant" {
-					histBuf.WriteString(fmt.Sprintf("[%s] %s(你): %s\n", ts, b.Config.Name, body))
-				} else {
-					who := h.ActorName
-					if who == "" {
-						who = h.ActorID
-					}
-					histBuf.WriteString(fmt.Sprintf("[%s] %s (id=%s): %s\n", ts, who, h.ActorID, body))
-				}
-			}
-			if histBuf.Len() > 0 {
-				msgs = append(msgs, llm.Message{
-					Role:    "user",
-					Content: fmt.Sprintf("[该通道最近记录 | %s]\n%s", primary.Channel, strings.TrimSpace(histBuf.String())),
-				})
-			}
-		}
-	}
+	// Render recent channel history using an anchored epoch (frozen user anchor + assistant bridge)
+	// so OpenAI->Gemini gateways never merge the anchor with the volatile triggering user turn.
+	msgs, deltaBlock, recentTexts, cacheKey := b.buildAnchoredChannelHistory(primary.Channel, batchIDs, now)
 
 	// Render the triggering batch cleanly, attaching local images directly into multimodal parts.
 	var textBuf strings.Builder
+	if deltaBlock != "" {
+		textBuf.WriteString(deltaBlock + "\n\n")
+	}
 	var imagePaths []string
 	nowStamp := now.Format("2006-01-02 15:04 (Mon)")
 
@@ -1116,7 +1102,13 @@ func (b *Being) buildTurnMessages(batch []Event, now time.Time, partnerTurn bool
 				break
 			}
 		}
-		if strings.Contains(primary.Channel, ":group:") && !anyAddressed {
+		if primary.Source == "sensor:pet" {
+			if primary.Kind == "poke" {
+				textBuf.WriteString(fmt.Sprintf("[桌面宠物互动 | 时间=%s | 通道=%s]\n（临雀正在电脑桌宠上和你互动，请调用 pet_say 或 pet_emote 给出自然可爱的回应，不需要往 QQ 发消息。）\n", nowStamp, primary.Channel))
+			} else {
+				textBuf.WriteString(fmt.Sprintf("[桌面宠物聊天 | 时间=%s | 通道=%s]\n（临雀正在电脑桌宠上直接对你说话，请用 pet_say 回复并可顺手搭配表情/动作，不需要往 QQ 重复发送。）\n", nowStamp, primary.Channel))
+			}
+		} else if strings.Contains(primary.Channel, ":group:") && !anyAddressed {
 			if partnerTurn {
 				textBuf.WriteString(fmt.Sprintf("[群聊续话（刚和你说过话，未点名） | 时间=%s | 通道=%s]\n（对方刚和你聊过，如果这句话是在接着和你聊就自然回应；要是已经转去跟别人聊、或只是随口一声感叹，不调 send_message 安静听着就好）\n", nowStamp, primary.Channel))
 			} else {
@@ -1130,10 +1122,49 @@ func (b *Being) buildTurnMessages(batch []Event, now time.Time, partnerTurn bool
 		imagePaths = append(imagePaths, imgs...)
 	}
 
+	// Append volatile per-turn context at the tail of the triggering message so systemPrompt,
+	// tool definitions, and anchored channel history stay 100% immutable across turns.
+	var dynSections []string
+	if portraits := b.Workspace.ListPortraits(); len(portraits) > 0 {
+		chars := make([]string, 0, len(portraits))
+		for k := range portraits {
+			chars = append(chars, k)
+		}
+		sort.Strings(chars)
+		dynSections = append(dynSections, "[已有立绘参考的人物] "+strings.Join(chars, "、"))
+	}
+	if wakes, err := b.Store.ListPendingWakes(); err == nil && len(wakes) > 0 {
+		var wb strings.Builder
+		wb.WriteString("[待唤醒备忘]\n")
+		for i, w := range wakes {
+			if i >= 6 {
+				break
+			}
+			wb.WriteString(fmt.Sprintf("- [%s] %s：%s\n", w.ID, w.DueAt.In(now.Location()).Format("01-02 15:04"), w.Note))
+		}
+		dynSections = append(dynSections, strings.TrimSpace(wb.String()))
+	}
+	if includeWorkContext {
+		if unread, err := b.Store.CountUnreadFeed(); err == nil && unread > 0 {
+			dynSections = append(dynSections, fmt.Sprintf("[世界动态桌面] 桌上多了 %d 条未读订阅内容（可用 call_extension 调用 browse_world_feed 翻翻看，也可用 manage_subscriptions 调整订阅源）。", unread))
+		}
+		if notes := b.Workspace.ListNotes(); len(notes) > 0 {
+			dynSections = append(dynSections, "[记忆与技能文件]\n- "+strings.Join(notes, "\n- "))
+		}
+		if home := b.Workspace.HomeOverview(now); home != "" {
+			dynSections = append(dynSections, "[家目录概览 (~)]\n"+home)
+		}
+	}
+	if spec := b.Tools.FormatGroupsSpec(preloadedGroups, nil); spec != "" {
+		dynSections = append(dynSections, "[本轮已预披露扩展工具（直接用 call_extension(tool, arguments) 调用）]\n"+spec)
+	}
 	if primary.Kind != "consolidate" {
 		if activeNote := formatActiveBackgroundJobs(b.ActiveBackgroundJobs(primary.Channel), now); activeNote != "" {
-			textBuf.WriteString("\n\n" + activeNote)
+			dynSections = append(dynSections, activeNote)
 		}
+	}
+	if len(dynSections) > 0 {
+		textBuf.WriteString("\n\n" + strings.Join(dynSections, "\n\n"))
 	}
 
 	if len(imagePaths) > 0 {
@@ -1145,7 +1176,7 @@ func (b *Being) buildTurnMessages(batch []Event, now time.Time, partnerTurn bool
 	} else {
 		msgs = append(msgs, llm.Message{Role: "user", Content: strings.TrimSpace(textBuf.String())})
 	}
-	return msgs
+	return msgs, cacheKey
 }
 
 // ensureStickerCaptions performs an instant local SHA-256 cache lookup for sticker
