@@ -159,9 +159,14 @@ func (r *Runner) runWebhookServer(ctx context.Context) {
 			}
 		}
 		var payload struct {
-			Source  string `json:"source"`
-			Channel string `json:"channel"`
-			Content string `json:"content"`
+			Source    string `json:"source"`
+			Channel   string `json:"channel"`
+			Kind      string `json:"kind"`
+			Content   string `json:"content"`
+			IsMaster  bool   `json:"is_master"`
+			ActorID   string `json:"actor_id"`
+			ActorName string `json:"actor_name"`
+			Addressed bool   `json:"addressed"`
 		}
 		if err := json.NewDecoder(io.LimitReader(req.Body, 64*1024)).Decode(&payload); err != nil || strings.TrimSpace(payload.Content) == "" {
 			http.Error(w, "invalid payload", http.StatusBadRequest)
@@ -175,14 +180,27 @@ func (r *Runner) runWebhookServer(ctx context.Context) {
 		if ch == "" {
 			ch = "internal"
 		}
+		kind := strings.TrimSpace(payload.Kind)
+		if kind == "" {
+			kind = "world_change"
+		}
+		actorID := strings.TrimSpace(payload.ActorID)
+		if actorID == "" {
+			actorID = src
+		}
+		actorName := strings.TrimSpace(payload.ActorName)
+		if actorName == "" {
+			actorName = src
+		}
 		r.being.Submit(core.Event{
-			ID:        fmt.Sprintf("webhook:%d", time.Now().UnixNano()),
-			Source:    "sensor:" + src,
-			Channel:   ch,
-			Actor:     core.Actor{ID: src, Name: src},
-			Kind:      "world_change",
-			Content:   strings.TrimSpace(payload.Content),
-			Timestamp: time.Now().UTC(),
+			ID:              fmt.Sprintf("webhook:%d", time.Now().UnixNano()),
+			Source:          "sensor:" + src,
+			Channel:         ch,
+			Actor:           core.Actor{ID: actorID, Name: actorName, IsMaster: payload.IsMaster},
+			Kind:            kind,
+			Content:         strings.TrimSpace(payload.Content),
+			AddressedToSelf: payload.Addressed,
+			Timestamp:       time.Now().UTC(),
 		})
 		w.WriteHeader(http.StatusAccepted)
 		_, _ = w.Write([]byte(`{"ok":true}`))
