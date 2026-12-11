@@ -62,6 +62,7 @@ const CMD_HIDE_BUBBLE: usize = 1008;
 const CMD_RESET_SIZE: usize = 1009;
 const CMD_TOP: usize = 1010;
 const CMD_QUIT: usize = 1011;
+const CMD_PERSPECTIVE_9AXIS: usize = 1012;
 const CMD_PRESET_BASE: usize = 1200;
 
 const IDC_CHAT_HIST: usize = 2001;
@@ -82,6 +83,7 @@ struct MenuSnapshot {
     always_on_top: bool,
     obs_window_mode: bool,
     hide_bubble: bool,
+    perspective_9axis: bool,
     active_preset: String,
     presets: Vec<(String, String)>,
 }
@@ -107,6 +109,8 @@ struct AppState {
     always_on_top: bool,
     obs_window_mode: bool,
     hide_bubble: bool,
+    perspective_9axis: bool,
+    perspective_strength: f32,
     passthrough: bool,
     chat_show_history: bool,
 
@@ -163,6 +167,8 @@ pub fn run() {
     let init_top = cfg.always_on_top;
     let init_obs = cfg.obs_window_mode;
     let init_hide_bubble = cfg.hide_bubble;
+    let init_persp = cfg.perspective_9axis;
+    let init_persp_strength = cfg.perspective_strength;
     let char_name = manifest.meta.name.clone();
 
     let (ws_out_tx, ws_out_rx) = mpsc::unbounded_channel::<Value>();
@@ -268,7 +274,7 @@ pub fn run() {
             }
         };
 
-        engine.sync_gpu_sprites(&gpu.d2d, true);
+        engine.sync_gpu_sprites(&gpu.d2d, &gpu.d3d_device, true);
 
         let font_name = wide("Microsoft YaHei UI");
         let fu_sz = -((14.0 * dpi_scale).round() as i32);
@@ -385,6 +391,8 @@ pub fn run() {
                 always_on_top: init_top,
                 obs_window_mode: init_obs,
                 hide_bubble: init_hide_bubble,
+                perspective_9axis: init_persp,
+                perspective_strength: init_persp_strength,
                 passthrough: false,
                 chat_show_history: false,
                 last_frame: Instant::now(),
@@ -480,7 +488,7 @@ impl AppState {
 
     fn apply_obs_window_mode(&mut self, enabled: bool) {
         self.obs_window_mode = enabled;
-        self.hub.save_ui_prefs(self.always_on_top, self.obs_window_mode, self.hide_bubble);
+        self.hub.save_ui_prefs(self.always_on_top, self.obs_window_mode, self.hide_bubble, self.perspective_9axis);
         unsafe {
             let cur = GetWindowLongW(self.hwnd, GWL_EXSTYLE);
             let updated = if enabled {
@@ -511,7 +519,7 @@ impl AppState {
                         if (self.engine.state.hair.as_str(), self.engine.state.outfit.as_str())
                             != (old_skin.0.as_str(), old_skin.1.as_str())
                         {
-                            self.engine.sync_gpu_sprites(&self.gpu.d2d, true);
+                            self.engine.sync_gpu_sprites(&self.gpu.d2d, &self.gpu.d3d_device, true);
                         }
                         if trig_pet { self.engine.trigger_pet(); }
                         if trig_ear { self.engine.trigger_ear_boing("both", 1.1); }
@@ -690,15 +698,48 @@ impl AppState {
         self.process_hub_events();
         self.update_global_cursor_and_hit_test();
 
-        self.gpu.begin_frame();
-        self.engine.step_and_render_d2d(
-            &self.gpu.d2d,
-            &self.gpu.brush_pink,
-            &self.gpu.brush_blue,
-            self.win_w as f32,
-            self.win_h as f32,
-            dt,
-        );
+        let use_3d = self.perspective_9axis
+            && self.engine.manifest.rig_3d.enabled
+            && self.gpu.mesh.is_some();
+
+        if use_3d {
+            if let Some((clamped_dt, base_scale)) = self.engine.step_and_render_3d(
+                &mut self.gpu,
+                self.win_w as f32,
+                self.win_h as f32,
+                dt,
+                self.perspective_strength,
+            ) {
+                self.gpu.begin_d2d_overlay();
+                self.engine.render_particles_d2d(
+                    &self.gpu.d2d,
+                    &self.gpu.brush_pink,
+                    &self.gpu.brush_blue,
+                    clamped_dt,
+                    base_scale,
+                );
+            } else {
+                self.gpu.begin_frame();
+                self.engine.step_and_render_d2d(
+                    &self.gpu.d2d,
+                    &self.gpu.brush_pink,
+                    &self.gpu.brush_blue,
+                    self.win_w as f32,
+                    self.win_h as f32,
+                    dt,
+                );
+            }
+        } else {
+            self.gpu.begin_frame();
+            self.engine.step_and_render_d2d(
+                &self.gpu.d2d,
+                &self.gpu.brush_pink,
+                &self.gpu.brush_blue,
+                self.win_w as f32,
+                self.win_h as f32,
+                dt,
+            );
+        }
 
         self.bubble_rect = None;
         let show_bubble = !self.hide_bubble
@@ -836,6 +877,7 @@ impl AppState {
             always_on_top: self.always_on_top,
             obs_window_mode: self.obs_window_mode,
             hide_bubble: self.hide_bubble,
+            perspective_9axis: self.perspective_9axis,
             active_preset: self.engine.state.preset.clone(),
             presets: self
                 .engine
@@ -859,7 +901,7 @@ impl AppState {
             "ears": self.engine.state.ears,
             "tail": self.engine.state.tail,
         }));
-        self.engine.sync_gpu_sprites(&self.gpu.d2d, true);
+        self.engine.sync_gpu_sprites(&self.gpu.d2d, &self.gpu.d3d_device, true);
         self.engine.trigger_ear_boing("both", 0.75);
     }
 
@@ -895,16 +937,33 @@ impl AppState {
                     4.0,
                 );
             }
+            CMD_PERSPECTIVE_9AXIS => {
+                self.perspective_9axis = !self.perspective_9axis;
+                self.hub.save_ui_prefs(
+                    self.always_on_top,
+                    self.obs_window_mode,
+                    self.hide_bubble,
+                    self.perspective_9axis,
+                );
+                self.show_bubble(
+                    if self.perspective_9axis {
+                        "已开启九轴 3D 透视网格渲染~"
+                    } else {
+                        "已切换回经典 2D 渲染模式~"
+                    },
+                    3.0,
+                );
+            }
             CMD_HIDE_BUBBLE => {
                 self.hide_bubble = !self.hide_bubble;
-                self.hub.save_ui_prefs(self.always_on_top, self.obs_window_mode, self.hide_bubble);
+                self.hub.save_ui_prefs(self.always_on_top, self.obs_window_mode, self.hide_bubble, self.perspective_9axis);
             }
             CMD_RESET_SIZE => {
                 self.resize_window(self.default_w);
             }
             CMD_TOP => {
                 self.always_on_top = !self.always_on_top;
-                self.hub.save_ui_prefs(self.always_on_top, self.obs_window_mode, self.hide_bubble);
+                self.hub.save_ui_prefs(self.always_on_top, self.obs_window_mode, self.hide_bubble, self.perspective_9axis);
                 unsafe {
                     let _ = SetWindowPos(
                         self.hwnd,
@@ -946,6 +1005,7 @@ fn show_context_menu_popup(snap: &MenuSnapshot) {
         add(if snap.dnd { MF_STRING | MF_CHECKED } else { MF_STRING }, CMD_DND, "勿扰模式（暂停主动搭话）");
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
 
+        add(if snap.perspective_9axis { MF_STRING | MF_CHECKED } else { MF_STRING }, CMD_PERSPECTIVE_9AXIS, "九轴 3D 透视 (V)");
         add(if snap.obs_window_mode { MF_STRING | MF_CHECKED } else { MF_STRING }, CMD_OBS_MODE, "OBS 窗口采集可见");
         add(if snap.hide_bubble { MF_STRING | MF_CHECKED } else { MF_STRING }, CMD_HIDE_BUBBLE, "直播纯净模式（隐藏气泡）");
         add(MF_STRING, CMD_RESET_SIZE, "恢复默认大小");
@@ -1082,9 +1142,11 @@ unsafe extern "system" fn pet_wnd_proc(
                                     "hair": app.engine.state.hair,
                                     "outfit": app.engine.state.outfit,
                                 }));
-                                app.engine.sync_gpu_sprites(&app.gpu.d2d, true);
+                                app.engine.sync_gpu_sprites(&app.gpu.d2d, &app.gpu.d3d_device, true);
                                 app.engine.trigger_ear_boing("both", 0.75);
                             }
+                        } else if vk == b'V' as u16 {
+                            app.handle_command(CMD_PERSPECTIVE_9AXIS);
                         }
                     }
                 }

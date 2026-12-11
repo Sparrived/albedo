@@ -1,6 +1,7 @@
 use super::{GpuSprite, PetEngine, RawSprite, GPU_SPRITE_SCALE, HITMASK_DIV};
 use crate::manifest::LayerDef;
 use crate::math::{smoothstep, Mat2D, ViewTransform};
+use crate::platform::d3d_mesh::create_bgra_srv;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use windows::core::Interface;
@@ -13,12 +14,106 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_PROPERTIES1, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
     D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
 };
+use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+
+/// Shared per-frame physics & animation snapshot consumed identically by both
+/// the 2D Direct2D renderer and the 3D D3D11 9-Axis Perspective Mesh renderer.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FramePose {
+    pub dt: f32,
+    pub t: f32,
+    pub breath: f32,
+    pub breath_delayed: f32,
+    pub hx: f32,
+    pub hy: f32,
+    pub hz: f32,
+    pub bx: f32,
+    pub by: f32,
+    pub bz: f32,
+    pub ex: f32,
+    pub ey: f32,
+    pub head_vx: f32,
+    pub body_vx: f32,
+    pub happy_squint: f32,
+    pub ear_rot_l: f32,
+    pub ear_rot_r: f32,
+    pub ear_sq_l: f32,
+    pub ear_sq_r: f32,
+    pub ear_bend_l: f32,
+    pub ear_bend_r: f32,
+    pub jelly_sq: f32,
+    pub j_wob_x: f32,
+    pub j_wob_y: f32,
+    pub hi_x: f32,
+    pub hi_y: f32,
+    pub lash_bounce: f32,
+    pub hair_front_rot: f32,
+    pub hair_front_tip: f32,
+    pub hair_side_rot: f32,
+    pub hair_side_rot_r: f32,
+    pub hair_side_tip: f32,
+    pub hair_side_tip_r: f32,
+    pub hair_back_rot: f32,
+    pub hair_back_rot_r: f32,
+    pub hair_back_tip: f32,
+    pub hair_back_tip_r: f32,
+    pub hair_back_end_l: f32,
+    pub hair_back_end_r: f32,
+    pub hair_float: f32,
+    pub waist_bow_rot: f32,
+    pub skirt_rot: f32,
+    pub arm_rot_l: f32,
+    pub arm_rot_r: f32,
+    // Pack B secondary physics & waving
+    pub ribbon_l: f32,
+    pub ribbon_r: f32,
+    pub chain_l: f32,
+    pub chain_r: f32,
+    pub flap_l: f32,
+    pub flap_r: f32,
+    pub brooch_rot: f32,
+    pub elbow_l: f32,
+    pub elbow_r: f32,
+    pub arm_upper_r_rot: f32,
+    pub bang_l: f32,
+    pub bang_c: f32,
+    pub bang_r: f32,
+    pub bang_l_tip: f32,
+    pub bang_c_tip: f32,
+    pub bang_r_tip: f32,
+    pub ahoge_rot: f32,
+    pub ahoge_tip: f32,
+    pub is_cat: bool,
+    pub is_surprised: bool,
+    pub blush_a: f32,
+    pub sweat_a: f32,
+    pub active_vol: f32,
+    pub jaw_val: f32,
+    pub mouth_open: f32,
+    pub mouth_round: f32,
+    pub tail_rot: f32,
+    pub tail_wave_a: f32,
+    pub tail_wave_w: f32,
+    pub base_scale: f32,
+    pub origin_x: f32,
+    pub origin_y: f32,
+    pub cam_focus_y: f32,
+    pub eye_dx: f32,
+    pub eye_dy: f32,
+    pub smile_w: f32,
+    pub star_a: f32,
+}
 
 impl PetEngine {
     /// On-demand GPU texture loader: ONLY uploads the active skin (~5 MB VRAM/RAM total)
     /// and rebuilds the 63 KB alpha silhouette hitmask for pixel-accurate click-through.
-    pub fn sync_gpu_sprites(&mut self, d2d: &ID2D1DeviceContext, force_rebuild_mask: bool) {
+    pub fn sync_gpu_sprites(
+        &mut self,
+        d2d: &ID2D1DeviceContext,
+        d3d_device: &ID3D11Device,
+        force_rebuild_mask: bool,
+    ) {
         let mut needed_ids: HashSet<String> = HashSet::new();
         let mut to_load: Vec<(LayerDef, PathBuf)> = Vec::new();
 
@@ -263,10 +358,12 @@ impl PetEngine {
                             &props,
                         )
                     } {
+                        let ssrv = create_bgra_srv(d3d_device, item.cw, item.ch, &shad_bgra).ok();
                         self.sprites.insert(
                             shad_id,
                             GpuSprite {
                                 bitmap: sbmp,
+                                srv: ssrv,
                                 bmp_w: item.cw as f32,
                                 bmp_h: item.ch as f32,
                                 crop_ox: item.crop_ox,
@@ -277,10 +374,12 @@ impl PetEngine {
                         );
                     }
                 }
+                let srv = create_bgra_srv(d3d_device, item.cw, item.ch, &item.bgra).ok();
                 self.sprites.insert(
                     item.layer.id,
                     GpuSprite {
                         bitmap,
+                        srv,
                         bmp_w: item.cw as f32,
                         bmp_h: item.ch as f32,
                         crop_ox: item.crop_ox,
@@ -293,13 +392,13 @@ impl PetEngine {
         }
     }
 
-    fn pro(&self, id: &str) -> Option<(&LayerDef, &GpuSprite)> {
+    pub(crate) fn pro(&self, id: &str) -> Option<(&LayerDef, &GpuSprite)> {
         let l = self.manifest.pro_sprites.get(id)?;
         let s = self.sprites.get(&l.id)?;
         Some((l, s))
     }
 
-    fn base_by_role(&self, role: &str) -> Option<(&LayerDef, &GpuSprite)> {
+    pub(crate) fn base_by_role(&self, role: &str) -> Option<(&LayerDef, &GpuSprite)> {
         let l = self.manifest.layers.iter().find(|l| l.role == role)?;
         let s = self.sprites.get(&l.id)?;
         Some((l, s))
@@ -352,15 +451,8 @@ impl PetEngine {
         }
     }
 
-    pub fn step_and_render_d2d(
-        &mut self,
-        d2d: &ID2D1DeviceContext,
-        pink_brush: &ID2D1SolidColorBrush,
-        blue_brush: &ID2D1SolidColorBrush,
-        win_w: f32,
-        win_h: f32,
-        dt_raw: f32,
-    ) {
+    /// Advance all springs, blink/ear timers, voice jaw & view transform once per frame.
+    pub(crate) fn step_physics(&mut self, win_w: f32, win_h: f32, dt_raw: f32) -> FramePose {
         let dt = dt_raw.clamp(0.001, 0.05);
         self.elapsed += dt;
         self.idle_sec += dt;
@@ -371,6 +463,9 @@ impl PetEngine {
         }
         if self.remote_speak_timer > 0.0 {
             self.remote_speak_timer = (self.remote_speak_timer - dt).max(0.0);
+        }
+        if self.wave_timer > 0.0 {
+            self.wave_timer = (self.wave_timer - dt).max(0.0);
         }
 
         let (cam_z, cam_fy) = match self.state.cam.as_str() {
@@ -443,11 +538,11 @@ impl PetEngine {
         let target_nx = (self.gaze_nx * idle_relax + idle_sway).clamp(-1.0, 1.0);
         let target_ny = (self.gaze_ny * idle_relax + breath * 0.035).clamp(-1.0, 1.0);
 
-        self.sp_head_x.target = target_nx * 0.92;
-        self.sp_head_y.target = target_ny * 0.88;
-        self.sp_head_z.target = (target_nx * 0.70 - target_nx * target_ny * 0.18 + (t * 0.6).sin() * 0.05).clamp(-1.1, 1.1);
-        self.sp_body_x.target = target_nx * 0.80;
-        self.sp_body_y.target = target_ny * 0.70;
+        self.sp_head_x.target = target_nx * 0.96;
+        self.sp_head_y.target = target_ny * 0.94;
+        self.sp_head_z.target = (target_nx * 0.72 - target_nx * target_ny * 0.18 + (t * 0.6).sin() * 0.05).clamp(-1.1, 1.1);
+        self.sp_body_x.target = target_nx * 0.82;
+        self.sp_body_y.target = target_ny * 0.74;
         self.sp_body_z.target = target_nx * 0.52 + idle_sway * 0.6;
         self.sp_eye_x.target = target_nx;
         self.sp_eye_y.target = target_ny;
@@ -510,36 +605,102 @@ impl PetEngine {
         let hi_y = self.sp_hi_y.step(dt).clamp(-7.0, 7.0);
         let lash_bounce = self.sp_lash_bounce.step(dt).clamp(-1.0, 1.5);
 
-        self.sp_hair_front.target = -hz * 0.052 - head_vx * 0.022 + breeze * 0.7;
-        self.sp_hair_side.target = -hz * 0.105 - head_vx * 0.036 + breeze * 1.2;
-        self.sp_hair_back.target = -hz * 0.145 - head_vx * 0.048 + breeze * 1.7;
+        // Organic multi-harmonic silk breeze + vertical buoyancy
+        let head_vy = self.sp_head_y.v;
+        let silk_breeze = (t * 1.15).sin() * 0.018 + (t * 2.15 + 0.7).sin() * 0.009 + (t * 3.4 + 1.9).sin() * 0.004;
+        self.sp_hair_front.target = -hz * 0.056 - head_vx * 0.028 + silk_breeze * 0.85;
+        self.sp_hair_side.target = -hz * 0.112 - head_vx * 0.044 + silk_breeze * 1.35 + (t * 1.65).sin() * 0.010;
+        self.sp_hair_side_r.target = -hz * 0.112 - head_vx * 0.044 + silk_breeze * 1.35 - (t * 1.55 + 1.1).sin() * 0.010;
+        self.sp_hair_back.target = -hz * 0.158 - head_vx * 0.058 + silk_breeze * 1.85 + (t * 1.25).sin() * 0.014;
+        self.sp_hair_back_r.target = -hz * 0.158 - head_vx * 0.058 + silk_breeze * 1.85 - (t * 1.18 + 0.95).sin() * 0.014;
+        self.sp_hair_float.target = (-head_vy * 14.0 + head_ay * 0.035 + breath * 3.2 + if petting { 5.5 } else { 0.0 }).clamp(-14.0, 18.0);
         self.sp_waist_bow.target = -hz * 0.065 + breath * 0.02;
         self.sp_skirt.target = -hz * 0.048 + breeze * 0.95;
         self.sp_arm_l.target = 0.024 * breath + hz * 0.022;
         self.sp_arm_r.target = -0.024 * breath + hz * 0.022;
 
         let hair_front_rot = self.sp_hair_front.step(dt);
+        self.sp_hair_front_tip.target = hair_front_rot * 1.45 - head_vx * 0.024;
+        let hair_front_tip = self.sp_hair_front_tip.step(dt);
+
         let hair_side_rot = self.sp_hair_side.step(dt);
+        let hair_side_rot_r = self.sp_hair_side_r.step(dt);
+        self.sp_hair_side_tip.target = hair_side_rot * 1.48 - head_vx * 0.034;
+        self.sp_hair_side_tip_r.target = hair_side_rot_r * 1.48 - head_vx * 0.034;
+        let hair_side_tip = self.sp_hair_side_tip.step(dt);
+        let hair_side_tip_r = self.sp_hair_side_tip_r.step(dt);
+
         let hair_back_rot = self.sp_hair_back.step(dt);
+        let hair_back_rot_r = self.sp_hair_back_r.step(dt);
+        self.sp_hair_back_tip.target = hair_back_rot * 1.55 - head_vx * 0.042;
+        self.sp_hair_back_tip_r.target = hair_back_rot_r * 1.55 - head_vx * 0.042;
+        let hair_back_tip = self.sp_hair_back_tip.step(dt);
+        let hair_back_tip_r = self.sp_hair_back_tip_r.step(dt);
+        self.sp_hair_back_end_l.target = hair_back_tip * 1.38 - head_vx * 0.028;
+        self.sp_hair_back_end_r.target = hair_back_tip_r * 1.38 - head_vx * 0.028;
+        let hair_back_end_l = self.sp_hair_back_end_l.step(dt);
+        let hair_back_end_r = self.sp_hair_back_end_r.step(dt);
+        let hair_float = self.sp_hair_float.step(dt).clamp(-16.0, 20.0);
+
         let waist_bow_rot = self.sp_waist_bow.step(dt);
         let skirt_rot = self.sp_skirt.step(dt);
         let arm_rot_l = self.sp_arm_l.step(dt);
         let arm_rot_r = self.sp_arm_r.step(dt);
+
+        // Pack B luxury cloth/jewelry pendulums & articulated waving arm
+        let body_drag = (-body_vx * 0.14).clamp(-0.24, 0.24);
+        let head_drag = (-head_vx * 0.10).clamp(-0.22, 0.22);
+        self.sp_ribbon_l.target = -bz * 0.095 + body_drag + breeze * 2.1 + (t * 1.45).sin() * 0.032;
+        self.sp_ribbon_r.target = -bz * 0.095 + body_drag + breeze * 2.1 - (t * 1.45 + 0.9).sin() * 0.032;
+        self.sp_chain_l.target = -bz * 0.13 + body_drag * 1.35 + head_drag * 0.4 + (t * 2.35).sin() * 0.042;
+        self.sp_chain_r.target = -bz * 0.13 + body_drag * 1.35 + head_drag * 0.4 - (t * 2.35 + 1.1).sin() * 0.042;
+        self.sp_flap_l.target = -bz * 0.065 + body_drag * 0.75 + breeze * 1.35 + breath * 0.014;
+        self.sp_flap_r.target = -bz * 0.065 + body_drag * 0.75 + breeze * 1.35 - breath * 0.014;
+        self.sp_brooch.target = -bz * 0.075 + body_drag * 0.55 + head_drag * 0.35 + (t * 2.1).sin() * 0.015;
+        self.sp_wave.target = if self.wave_timer > 0.0 { 1.0 } else { 0.0 };
+
+        let ribbon_l = self.sp_ribbon_l.step(dt).clamp(-0.34, 0.34);
+        let ribbon_r = self.sp_ribbon_r.step(dt).clamp(-0.34, 0.34);
+        let chain_l = self.sp_chain_l.step(dt).clamp(-0.42, 0.42);
+        let chain_r = self.sp_chain_r.step(dt).clamp(-0.42, 0.42);
+        let flap_l = self.sp_flap_l.step(dt).clamp(-0.22, 0.22);
+        let flap_r = self.sp_flap_r.step(dt).clamp(-0.22, 0.22);
+        let brooch_rot = self.sp_brooch.step(dt).clamp(-0.20, 0.20);
+        let wave_w = self.sp_wave.step(dt).clamp(0.0, 1.0);
+
+        self.sp_elbow_l.target = 0.032 * breath_delayed - bz * 0.035;
+        let wave_osc = (t * 7.6).sin() * 0.24;
+        self.sp_elbow_r.target = if wave_w > 0.02 {
+            (-1.18 + wave_osc) * wave_w + (-0.032 * breath_delayed - bz * 0.035) * (1.0 - wave_w)
+        } else {
+            -0.032 * breath_delayed - bz * 0.035
+        };
+        let elbow_l = self.sp_elbow_l.step(dt).clamp(-0.35, 0.35);
+        let elbow_r = self.sp_elbow_r.step(dt).clamp(-1.55, 0.35);
+        let arm_upper_r_rot = arm_rot_r - 0.40 * wave_w;
 
         let is_happy = self.state.mood == "happy";
         let is_cat = self.state.mood == "cat";
         let is_surprised = self.state.mood == "surprised";
         let is_neutral = self.state.mood == "neutral";
 
-        self.sp_bang_l.target = -hz * 0.020 - head_vx * 0.034 + breeze * 0.9 + (t * 1.9).sin() * 0.006;
-        self.sp_bang_c.target = -hz * 0.012 - head_vx * 0.022 + breeze * 0.6;
-        self.sp_bang_r.target = -hz * 0.020 - head_vx * 0.034 + breeze * 0.9 - (t * 1.9 + 0.8).sin() * 0.006;
-        self.sp_ahoge.target = -hz * 0.10 - head_vx * 0.075 + (t * 2.3).sin() * 0.035
-            + if petting { (t * 9.0).sin() * 0.12 } else { 0.0 };
-        let bang_l = self.sp_bang_l.step(dt).clamp(-0.12, 0.12);
-        let bang_c = self.sp_bang_c.step(dt).clamp(-0.10, 0.10);
-        let bang_r = self.sp_bang_r.step(dt).clamp(-0.12, 0.12);
+        self.sp_bang_l.target = -hz * 0.026 - head_vx * 0.046 + silk_breeze * 1.15 + (t * 1.85).sin() * 0.009;
+        self.sp_bang_c.target = -hz * 0.018 - head_vx * 0.032 + silk_breeze * 0.85 + (t * 2.15 + 0.5).sin() * 0.006;
+        self.sp_bang_r.target = -hz * 0.026 - head_vx * 0.046 + silk_breeze * 1.15 - (t * 1.78 + 0.95).sin() * 0.009;
+        self.sp_ahoge.target = -hz * 0.11 - head_vx * 0.085 + (t * 2.25).sin() * 0.042
+            + if petting { (t * 9.0).sin() * 0.14 } else { 0.0 };
+        let bang_l = self.sp_bang_l.step(dt).clamp(-0.15, 0.15);
+        let bang_c = self.sp_bang_c.step(dt).clamp(-0.13, 0.13);
+        let bang_r = self.sp_bang_r.step(dt).clamp(-0.15, 0.15);
+        self.sp_bang_l_tip.target = bang_l * 1.65 - head_vx * 0.032;
+        self.sp_bang_c_tip.target = bang_c * 1.60 - head_vx * 0.024;
+        self.sp_bang_r_tip.target = bang_r * 1.65 - head_vx * 0.032;
+        let bang_l_tip = self.sp_bang_l_tip.step(dt).clamp(-0.24, 0.24);
+        let bang_c_tip = self.sp_bang_c_tip.step(dt).clamp(-0.20, 0.20);
+        let bang_r_tip = self.sp_bang_r_tip.step(dt).clamp(-0.24, 0.24);
         let ahoge_rot = self.sp_ahoge.step(dt).clamp(-0.55, 0.55);
+        self.sp_ahoge_tip.target = ahoge_rot * 1.55 - head_vx * 0.055;
+        let ahoge_tip = self.sp_ahoge_tip.step(dt).clamp(-0.75, 0.75);
 
         self.sp_blush.target = if petting { 0.88 } else if is_happy { 0.44 } else if is_cat { 0.36 } else if is_surprised { 0.22 } else { 0.0 };
         let blush_a = self.sp_blush.step(dt).clamp(0.0, 1.0);
@@ -596,6 +757,172 @@ impl PetEngine {
             focus_y: cam_focus_y,
         };
 
+        let eye_dx = ex * 7.8;
+        let eye_dy = ey * 5.0;
+        let smile_w = smoothstep(0.30, 0.62, happy_squint);
+        let star_a = (if petting { 0.90 } else if is_happy { 0.55 } else if is_surprised { 0.45 } else { 0.0 })
+            * (1.0 - smile_w)
+            * (1.0 - self.blink_val)
+            * (0.72 + 0.28 * (t * 6.5).sin());
+
+        FramePose {
+            dt,
+            t,
+            breath,
+            breath_delayed,
+            hx,
+            hy,
+            hz,
+            bx,
+            by,
+            bz,
+            ex,
+            ey,
+            head_vx,
+            body_vx,
+            happy_squint,
+            ear_rot_l,
+            ear_rot_r,
+            ear_sq_l,
+            ear_sq_r,
+            ear_bend_l,
+            ear_bend_r,
+            jelly_sq,
+            j_wob_x,
+            j_wob_y,
+            hi_x,
+            hi_y,
+            lash_bounce,
+            hair_front_rot,
+            hair_front_tip,
+            hair_side_rot,
+            hair_side_rot_r,
+            hair_side_tip,
+            hair_side_tip_r,
+            hair_back_rot,
+            hair_back_rot_r,
+            hair_back_tip,
+            hair_back_tip_r,
+            hair_back_end_l,
+            hair_back_end_r,
+            hair_float,
+            waist_bow_rot,
+            skirt_rot,
+            arm_rot_l,
+            arm_rot_r,
+            ribbon_l,
+            ribbon_r,
+            chain_l,
+            chain_r,
+            flap_l,
+            flap_r,
+            brooch_rot,
+            elbow_l,
+            elbow_r,
+            arm_upper_r_rot,
+            bang_l,
+            bang_c,
+            bang_r,
+            bang_l_tip,
+            bang_c_tip,
+            bang_r_tip,
+            ahoge_rot,
+            ahoge_tip,
+            is_cat,
+            is_surprised,
+            blush_a,
+            sweat_a,
+            active_vol,
+            jaw_val,
+            mouth_open,
+            mouth_round,
+            tail_rot,
+            tail_wave_a,
+            tail_wave_w,
+            base_scale,
+            origin_x,
+            origin_y,
+            cam_focus_y,
+            eye_dx,
+            eye_dy,
+            smile_w,
+            star_a,
+        }
+    }
+
+    pub fn step_and_render_d2d(
+        &mut self,
+        d2d: &ID2D1DeviceContext,
+        pink_brush: &ID2D1SolidColorBrush,
+        blue_brush: &ID2D1SolidColorBrush,
+        win_w: f32,
+        win_h: f32,
+        dt_raw: f32,
+    ) {
+        let p = self.step_physics(win_w, win_h, dt_raw);
+        let FramePose {
+            dt,
+            t,
+            breath,
+            breath_delayed,
+            hx,
+            hy,
+            hz,
+            bx,
+            by,
+            bz,
+            ex,
+            ey,
+            head_vx,
+            body_vx,
+            happy_squint,
+            ear_rot_l,
+            ear_rot_r,
+            ear_sq_l,
+            ear_sq_r,
+            ear_bend_l,
+            ear_bend_r,
+            jelly_sq,
+            j_wob_x,
+            j_wob_y,
+            hi_x,
+            hi_y,
+            lash_bounce,
+            hair_front_rot,
+            hair_side_rot,
+            hair_back_rot,
+            waist_bow_rot,
+            skirt_rot,
+            arm_rot_l,
+            arm_rot_r,
+            bang_l,
+            bang_c,
+            bang_r,
+            ahoge_rot,
+            is_cat,
+            is_surprised,
+            blush_a,
+            sweat_a,
+            active_vol,
+            jaw_val,
+            mouth_open,
+            mouth_round,
+            tail_rot,
+            tail_wave_a,
+            tail_wave_w,
+            base_scale,
+            origin_x,
+            origin_y,
+            cam_focus_y,
+            eye_dx,
+            eye_dy,
+            smile_w,
+            star_a,
+            ..
+        } = p;
+        let w = self.manifest.canvas.width;
+        let h = self.manifest.canvas.height;
+
         let depth_z = 1.0 - by * 0.026 + breath * 0.007;
         let space_x = bx * 22.0 + hx * 6.0;
         let space_y = breath * -6.5 + by * 12.0;
@@ -630,8 +957,6 @@ impl PetEngine {
         let eye_shift_yl = face_arc_y + hx * 1.4;
         let eye_shift_yr = face_arc_y - hx * 1.4;
 
-        let eye_dx = ex * 7.8;
-        let eye_dy = ey * 5.0;
         let eye_rect_l = self.update_jelly_eye_gpu(d2d, "L", eye_dx, eye_dy, happy_squint, t, jelly_sq, j_wob_x, j_wob_y, hi_x, hi_y, lash_bounce);
         let eye_rect_r = self.update_jelly_eye_gpu(d2d, "R", eye_dx, eye_dy, happy_squint, t, jelly_sq, j_wob_x, j_wob_y, hi_x, hi_y, lash_bounce);
 
@@ -646,12 +971,6 @@ impl PetEngine {
         };
         let frame_l = eye_frame("eye_sclera_L", eye_shift_xl, eye_shift_yl, eye_sx_l);
         let frame_r = eye_frame("eye_sclera_R", eye_shift_xr, eye_shift_yr, eye_sx_r);
-
-        let smile_w = smoothstep(0.30, 0.62, happy_squint);
-        let star_a = (if petting { 0.90 } else if is_happy { 0.55 } else if is_surprised { 0.45 } else { 0.0 })
-            * (1.0 - smile_w)
-            * (1.0 - self.blink_val)
-            * (0.72 + 0.28 * (t * 6.5).sin());
 
         let head_layer = self.manifest.layers.iter().find(|l| l.role == "head_base");
         let head_front_m = head_layer.map(|l| layer_mat(head, l, 0.0, 0.0, 0.0, 1.0 - hx * hx * 0.025, 1.0 - hy * 0.015, 0.0));
@@ -751,6 +1070,21 @@ impl PetEngine {
                 continue;
             };
 
+            let has_g_arms = self.state.outfit == "starlight"
+                && self.pro("g_arm_upper_L").is_some()
+                && self.pro("g_arm_forearm_L").is_some()
+                && self.pro("g_arm_upper_R").is_some()
+                && self.pro("g_arm_forearm_R").is_some();
+            let has_c_arms = self.state.outfit != "starlight"
+                && self.pro("c_arm_upper_L").is_some()
+                && self.pro("c_arm_forearm_L").is_some()
+                && self.pro("c_arm_upper_R").is_some()
+                && self.pro("c_arm_forearm_R").is_some();
+            let has_seg_arms = has_g_arms || has_c_arms;
+            if has_seg_arms && (layer.id == "doll_arm_L" || layer.id == "doll_arm_R") {
+                continue;
+            }
+
             match r {
                 "head_base" => {
                     if let Some(m) = head_front_m {
@@ -769,8 +1103,50 @@ impl PetEngine {
                     pop_face(pushed);
                 }
                 "torso_front" => {
-                    let m = layer_mat(body, layer, bx * 6.5, by * 3.0, 0.0, 1.0 + breath * 0.004 - bx * bx * 0.035, 1.0 + breath * 0.008, 0.0);
-                    draw_sprite(d2d, sp, layer, m, layer.opacity);
+                    if layer.id == "g_corset_skirt"
+                        && self.pro("g_bodice_core").is_some()
+                        && self.pro("g_skirt_front_petti").is_some()
+                        && self.pro("g_skirt_flap_L").is_some()
+                        && self.pro("g_skirt_flap_R").is_some()
+                        && self.pro("g_chest_brooch").is_some()
+                    {
+                        let bsx = 1.0 + breath * 0.004 - bx * bx * 0.035;
+                        let bsy = 1.0 + breath * 0.008;
+                        if let Some((pl, ps)) = self.pro("g_skirt_front_petti") {
+                            let flow = |v: f32| (7.5 * (t * 1.65 - v * 2.1).sin() - body_vx * 8.0) * v.powf(1.4);
+                            draw_warped(d2d, ps, pl, layer_mat(body, pl, bx * 6.5, by * 3.0, skirt_rot * 0.45, bsx, bsy, 0.0), pl.opacity, 8, true, pl.py, &flow);
+                        }
+                        if let Some((bl, bs)) = self.pro("g_bodice_core") {
+                            draw_sprite(d2d, bs, bl, layer_mat(body, bl, bx * 6.5, by * 3.0, 0.0, bsx, bsy, 0.0), bl.opacity);
+                        }
+                        if let Some((fl, fs)) = self.pro("g_skirt_flap_L") {
+                            let flow = |v: f32| (9.0 * (t * 1.8 - v * 2.2).sin() - body_vx * 10.0) * v.powf(1.45);
+                            draw_warped(d2d, fs, fl, layer_mat(body, fl, bx * 7.5, by * 3.2, p.flap_l, bsx, bsy, 0.0), fl.opacity, 8, true, fl.py, &flow);
+                        }
+                        if let Some((fr, fs)) = self.pro("g_skirt_flap_R") {
+                            let flow = |v: f32| (9.0 * (t * 1.8 - v * 2.2 + 0.9).sin() - body_vx * 10.0) * v.powf(1.45);
+                            draw_warped(d2d, fs, fr, layer_mat(body, fr, bx * 7.5, by * 3.2, p.flap_r, bsx, bsy, 0.0), fr.opacity, 8, true, fr.py, &flow);
+                        }
+                        if let Some((br, bs)) = self.pro("g_chest_brooch") {
+                            draw_sprite(d2d, bs, br, layer_mat(body, br, bx * 8.0, by * 3.2 + breath * -1.5, p.brooch_rot, bsx, bsy, 0.0), br.opacity);
+                        }
+                    } else if layer.id == "c_shorts" && self.pro("c_shorts_clean").is_some() {
+                        let bsx = 1.0 + breath * 0.004 - bx * bx * 0.035;
+                        let bsy = 1.0 + breath * 0.008;
+                        if let Some((sl, ss)) = self.pro("c_shorts_clean") {
+                            draw_sprite(d2d, ss, sl, layer_mat(body, sl, bx * 6.5, by * 3.0, 0.0, bsx, bsy, 0.0), sl.opacity);
+                        }
+                        if let Some((rl, rs)) = self.pro("c_waist_ribbon") {
+                            let flow = |v: f32| (8.0 * (t * 1.9 - v * 2.2).sin() - body_vx * 10.0) * v.powf(1.45);
+                            draw_warped(d2d, rs, rl, layer_mat(body, rl, bx * 7.5, by * 3.2, p.ribbon_l * 0.85, bsx, bsy, 0.0), rl.opacity, 8, true, rl.py, &flow);
+                        }
+                        if let Some((fl, fs)) = self.pro("c_shorts_fish") {
+                            draw_sprite(d2d, fs, fl, layer_mat(body, fl, bx * 7.5, by * 3.2, p.chain_r * 0.95, bsx, bsy, 0.0), fl.opacity);
+                        }
+                    } else {
+                        let m = layer_mat(body, layer, bx * 6.5, by * 3.0, 0.0, 1.0 + breath * 0.004 - bx * bx * 0.035, 1.0 + breath * 0.008, 0.0);
+                        draw_sprite(d2d, sp, layer, m, layer.opacity);
+                    }
                 }
                 "ear_L" | "ear_R" => {
                     let is_l = r == "ear_L";
@@ -788,40 +1164,179 @@ impl PetEngine {
                     let lag = (-body_vx * 24.0).clamp(-36.0, 36.0);
                     let wave = |v: f32| tail_wave_a * (t * tail_wave_w - v * 2.6).sin() * v.powf(1.5) + lag * v.powf(1.3);
                     draw_warped(d2d, sp, layer, layer_mat(body, layer, -bx * 24.0, -by * 10.0, tail_rot - bx * 0.06, 1.0, 1.0, 0.0), layer.opacity, 14, true, layer.py, &wave);
+                    if layer.id == "c_tail" {
+                        if let Some((cl, cs)) = self.pro("c_tail_charm") {
+                            let dx_t = wave(0.42);
+                            draw_sprite(d2d, cs, cl, layer_mat(body, cl, -bx * 24.0 + dx_t, -by * 10.0, tail_rot * 0.8 + p.chain_r * 1.15, 1.0, 1.0, 0.0), cl.opacity);
+                        }
+                    }
                 }
                 "skirt_back" => {
                     let lag = (-body_vx * 11.0).clamp(-22.0, 22.0);
                     let flow = |v: f32| (10.0 * (t * 1.25 - v * 2.0).sin() + lag) * v.powf(1.4);
                     let top = layer.y + sp.crop_oy;
                     draw_warped(d2d, sp, layer, layer_mat(body, layer, -bx * 26.0, -by * 10.0 + breath * 2.0, skirt_rot - bx * 0.025, 1.0 + breath * 0.006, 1.0 - breath * 0.004, 0.0), layer.opacity, 10, true, top, &flow);
+                    if layer.id == "g_train" {
+                        if let Some((wl, ws)) = self.pro("g_train_wing_L") {
+                            let wf = |v: f32| (14.0 * (t * 1.45 - v * 2.3 + 0.5).sin() + lag * 1.2) * v.powf(1.45);
+                            draw_warped(d2d, ws, wl, layer_mat(body, wl, -bx * 22.0, -by * 8.0 + breath * 1.5, skirt_rot * 0.8 + p.flap_l * 0.35, 1.0, 1.0, 0.0), wl.opacity, 10, true, wl.py, &wf);
+                        }
+                        if let Some((wr, ws)) = self.pro("g_train_wing_R") {
+                            let wf = |v: f32| (14.0 * (t * 1.45 - v * 2.3 + 1.4).sin() + lag * 1.2) * v.powf(1.45);
+                            draw_warped(d2d, ws, wr, layer_mat(body, wr, -bx * 22.0, -by * 8.0 + breath * 1.5, skirt_rot * 0.8 + p.flap_r * 0.35, 1.0, 1.0, 0.0), wr.opacity, 10, true, wr.py, &wf);
+                        }
+                    }
                 }
                 "back_hair_C" | "back_hair_L" | "back_hair_R" => {
-                    let (dxk, dyk, rot, sxx, syy, amp, ph) = match r {
-                        "back_hair_C" => (24.0, 16.0, hair_back_rot * 0.55, 1.0 + hx * hx * 0.03, 1.0 - hy * 0.025, 6.0, 0.0),
-                        "back_hair_L" => (26.0, 14.0, hair_back_rot + 0.015 * (t * 1.9).sin(), 1.0 + hx * 0.035, 1.0, 14.0, 0.4),
-                        _ => (26.0, 14.0, hair_back_rot - 0.015 * (t * 1.9 + 0.7).sin(), 1.0 - hx * 0.035, 1.0, 14.0, 1.1),
+                    let lag = (-head_vx * 14.0).clamp(-32.0, 32.0);
+                    let float_sy = 1.0 - p.hair_float * 0.0018;
+                    let float_sx = 1.0 + p.hair_float.max(0.0) * 0.0016;
+
+                    if layer.id == "g_back_center" {
+                        if let (Some((il, isp)), Some((tl, tsp))) = (self.pro("g_back_inner"), self.pro("g_back_tip_C")) {
+                            let rot_c = (hair_back_rot + p.hair_back_rot_r) * 0.24;
+                            let tip_c = (p.hair_back_tip + p.hair_back_tip_r) * 0.28;
+                            let end_c = (p.hair_back_end_l + p.hair_back_end_r) * 0.28;
+                            let ifn = |v: f32| (6.5 * (t * 1.25 - v * 2.2).sin() + lag * 0.65) * v.powf(1.45) + (tip_c - rot_c) * 105.0 * v.powf(2.2);
+                            draw_warped(d2d, isp, il, layer_mat(head, il, -hx * 24.0, -hy * 3.0 - p.hair_float * 0.22, rot_c * 0.7, 1.0 + hx * hx * 0.03, float_sy * (1.0 - hy * 0.025), 0.0), il.opacity, 14, true, il.py, &ifn);
+
+                            let tfn = |v: f32| (13.5 * (t * 1.48 - v * 2.8 + 0.55).sin() + 4.5 * (t * 2.8 - v * 4.3).sin() + lag * 1.05) * v.powf(1.4) + (tip_c - rot_c) * 165.0 * v.powf(2.1) + (end_c - tip_c) * 155.0 * v.powf(2.9);
+                            draw_warped(d2d, tsp, tl, layer_mat(head, tl, -hx * 24.0, -hy * 3.0 - p.hair_float * 0.42, rot_c * 1.05, float_sx * (1.0 + hx * hx * 0.03), float_sy * (1.0 - hy * 0.025), 0.0), tl.opacity, 16, true, tl.py, &tfn);
+                            continue;
+                        }
+                    }
+
+                    if r == "back_hair_L" || r == "back_hair_R" {
+                        let is_l = r == "back_hair_L";
+                        let is_g = layer.id.starts_with("g_");
+                        let (k_in, k_out) = match (is_g, is_l) {
+                            (true, true) => ("g_back_strand_L1", "g_back_strand_L2"),
+                            (true, false) => ("g_back_strand_R1", "g_back_strand_R2"),
+                            (false, true) => ("c_twintail_inner_L", "c_twintail_outer_L"),
+                            (false, false) => ("c_twintail_inner_R", "c_twintail_outer_R"),
+                        };
+                        if let (Some((il, isp)), Some((ol, osp))) = (self.pro(k_in), self.pro(k_out)) {
+                            let (rot, tip_r, end_r, ph, sxx) = if is_l {
+                                (hair_back_rot * 0.82, p.hair_back_tip, p.hair_back_end_l, 0.35, 1.0 + hx * 0.035)
+                            } else {
+                                (p.hair_back_rot_r * 0.82, p.hair_back_tip_r, p.hair_back_end_r, 1.25, 1.0 - hx * 0.035)
+                            };
+                            let i_whip = (tip_r - rot) * 150.0;
+                            let i_end = (end_r - tip_r) * 135.0;
+                            let ifn = |v: f32| (16.5 * (t * 1.38 - v * 2.6 + ph).sin() + 5.2 * (t * 2.65 - v * 4.2 + ph).sin() + lag * 0.95) * v.powf(1.42) + i_whip * v.powf(2.15) + i_end * v.powf(2.95);
+                            draw_warped(d2d, isp, il, layer_mat(head, il, -hx * 26.0, -hy * 3.0 - p.hair_float * 0.34, rot * 0.90, float_sx * sxx, float_sy, 0.0), il.opacity, 16, true, il.py, &ifn);
+
+                            let o_whip = (tip_r - rot) * 215.0;
+                            let o_end = (end_r - tip_r) * 205.0;
+                            let o_ph = ph + 1.15;
+                            let ofn = |v: f32| (24.5 * (t * 1.62 - v * 3.0 + o_ph).sin() + 8.5 * (t * 3.15 - v * 4.7 + o_ph).sin() + lag * 1.32) * v.powf(1.38) + o_whip * v.powf(2.10) + o_end * v.powf(2.85);
+                            draw_warped(d2d, osp, ol, layer_mat(head, ol, -hx * 26.0, -hy * 3.0 - p.hair_float * 0.52, rot * 1.12, float_sx * sxx, float_sy, 0.0), ol.opacity, 16, true, ol.py, &ofn);
+                            continue;
+                        }
+                    }
+
+                    let (dxk, dyk, rot, tip_r, end_r, sxx, syy, amp, ph) = match r {
+                        "back_hair_C" => (24.0, 3.0, (hair_back_rot + p.hair_back_rot_r) * 0.28, (p.hair_back_tip + p.hair_back_tip_r) * 0.30, (p.hair_back_end_l + p.hair_back_end_r) * 0.30, 1.0 + hx * hx * 0.03, 1.0 - hy * 0.025, 9.5, 0.0),
+                        "back_hair_L" => (26.0, 3.0, hair_back_rot * 0.85, p.hair_back_tip, p.hair_back_end_l, 1.0 + hx * 0.035, 1.0, 19.5, 0.4),
+                        _ => (26.0, 3.0, p.hair_back_rot_r * 0.85, p.hair_back_tip_r, p.hair_back_end_r, 1.0 - hx * 0.035, 1.0, 19.5, 1.25),
                     };
-                    let lag = (-head_vx * 12.0).clamp(-26.0, 26.0);
-                    let flow = |v: f32| (amp * (t * 1.6 - v * 2.4 + ph).sin() + lag) * v.powf(1.35);
-                    draw_warped(d2d, sp, layer, layer_mat(head, layer, -hx * dxk, -hy * dyk, rot, sxx, syy, 0.0), layer.opacity, 12, true, layer.py, &flow);
+                    let tip_whip = (tip_r - rot) * 165.0;
+                    let end_whip = (end_r - tip_r) * 155.0;
+                    let f_sy = syy * float_sy;
+                    let f_sx = sxx * float_sx;
+                    let flow = |v: f32| {
+                        let w1 = amp * (t * 1.42 - v * 2.7 + ph).sin();
+                        let w2 = (amp * 0.34) * (t * 2.75 - v * 4.4 + ph * 1.6).sin();
+                        (w1 + w2 + lag) * v.powf(1.42) + tip_whip * v.powf(2.15) + end_whip * v.powf(2.95)
+                    };
+                    draw_warped(d2d, sp, layer, layer_mat(head, layer, -hx * dxk, -hy * dyk - p.hair_float * 0.38, rot, f_sx, f_sy, 0.0), layer.opacity, 16, true, layer.py, &flow);
                 }
                 "leg_L" => draw_sprite(d2d, sp, layer, layer_mat(root.pre_translate(space_x * 0.35 + bx * 4.0, space_y * 0.15), layer, 0.0, 0.0, 0.0, 1.0 + bx * 0.02, 1.0, 0.0), layer.opacity),
                 "leg_R" => draw_sprite(d2d, sp, layer, layer_mat(root.pre_translate(space_x * 0.35 - bx * 4.0, space_y * 0.15), layer, 0.0, 0.0, 0.0, 1.0 - bx * 0.02, 1.0, 0.0), layer.opacity),
-                "neck_acc" => draw_sprite(d2d, sp, layer, layer_mat(body, layer, bx * 6.0 + hx * 2.0, by * 3.0 + hy * 1.5, hz * 0.02, 1.0 - bx * bx * 0.035, 1.0 + breath * 0.008, 0.0), layer.opacity),
+                "neck_acc" => {
+                    let (bk, gk) = if layer.id == "g_choker" { ("g_choker_band", "g_choker_gem") } else { ("c_choker_band", "c_choker_charm") };
+                    if let (Some((bl, bs)), Some((gl, gs))) = (self.pro(bk), self.pro(gk)) {
+                        draw_sprite(d2d, bs, bl, layer_mat(body, bl, bx * 6.0 + hx * 2.0, by * 3.0 + hy * 1.5, hz * 0.02, 1.0 - bx * bx * 0.035, 1.0 + breath * 0.008, 0.0), bl.opacity);
+                        draw_sprite(d2d, gs, gl, layer_mat(body, gl, bx * 6.5 + hx * 2.2, by * 3.0 + hy * 1.5, hz * 0.02 + p.brooch_rot * 1.45, 1.0, 1.0, 0.0), gl.opacity);
+                    } else {
+                        draw_sprite(d2d, sp, layer, layer_mat(body, layer, bx * 6.0 + hx * 2.0, by * 3.0 + hy * 1.5, hz * 0.02, 1.0 - bx * bx * 0.035, 1.0 + breath * 0.008, 0.0), layer.opacity);
+                    }
+                }
                 "torso_base" | "torso_back" => {
                     draw_sprite(d2d, sp, layer, layer_mat(body, layer, bx * 6.0, by * 3.0, 0.0, 1.0 + breath * 0.004 - bx * bx * 0.035, 1.0 + breath * 0.008, 0.0), layer.opacity)
                 }
                 "arm_L" => {
                     let sc = (1.0 + bx * 0.05).clamp(0.90, 1.06);
                     let dx = if bx > 0.0 { bx * 16.0 } else { bx * 13.0 };
-                    draw_sprite(d2d, sp, layer, layer_mat(body, layer, dx, by * 6.0 + breath * -2.0, arm_rot_l + bx * 0.05, sc, 1.0, 0.0), layer.opacity);
+                    let (uk, fk) = if has_g_arms { ("g_arm_upper_L", "g_arm_forearm_L") } else { ("c_arm_upper_L", "c_arm_forearm_L") };
+                    if has_seg_arms {
+                        if let (Some((ul, us)), Some((fl, fs))) = (self.pro(uk), self.pro(fk)) {
+                            let sh_rot = arm_rot_l + bx * 0.05;
+                            let (s, c) = sh_rot.sin_cos();
+                            let rx = (fl.px - ul.px) * sc;
+                            let ry = fl.py - ul.py;
+                            let el_dx = dx + (ul.px + rx * c - ry * s - fl.px);
+                            let el_dy = by * 6.0 + breath * -2.0 + (ul.py + rx * s + ry * c - fl.py);
+                            draw_sprite(d2d, us, ul, layer_mat(body, ul, dx, by * 6.0 + breath * -2.0, sh_rot, sc, 1.0, 0.0), ul.opacity);
+                            draw_sprite(d2d, fs, fl, layer_mat(body, fl, el_dx, el_dy, sh_rot + p.elbow_l, sc, 1.0, 0.0), fl.opacity);
+                        }
+                    } else {
+                        draw_sprite(d2d, sp, layer, layer_mat(body, layer, dx, by * 6.0 + breath * -2.0, arm_rot_l + bx * 0.05, sc, 1.0, 0.0), layer.opacity);
+                    }
                 }
                 "arm_R" => {
                     let sc = (1.0 - bx * 0.05).clamp(0.90, 1.06);
                     let dx = if bx < 0.0 { bx * 16.0 } else { bx * 13.0 };
-                    draw_sprite(d2d, sp, layer, layer_mat(body, layer, dx, by * 6.0 + breath * -2.0, arm_rot_r + bx * 0.05, sc, 1.0, 0.0), layer.opacity);
+                    let (uk, fk) = if has_g_arms { ("g_arm_upper_R", "g_arm_forearm_R") } else { ("c_arm_upper_R", "c_arm_forearm_R") };
+                    if has_seg_arms {
+                        if let (Some((ul, us)), Some((fl, fs))) = (self.pro(uk), self.pro(fk)) {
+                            let sh_rot = p.arm_upper_r_rot + bx * 0.05;
+                            let (s, c) = sh_rot.sin_cos();
+                            let rx = (fl.px - ul.px) * sc;
+                            let ry = fl.py - ul.py;
+                            let el_dx = dx + (ul.px + rx * c - ry * s - fl.px);
+                            let el_dy = by * 6.0 + breath * -2.0 + (ul.py + rx * s + ry * c - fl.py);
+                            draw_sprite(d2d, us, ul, layer_mat(body, ul, dx, by * 6.0 + breath * -2.0, sh_rot, sc, 1.0, 0.0), ul.opacity);
+                            draw_sprite(d2d, fs, fl, layer_mat(body, fl, el_dx, el_dy, sh_rot + p.elbow_r, sc, 1.0, 0.0), fl.opacity);
+                        }
+                    } else {
+                        draw_sprite(d2d, sp, layer, layer_mat(body, layer, dx, by * 6.0 + breath * -2.0, arm_rot_r + bx * 0.05, sc, 1.0, 0.0), layer.opacity);
+                    }
                 }
-                "waist_bow" => draw_sprite(d2d, sp, layer, layer_mat(body, layer, bx * 20.0, by * 7.0 + breath * -2.5, waist_bow_rot, 1.0 + breath * 0.012 - bx.abs() * 0.06, 1.0 + breath * 0.012, 0.0), layer.opacity),
+                "waist_bow" => {
+                    if layer.id == "g_waist_bow"
+                        && self.pro("g_waist_bow_core").is_some()
+                        && self.pro("g_waist_ribbon_L").is_some()
+                        && self.pro("g_waist_ribbon_R").is_some()
+                        && self.pro("g_waist_chain_L").is_some()
+                        && self.pro("g_waist_chain_R").is_some()
+                    {
+                        let bsx = 1.0 + breath * 0.012 - bx.abs() * 0.06;
+                        let bsy = 1.0 + breath * 0.012;
+                        let lag = (-body_vx * 14.0).clamp(-26.0, 26.0);
+                        if let Some((rl, rs)) = self.pro("g_waist_ribbon_L") {
+                            let wf = |v: f32| (13.0 * (t * 1.75 - v * 2.4).sin() + lag) * v.powf(1.45);
+                            draw_warped(d2d, rs, rl, layer_mat(body, rl, bx * 18.0, by * 7.0 + breath * -2.0, waist_bow_rot * 0.5 + p.ribbon_l, bsx, bsy, 0.0), rl.opacity, 10, true, rl.py, &wf);
+                        }
+                        if let Some((rr, rs)) = self.pro("g_waist_ribbon_R") {
+                            let wf = |v: f32| (13.0 * (t * 1.75 - v * 2.4 + 1.0).sin() + lag) * v.powf(1.45);
+                            draw_warped(d2d, rs, rr, layer_mat(body, rr, bx * 18.0, by * 7.0 + breath * -2.0, waist_bow_rot * 0.5 + p.ribbon_r, bsx, bsy, 0.0), rr.opacity, 10, true, rr.py, &wf);
+                        }
+                        if let Some((cl, cs)) = self.pro("g_waist_chain_L") {
+                            let wf = |v: f32| (9.0 * (t * 2.4 - v * 2.2).sin() + lag * 0.9) * v.powf(1.4);
+                            draw_warped(d2d, cs, cl, layer_mat(body, cl, bx * 19.0, by * 7.0 + breath * -2.0, p.chain_l, bsx, bsy, 0.0), cl.opacity, 8, true, cl.py, &wf);
+                        }
+                        if let Some((cr, cs)) = self.pro("g_waist_chain_R") {
+                            let wf = |v: f32| (9.0 * (t * 2.4 - v * 2.2 + 1.1).sin() + lag * 0.9) * v.powf(1.4);
+                            draw_warped(d2d, cs, cr, layer_mat(body, cr, bx * 19.0, by * 7.0 + breath * -2.0, p.chain_r, bsx, bsy, 0.0), cr.opacity, 8, true, cr.py, &wf);
+                        }
+                        if let Some((bc, bs)) = self.pro("g_waist_bow_core") {
+                            draw_sprite(d2d, bs, bc, layer_mat(body, bc, bx * 20.0, by * 7.0 + breath * -2.5, waist_bow_rot * 0.65, bsx, bsy, 0.0), bc.opacity);
+                        }
+                    } else {
+                        draw_sprite(d2d, sp, layer, layer_mat(body, layer, bx * 20.0, by * 7.0 + breath * -2.5, waist_bow_rot, 1.0 + breath * 0.012 - bx.abs() * 0.06, 1.0 + breath * 0.012, 0.0), layer.opacity);
+                    }
+                }
                 m if m.starts_with("mouth_") => {
                     let sy = if active_vol > 0.06 { 0.72 + jaw_val * 0.58 } else { 1.0 + breath * 0.02 };
                     let sx = (if active_vol > 0.06 { 0.94 + jaw_val * 0.12 } else { 1.0 }) * (1.0 - hx.abs() * 0.08);
@@ -829,13 +1344,39 @@ impl PetEngine {
                     draw_sprite(d2d, sp, layer, layer_mat(head, layer, hx * 15.0, hy * 10.5 + hx * hx * 2.0, 0.0, sx, sy, 0.0), layer.opacity);
                     pop_face(pushed);
                 }
-                "side_hair_L" => draw_sprite(d2d, sp, layer, layer_mat(head, layer, hx * 11.0, hy * 6.0, hair_side_rot + 0.012 * (t * 2.2).sin(), 1.0 + hx * 0.04, 1.0, 0.0), layer.opacity),
-                "side_hair_R" => draw_sprite(d2d, sp, layer, layer_mat(head, layer, hx * 11.0, hy * 6.0, hair_side_rot - 0.012 * (t * 2.2 + 0.8).sin(), 1.0 - hx * 0.04, 1.0, 0.0), layer.opacity),
+                "side_hair_L" | "side_hair_R" => {
+                    let is_l = r == "side_hair_L";
+                    let ph = if is_l { 0.0 } else { 0.95 };
+                    let s_rot = if is_l { hair_side_rot } else { p.hair_side_rot_r };
+                    let s_tip = if is_l { p.hair_side_tip } else { p.hair_side_tip_r };
+                    let lag = (-head_vx * 9.0).clamp(-22.0, 22.0);
+                    let whip = (s_tip - s_rot) * 120.0;
+                    let sx = if is_l { 1.0 + hx * 0.04 } else { 1.0 - hx * 0.04 };
+                    let sy = 1.0 - p.hair_float * 0.0014;
+                    let flow = |v: f32| {
+                        let w1 = 8.5 * (t * 1.75 - v * 2.3 + ph).sin();
+                        let w2 = 3.2 * (t * 3.1 - v * 3.8 + ph * 1.7).sin();
+                        (w1 + w2 + lag) * v.powf(1.55) + whip * v.powf(2.25)
+                    };
+                    draw_warped(d2d, sp, layer, layer_mat(head, layer, hx * 11.0, hy * 6.0 - p.hair_float * 0.25, s_rot * 0.85, sx, sy, 0.0), layer.opacity, 12, true, layer.py, &flow);
+                    let sub_k = match (layer.id.starts_with("g_"), is_l) {
+                        (true, true) => "g_side_curl_L",
+                        (true, false) => "g_side_curl_R",
+                        (false, true) => "c_side_sub_L",
+                        (false, false) => "c_side_sub_R",
+                    };
+                    if let Some((sl, ssp)) = self.pro(sub_k) {
+                        let sp_ph = ph + 0.85;
+                        let swhip = (s_tip - s_rot) * 165.0;
+                        let sfn = |v: f32| (12.5 * (t * 2.05 - v * 2.6 + sp_ph).sin() + 4.4 * (t * 3.55 - v * 4.2 + sp_ph).sin() + lag * 1.25) * v.powf(1.48) + swhip * v.powf(2.18);
+                        draw_warped(d2d, ssp, sl, layer_mat(head, sl, hx * 11.5, hy * 6.2 - p.hair_float * 0.34, s_rot * 1.05, sx, sy, 0.0), sl.opacity, 12, true, sl.py, &sfn);
+                    }
+                }
                 "front_bangs" => {
                     let base_dx = hx * 15.0;
-                    let base_dy = hy * 9.0;
+                    let base_dy = hy * 9.0 - p.hair_float * 0.16;
                     let bsx = 1.0 - hx.abs() * 0.045;
-                    let bsy = 1.0 + hy * 0.025;
+                    let bsy = 1.0 + hy * 0.025 - p.hair_float * 0.0010;
                     let key_for = |suffix: &str| {
                         if pro_prefix.is_empty() {
                             suffix.to_string()
@@ -848,15 +1389,38 @@ impl PetEngine {
                         self.pro(&key_for("bang_C")),
                         self.pro(&key_for("bang_R")),
                     );
+                    let lag = (-head_vx * 6.5).clamp(-16.0, 16.0);
                     if let (Some((ll, ls)), Some((cl, cs)), Some((rl, rs))) = locks {
-                        draw_sprite(d2d, ls, ll, layer_mat(head, ll, base_dx - hx * 1.5, base_dy, hair_front_rot * 1.05 + bang_l * 0.7, bsx * (1.0 + hx * 0.03), bsy, 0.0), ll.opacity);
-                        draw_sprite(d2d, rs, rl, layer_mat(head, rl, base_dx - hx * 1.5, base_dy, hair_front_rot * 1.05 + bang_r * 0.7, bsx * (1.0 - hx * 0.03), bsy, 0.0), rl.opacity);
-                        draw_sprite(d2d, cs, cl, layer_mat(head, cl, base_dx + hx * 2.5, base_dy, hair_front_rot * 0.85 + bang_c * 0.7, bsx, bsy, 0.0), cl.opacity);
+                        let whip_l = (p.bang_l_tip - bang_l) * 95.0;
+                        let flow_l = |v: f32| (5.2 * (t * 1.9 - v * 2.4).sin() + 2.0 * (t * 3.4 - v * 3.8).sin() + lag) * v.powf(1.7) + whip_l * v.powf(2.35);
+                        draw_warped(d2d, ls, ll, layer_mat(head, ll, base_dx - hx * 1.5, base_dy, hair_front_rot * 0.72 + bang_l * 0.55, bsx * (1.0 + hx * 0.03), bsy, 0.0), ll.opacity, 10, true, ll.py, &flow_l);
+
+                        let whip_r = (p.bang_r_tip - bang_r) * 95.0;
+                        let flow_r = |v: f32| (5.2 * (t * 1.85 - v * 2.4 + 1.05).sin() + 2.0 * (t * 3.3 - v * 3.8 + 0.9).sin() + lag) * v.powf(1.7) + whip_r * v.powf(2.35);
+                        draw_warped(d2d, rs, rl, layer_mat(head, rl, base_dx - hx * 1.5, base_dy, hair_front_rot * 0.72 + bang_r * 0.55, bsx * (1.0 - hx * 0.03), bsy, 0.0), rl.opacity, 10, true, rl.py, &flow_r);
+
+                        let whip_c = (p.bang_c_tip - bang_c) * 85.0;
+                        let flow_c = |v: f32| (4.4 * (t * 2.05 - v * 2.3 + 0.45).sin() + 1.6 * (t * 3.6 - v * 3.6 + 0.4).sin() + lag * 0.8) * v.powf(1.75) + whip_c * v.powf(2.4);
+                        draw_warped(d2d, cs, cl, layer_mat(head, cl, base_dx + hx * 2.5, base_dy, hair_front_rot * 0.62 + bang_c * 0.55, bsx, bsy, 0.0), cl.opacity, 10, true, cl.py, &flow_c);
                     } else {
-                        draw_sprite(d2d, sp, layer, layer_mat(head, layer, base_dx, base_dy, hair_front_rot, bsx, bsy, 0.0), layer.opacity);
+                        let whip_f = (p.hair_front_tip - hair_front_rot) * 90.0;
+                        let flow_f = |v: f32| (5.0 * (t * 1.9 - v * 2.4).sin() + lag) * v.powf(1.7) + whip_f * v.powf(2.35);
+                        draw_warped(d2d, sp, layer, layer_mat(head, layer, base_dx, base_dy, hair_front_rot * 0.75, bsx, bsy, 0.0), layer.opacity, 10, true, layer.py, &flow_f);
+                    }
+                    for (side_k, b_rot, b_tip, w_ph, wsx) in [
+                        (key_for("wisp_L"), bang_l, p.bang_l_tip, 0.25f32, bsx * (1.0 + hx * 0.03)),
+                        (key_for("wisp_R"), bang_r, p.bang_r_tip, 1.35f32, bsx * (1.0 - hx * 0.03)),
+                    ] {
+                        if let Some((wl, wsp)) = self.pro(&side_k) {
+                            let wwhip = (b_tip - b_rot) * 145.0;
+                            let wfn = |v: f32| (7.5 * (t * 2.55 - v * 2.8 + w_ph).sin() + 3.0 * (t * 4.2 - v * 4.4 + w_ph).sin() + lag * 1.2) * v.powf(1.55) + wwhip * v.powf(2.25);
+                            draw_warped(d2d, wsp, wl, layer_mat(head, wl, base_dx, base_dy - p.hair_float * 0.05, hair_front_rot * 0.85 + b_rot * 0.8, wsx, bsy, 0.0), wl.opacity, 10, true, wl.py, &wfn);
+                        }
                     }
                     if let Some((al, asp)) = self.pro(&key_for("ahoge")) {
-                        draw_sprite(d2d, asp, al, layer_mat(head, al, hx * 14.0, hy * 10.0, ahoge_rot, 1.0, 1.0 + ahoge_rot.abs() * 0.05, 0.0), al.opacity);
+                        let a_whip = (p.ahoge_tip - ahoge_rot) * 62.0;
+                        let flow_a = |v: f32| (6.0 * (t * 2.5 - v * 2.1).sin() + a_whip) * v.powf(1.75);
+                        draw_warped(d2d, asp, al, layer_mat(head, al, hx * 14.0, hy * 10.0, ahoge_rot * 0.72, 1.0, 1.0 + ahoge_rot.abs() * 0.05, 0.0), al.opacity, 8, false, al.py, &flow_a);
                     }
                 }
                 "eyebrow_L" | "eyebrow_R" => {
@@ -866,8 +1430,28 @@ impl PetEngine {
                 }
                 "head_crown" => draw_sprite(d2d, sp, layer, layer_mat(head, layer, hx * 13.0, hy * 11.0, hair_front_rot * 0.45, 1.0 - hx.abs() * 0.05, 1.0 + hy * 0.04, 0.0), layer.opacity),
                 "head_front_acc" => draw_sprite(d2d, sp, layer, layer_mat(head, layer, hx * 16.0, hy * 9.0, hair_front_rot * 0.85, 1.0 - hx.abs() * 0.05, 1.0, 0.0), layer.opacity),
-                "hair_acc_L" | "hair_orn_L" => draw_sprite(d2d, sp, layer, layer_mat(head, layer, hx * 11.0, hy * 6.0, hair_side_rot * 1.15, 1.0 + hx * 0.045, 1.0, 0.0), layer.opacity),
-                "hair_acc_R" | "hair_orn_R" => draw_sprite(d2d, sp, layer, layer_mat(head, layer, hx * 11.0, hy * 6.0, hair_side_rot * 1.15, 1.0 - hx * 0.045, 1.0, 0.0), layer.opacity),
+                "hair_acc_L" | "hair_orn_L" => {
+                    if layer.id == "g_orn_L" {
+                        if let (Some((tl, ts)), Some((ol, os))) = (self.pro("g_tassel_L"), self.pro("g_orn_top_L")) {
+                            let wf = |v: f32| (7.0 * (t * 2.5 - v * 2.2).sin() - head_vx * 8.0) * v.powf(1.4);
+                            draw_warped(d2d, ts, tl, layer_mat(head, tl, hx * 11.0, hy * 6.0, hair_side_rot * 0.9 + p.chain_l * 1.05, 1.0 + hx * 0.045, 1.0, 0.0), tl.opacity, 8, true, tl.py, &wf);
+                            draw_sprite(d2d, os, ol, layer_mat(head, ol, hx * 11.0, hy * 6.0, hair_side_rot * 1.15, 1.0 + hx * 0.045, 1.0, 0.0), ol.opacity);
+                            continue;
+                        }
+                    }
+                    draw_sprite(d2d, sp, layer, layer_mat(head, layer, hx * 11.0, hy * 6.0, hair_side_rot * 1.15, 1.0 + hx * 0.045, 1.0, 0.0), layer.opacity);
+                }
+                "hair_acc_R" | "hair_orn_R" => {
+                    if layer.id == "g_orn_R" {
+                        if let (Some((tl, ts)), Some((ol, os))) = (self.pro("g_tassel_R"), self.pro("g_orn_top_R")) {
+                            let wf = |v: f32| (7.0 * (t * 2.5 - v * 2.2 + 0.9).sin() - head_vx * 8.0) * v.powf(1.4);
+                            draw_warped(d2d, ts, tl, layer_mat(head, tl, hx * 11.0, hy * 6.0, hair_side_rot * 0.9 + p.chain_r * 1.05, 1.0 - hx * 0.045, 1.0, 0.0), tl.opacity, 8, true, tl.py, &wf);
+                            draw_sprite(d2d, os, ol, layer_mat(head, ol, hx * 11.0, hy * 6.0, hair_side_rot * 1.15, 1.0 - hx * 0.045, 1.0, 0.0), ol.opacity);
+                            continue;
+                        }
+                    }
+                    draw_sprite(d2d, sp, layer, layer_mat(head, layer, hx * 11.0, hy * 6.0, hair_side_rot * 1.15, 1.0 - hx * 0.045, 1.0, 0.0), layer.opacity);
+                }
                 _ => draw_sprite(d2d, sp, layer, layer_mat(body, layer, bx * 5.0, by * 3.0, 0.0, 1.0, 1.0, 0.0), layer.opacity),
             }
         }
@@ -879,7 +1463,18 @@ impl PetEngine {
             }
         }
         drop(face_mask);
+        self.render_particles_d2d(d2d, pink_brush, blue_brush, dt, base_scale);
+    }
 
+    /// Render animated sparkle particles in Direct2D (used identically in both 2D and 3D overlay passes).
+    pub fn render_particles_d2d(
+        &mut self,
+        d2d: &ID2D1DeviceContext,
+        pink_brush: &ID2D1SolidColorBrush,
+        blue_brush: &ID2D1SolidColorBrush,
+        dt: f32,
+        base_scale: f32,
+    ) {
         let id_mat = Mat2D::identity().to_d2d();
         unsafe { d2d.SetTransform(&id_mat); }
         let mut i = self.particles.len();
@@ -920,10 +1515,10 @@ impl PetEngine {
         }
     }
 
+    /// Synthesize the clipped jelly-eye BGRA premultiplied pixels into `eye_buf_l/r`.
     #[allow(clippy::too_many_arguments)]
-    fn update_jelly_eye_gpu(
+    pub(crate) fn compute_jelly_eye_pixels(
         &mut self,
-        d2d: &ID2D1DeviceContext,
         side: &str,
         eye_dx: f32,
         eye_dy: f32,
@@ -935,7 +1530,7 @@ impl PetEngine {
         hi_x: f32,
         hi_y: f32,
         lash_bounce: f32,
-    ) -> Option<D2D_RECT_F> {
+    ) -> Option<(D2D_RECT_F, u32, u32)> {
         let sclera_role = if side == "L" { "eye_sclera_L" } else { "eye_sclera_R" };
         let iris_role = if side == "L" { "eye_iris_L" } else { "eye_iris_R" };
         let sclera = self.manifest.layers.iter().find(|l| l.role == sclera_role)?;
@@ -1088,9 +1683,46 @@ impl PetEngine {
             }
         }
 
-        let slot = if side == "L" { &mut self.eye_bmp_l } else { &mut self.eye_bmp_r };
-        let pitch = (bw * 4) as u32;
-        if slot.as_ref().map(|(_, w, h)| (*w, *h)) != Some((bw as u32, bh as u32)) {
+        let left = sclera.x - pad_world_x;
+        let top = sclera.y - pad_world_y;
+        Some((
+            D2D_RECT_F {
+                left,
+                top,
+                right: left + bw as f32 / sx_ratio,
+                bottom: top + bh as f32 / sy_ratio,
+            },
+            bw as u32,
+            bh as u32,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn update_jelly_eye_gpu(
+        &mut self,
+        d2d: &ID2D1DeviceContext,
+        side: &str,
+        eye_dx: f32,
+        eye_dy: f32,
+        happy_squint: f32,
+        t: f32,
+        jelly_sq: f32,
+        j_wob_x: f32,
+        j_wob_y: f32,
+        hi_x: f32,
+        hi_y: f32,
+        lash_bounce: f32,
+    ) -> Option<D2D_RECT_F> {
+        let (rect, bw, bh) = self.compute_jelly_eye_pixels(
+            side, eye_dx, eye_dy, happy_squint, t, jelly_sq, j_wob_x, j_wob_y, hi_x, hi_y, lash_bounce,
+        )?;
+        let (buf, slot) = if side == "L" {
+            (&self.eye_buf_l, &mut self.eye_bmp_l)
+        } else {
+            (&self.eye_buf_r, &mut self.eye_bmp_r)
+        };
+        let pitch = bw * 4;
+        if slot.as_ref().map(|(_, w, h)| (*w, *h)) != Some((bw, bh)) {
             let props = D2D1_BITMAP_PROPERTIES1 {
                 pixelFormat: D2D1_PIXEL_FORMAT {
                     format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -1103,26 +1735,18 @@ impl PetEngine {
             };
             let bmp = unsafe {
                 d2d.CreateBitmap(
-                    D2D_SIZE_U { width: bw as u32, height: bh as u32 },
+                    D2D_SIZE_U { width: bw, height: bh },
                     Some(buf.as_ptr() as _),
                     pitch,
                     &props,
                 )
             }
             .ok()?;
-            *slot = Some((bmp, bw as u32, bh as u32));
+            *slot = Some((bmp, bw, bh));
         } else if let Some((bmp, _, _)) = slot.as_ref() {
             let _ = unsafe { bmp.CopyFromMemory(None, buf.as_ptr() as _, pitch) };
         }
-
-        let left = sclera.x - pad_world_x;
-        let top = sclera.y - pad_world_y;
-        Some(D2D_RECT_F {
-            left,
-            top,
-            right: left + bw as f32 / sx_ratio,
-            bottom: top + bh as f32 / sy_ratio,
-        })
+        Some(rect)
     }
 }
 

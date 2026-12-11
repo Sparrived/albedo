@@ -1,5 +1,8 @@
 #[cfg(target_os = "windows")]
 mod d2d_render;
+#[cfg(target_os = "windows")]
+mod mesh_render;
+pub mod rig_3d;
 
 use crate::manifest::{CharacterManifest, LayerDef};
 use crate::math::{Spring, ViewTransform};
@@ -9,6 +12,8 @@ use std::path::{Path, PathBuf};
 
 #[cfg(target_os = "windows")]
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
+#[cfg(target_os = "windows")]
+use windows::Win32::Graphics::Direct3D11::{ID3D11ShaderResourceView, ID3D11Texture2D};
 
 pub(crate) const GPU_SPRITE_SCALE: f32 = 0.50;
 pub(crate) const HITMASK_DIV: usize = 8;
@@ -16,6 +21,7 @@ pub(crate) const HITMASK_DIV: usize = 8;
 #[cfg(target_os = "windows")]
 pub(crate) struct GpuSprite {
     pub bitmap: ID2D1Bitmap1,
+    pub srv: Option<ID3D11ShaderResourceView>,
     pub bmp_w: f32,
     pub bmp_h: f32,
     pub crop_ox: f32,
@@ -168,6 +174,10 @@ pub struct PetEngine {
     pub(crate) eye_bmp_l: Option<(ID2D1Bitmap1, u32, u32)>,
     #[cfg(target_os = "windows")]
     pub(crate) eye_bmp_r: Option<(ID2D1Bitmap1, u32, u32)>,
+    #[cfg(target_os = "windows")]
+    pub(crate) eye_tex_l: Option<(ID3D11Texture2D, ID3D11ShaderResourceView, u32, u32)>,
+    #[cfg(target_os = "windows")]
+    pub(crate) eye_tex_r: Option<(ID3D11Texture2D, ID3D11ShaderResourceView, u32, u32)>,
     pub(crate) eye_buf_l: Vec<u8>,
     pub(crate) eye_buf_r: Vec<u8>,
 
@@ -200,16 +210,41 @@ pub struct PetEngine {
     pub(crate) sp_ear_bend_r: Spring,
 
     pub(crate) sp_hair_front: Spring,
+    pub(crate) sp_hair_front_tip: Spring,
     pub(crate) sp_hair_side: Spring,
+    pub(crate) sp_hair_side_r: Spring,
+    pub(crate) sp_hair_side_tip: Spring,
+    pub(crate) sp_hair_side_tip_r: Spring,
     pub(crate) sp_hair_back: Spring,
+    pub(crate) sp_hair_back_r: Spring,
+    pub(crate) sp_hair_back_tip: Spring,
+    pub(crate) sp_hair_back_tip_r: Spring,
+    pub(crate) sp_hair_back_end_l: Spring,
+    pub(crate) sp_hair_back_end_r: Spring,
+    pub(crate) sp_hair_float: Spring,
     pub(crate) sp_bang_l: Spring,
     pub(crate) sp_bang_c: Spring,
     pub(crate) sp_bang_r: Spring,
+    pub(crate) sp_bang_l_tip: Spring,
+    pub(crate) sp_bang_c_tip: Spring,
+    pub(crate) sp_bang_r_tip: Spring,
     pub(crate) sp_ahoge: Spring,
+    pub(crate) sp_ahoge_tip: Spring,
     pub(crate) sp_waist_bow: Spring,
     pub(crate) sp_skirt: Spring,
     pub(crate) sp_arm_l: Spring,
     pub(crate) sp_arm_r: Spring,
+    // Pack B: Luxury gown ribbons/chains/flaps/brooch + articulated elbow/wave springs
+    pub(crate) sp_ribbon_l: Spring,
+    pub(crate) sp_ribbon_r: Spring,
+    pub(crate) sp_chain_l: Spring,
+    pub(crate) sp_chain_r: Spring,
+    pub(crate) sp_flap_l: Spring,
+    pub(crate) sp_flap_r: Spring,
+    pub(crate) sp_brooch: Spring,
+    pub(crate) sp_wave: Spring,
+    pub(crate) sp_elbow_l: Spring,
+    pub(crate) sp_elbow_r: Spring,
     pub(crate) sp_jaw: Spring,
     pub(crate) sp_mouth_open: Spring,
     pub(crate) sp_mouth_round: Spring,
@@ -226,6 +261,7 @@ pub struct PetEngine {
     pub idle_sec: f32,
     pub pet_timer: f32,
     pub remote_speak_timer: f32,
+    pub wave_timer: f32,
 
     pub(crate) blink_val: f32,
     pub(crate) blink_phase: u8,
@@ -268,6 +304,10 @@ impl PetEngine {
             eye_bmp_l: None,
             #[cfg(target_os = "windows")]
             eye_bmp_r: None,
+            #[cfg(target_os = "windows")]
+            eye_tex_l: None,
+            #[cfg(target_os = "windows")]
+            eye_tex_r: None,
             eye_buf_l: Vec::new(),
             eye_buf_r: Vec::new(),
             hitmask_w,
@@ -297,17 +337,42 @@ impl PetEngine {
             sp_ear_bend_l: Spring::new(95.0, 10.5, 0.0),
             sp_ear_bend_r: Spring::new(95.0, 10.5, 0.0),
 
-            sp_hair_front: Spring::new(55.0, 7.5, 0.0),
-            sp_hair_side: Spring::new(38.0, 6.0, 0.0),
-            sp_hair_back: Spring::new(26.0, 4.8, 0.0),
-            sp_bang_l: Spring::new(48.0, 6.5, 0.0),
-            sp_bang_c: Spring::new(62.0, 7.8, 0.0),
-            sp_bang_r: Spring::new(48.0, 6.5, 0.0),
-            sp_ahoge: Spring::new(95.0, 6.2, 0.0),
+            // Silky 3-stage cascaded hair springs (asymmetric L/R frequencies + airy vertical float)
+            sp_hair_front: Spring::new(44.0, 5.6, 0.0),
+            sp_hair_front_tip: Spring::new(28.0, 4.0, 0.0),
+            sp_hair_side: Spring::new(32.0, 4.4, 0.0),
+            sp_hair_side_r: Spring::new(29.5, 4.2, 0.0),
+            sp_hair_side_tip: Spring::new(20.0, 3.2, 0.0),
+            sp_hair_side_tip_r: Spring::new(18.5, 3.0, 0.0),
+            sp_hair_back: Spring::new(22.0, 3.4, 0.0),
+            sp_hair_back_r: Spring::new(20.5, 3.2, 0.0),
+            sp_hair_back_tip: Spring::new(13.5, 2.5, 0.0),
+            sp_hair_back_tip_r: Spring::new(12.6, 2.4, 0.0),
+            sp_hair_back_end_l: Spring::new(9.2, 2.0, 0.0),
+            sp_hair_back_end_r: Spring::new(8.6, 1.9, 0.0),
+            sp_hair_float: Spring::new(24.0, 4.4, 0.0),
+            sp_bang_l: Spring::new(40.0, 5.2, 0.0),
+            sp_bang_c: Spring::new(50.0, 6.0, 0.0),
+            sp_bang_r: Spring::new(38.0, 5.0, 0.0),
+            sp_bang_l_tip: Spring::new(24.0, 3.8, 0.0),
+            sp_bang_c_tip: Spring::new(28.0, 4.2, 0.0),
+            sp_bang_r_tip: Spring::new(23.0, 3.7, 0.0),
+            sp_ahoge: Spring::new(78.0, 4.8, 0.0),
+            sp_ahoge_tip: Spring::new(48.0, 3.6, 0.0),
             sp_waist_bow: Spring::new(48.0, 6.8, 0.0),
             sp_skirt: Spring::new(24.0, 5.0, 0.0),
             sp_arm_l: Spring::new(32.0, 7.5, 0.0),
             sp_arm_r: Spring::new(32.0, 7.5, 0.0),
+            sp_ribbon_l: Spring::new(26.0, 4.4, 0.0),
+            sp_ribbon_r: Spring::new(26.0, 4.4, 0.0),
+            sp_chain_l: Spring::new(44.0, 4.0, 0.0),
+            sp_chain_r: Spring::new(44.0, 4.0, 0.0),
+            sp_flap_l: Spring::new(34.0, 5.2, 0.0),
+            sp_flap_r: Spring::new(34.0, 5.2, 0.0),
+            sp_brooch: Spring::new(58.0, 6.0, 0.0),
+            sp_wave: Spring::new(42.0, 9.2, 0.0),
+            sp_elbow_l: Spring::new(38.0, 7.2, 0.0),
+            sp_elbow_r: Spring::new(46.0, 7.8, 0.0),
             sp_jaw: Spring::new(180.0, 18.0, 0.0),
             sp_mouth_open: Spring::new(150.0, 18.0, 0.74),
             sp_mouth_round: Spring::new(95.0, 15.0, 0.0),
@@ -324,6 +389,7 @@ impl PetEngine {
             idle_sec: 0.0,
             pet_timer: 0.0,
             remote_speak_timer: 0.0,
+            wave_timer: 0.0,
 
             blink_val: 0.0,
             blink_phase: 0,
@@ -486,13 +552,27 @@ impl PetEngine {
 
     pub fn trigger_pet(&mut self) {
         self.pet_timer = 1.7;
+        self.wave_timer = self.wave_timer.max(1.45);
         self.trigger_ear_boing("both", 1.15);
         self.sp_head_y.impulse(0.7);
         self.sp_hair_side.impulse(0.95);
+        self.sp_hair_side_r.impulse(-0.85);
+        self.sp_hair_back.impulse(0.75);
+        self.sp_hair_back_r.impulse(-0.70);
+        self.sp_hair_float.impulse(12.0);
         self.sp_ahoge.impulse(2.6);
         self.sp_bang_c.impulse(0.45);
+        self.sp_bang_l.impulse(-0.35);
+        self.sp_bang_r.impulse(0.35);
         self.sp_jelly_sq.impulse(2.4);
         self.sp_hi_y.impulse(-28.0);
+        self.sp_ribbon_l.impulse(0.75);
+        self.sp_ribbon_r.impulse(-0.75);
+        self.sp_chain_l.impulse(1.15);
+        self.sp_chain_r.impulse(-1.15);
+        self.sp_flap_l.impulse(0.42);
+        self.sp_flap_r.impulse(-0.42);
+        self.sp_brooch.impulse(0.55);
         let (px, py) = self
             .manifest
             .meta
@@ -531,6 +611,13 @@ impl PetEngine {
                 .unwrap_or((self.manifest.canvas.width * 0.5, self.manifest.canvas.height * 0.10));
             self.spawn_particles(7, px, py);
         }
+        // Gracefully raise right forearm to wave hello when Yuebai initiates a chat!
+        self.wave_timer = self.wave_timer.max(2.1);
+        self.sp_ribbon_l.impulse(0.48);
+        self.sp_ribbon_r.impulse(-0.48);
+        self.sp_chain_l.impulse(0.85);
+        self.sp_chain_r.impulse(-0.85);
+        self.sp_brooch.impulse(0.35);
         let char_count = text.chars().count() as f32;
         self.remote_speak_timer = dur.min((char_count * 0.13).max(1.8));
     }
