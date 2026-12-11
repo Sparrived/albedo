@@ -580,6 +580,16 @@ impl Rig3DFrame {
         }
     }
 
+    /// Apply cohesive musical waist/knee bounce & lateral groove offset (keeps head locked to neck).
+    #[inline]
+    pub fn with_groove(mut self, gx: f32, gy: f32) -> Self {
+        self.space_x += gx;
+        self.space_y += gy;
+        self.neck_2d_x += gx;
+        self.neck_2d_y += gy;
+        self
+    }
+
     #[allow(clippy::too_many_arguments)]
     #[inline]
     fn head_point(

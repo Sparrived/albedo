@@ -38,3 +38,9 @@ perspective_9axis = true
 
 # 九轴透视幅度倍率（0.2 ~ 2.0，默认 1.0；越大透视与转头立体感越强）
 perspective_strength = 1.0
+
+# 音乐律动模式（默认开启；自动监听系统播放音频并随节拍轻轻晃动/点头/抖耳，快捷键 M 或右键开关）
+music_rhythm = true
+
+# 音乐律动幅度倍率（0.2 ~ 2.0，默认 1.0）
+music_sensitivity = 1.0

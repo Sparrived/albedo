@@ -92,7 +92,8 @@ impl PetEngine {
             p.breath,
             p.breath_delayed,
             perspective_strength,
-        );
+        )
+        .with_groove(p.groove_x, p.groove_y);
 
         mesh.begin_pass(&ctx, &main_rtv);
 
@@ -459,7 +460,7 @@ impl PetEngine {
                     let anim = LocalAnim::new(layer.px, layer.py, 0.0, 0.0, p.tail_rot - p.bx * 0.05, 1.0, 1.0);
                     let bot_canvas = layer.y + sp.crop_oy + sp.crop_h;
                     let span = (bot_canvas - layer.py).max(1.0);
-                    let wave_fn = |v: f32| p.tail_wave_a * (p.t * p.tail_wave_w - v * 2.6).sin() * v.powf(1.5) + lag * v.powf(1.3);
+                    let wave_fn = |v: f32| p.tail_wave_a * (p.tail_phase - v * 2.6).sin() * v.powf(1.5) + lag * v.powf(1.3);
                     let wave = WaveCurve { root_at_top: true, root_y: layer.py, span, f: &wave_fn };
                     draw_layer_mesh(mesh, &device, &ctx, &main_rtv, &rig, layer, sp, srv, None, anim, Some(&wave), MaskTarget::Main, MaskSource::None, layer.opacity);
                     if layer.id == "c_tail" {

@@ -4,6 +4,7 @@ mod d2d_render;
 mod mesh_render;
 pub mod rig_3d;
 
+use crate::audio::MusicSnapshot;
 use crate::manifest::{CharacterManifest, LayerDef};
 use crate::math::{Spring, ViewTransform};
 use serde_json::Value;
@@ -254,6 +255,18 @@ pub struct PetEngine {
 
     pub(crate) sp_cam_zoom: Spring,
     pub(crate) sp_cam_y: Spring,
+    pub(crate) sp_music_bounce: Spring,
+    pub(crate) sp_groove_sway: Spring,
+    pub(crate) sp_groove_nod: Spring,
+
+    pub music: MusicSnapshot,
+    pub music_sensitivity: f32,
+    pub(crate) music_phase: f32,
+    pub(crate) last_beat_count: u32,
+    pub(crate) music_sparkle_cd: f32,
+    pub(crate) tail_phase: f32,
+    pub(crate) tail_amp_sm: f32,
+    pub(crate) tail_wave_a_sm: f32,
 
     pub elapsed: f32,
     pub gaze_nx: f32,
@@ -382,6 +395,21 @@ impl PetEngine {
 
             sp_cam_zoom: Spring::new(55.0, 12.0, 0.96),
             sp_cam_y: Spring::new(55.0, 12.0, 0.50),
+            sp_music_bounce: Spring::new(125.0, 9.5, 0.0),
+            sp_groove_sway: Spring::new(95.0, 11.5, 0.0),
+            sp_groove_nod: Spring::new(145.0, 12.5, 0.0),
+
+            music: MusicSnapshot {
+                beat_period: 0.50,
+                ..Default::default()
+            },
+            music_sensitivity: 1.0,
+            music_phase: 0.0,
+            last_beat_count: 0,
+            music_sparkle_cd: 0.0,
+            tail_phase: 0.0,
+            tail_amp_sm: 0.075,
+            tail_wave_a_sm: 30.0,
 
             elapsed: 0.0,
             gaze_nx: 0.0,
@@ -524,6 +552,11 @@ impl PetEngine {
         self.gaze_nx = nx.clamp(-1.0, 1.0);
         self.gaze_ny = ny.clamp(-1.0, 1.0);
         self.idle_sec = 0.0;
+    }
+
+    pub fn set_music(&mut self, snap: MusicSnapshot, sensitivity: f32) {
+        self.music = snap;
+        self.music_sensitivity = sensitivity.clamp(0.2, 2.0);
     }
 
     pub fn trigger_jelly_blink(&mut self) {

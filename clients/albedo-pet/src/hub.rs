@@ -217,12 +217,14 @@ impl PetHub {
         obs_window_mode: bool,
         hide_bubble: bool,
         perspective_9axis: bool,
+        music_rhythm: bool,
     ) {
         if let Ok(mut cfg) = self.config.lock() {
             cfg.always_on_top = always_on_top;
             cfg.obs_window_mode = obs_window_mode;
             cfg.hide_bubble = hide_bubble;
             cfg.perspective_9axis = perspective_9axis;
+            cfg.music_rhythm = music_rhythm;
             cfg.save();
         }
     }

@@ -42,7 +42,8 @@ Direct3D11 + DirectComposition), plus OBS transparent capture and Albedo `pet-mc
    - Automatically discovers `character/manifest.json`, `characters/*/manifest.json`, or `web/manifest.json`
      (overridable via `character_dir` in `config.toml` or `ALBEDO_PET_CHARACTER_DIR`).
    - Right-click the character to access presets, moods, **`九轴 3D 透视 (V)`** (live 2D↔3D A/B toggle,
-     hotkey **`V`**), OBS visibility toggle, and Broadcast Clean Mode (hide chat bubbles).
+     hotkey **`V`**), **`音乐律动 (M)`** (native WASAPI loopback groove to system audio, hotkey **`M`**),
+     OBS visibility toggle, and Broadcast Clean Mode (hide chat bubbles).
 
 ## OBS Studio Transparent Window Capture (Zero Green-Screen / Zero Web)
 

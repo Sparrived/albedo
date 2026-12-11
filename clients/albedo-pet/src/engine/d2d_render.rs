@@ -25,6 +25,8 @@ pub(crate) struct FramePose {
     pub t: f32,
     pub breath: f32,
     pub breath_delayed: f32,
+    pub groove_x: f32,
+    pub groove_y: f32,
     pub hx: f32,
     pub hy: f32,
     pub hz: f32,
@@ -94,7 +96,7 @@ pub(crate) struct FramePose {
     pub mouth_round: f32,
     pub tail_rot: f32,
     pub tail_wave_a: f32,
-    pub tail_wave_w: f32,
+    pub tail_phase: f32,
     pub base_scale: f32,
     pub origin_x: f32,
     pub origin_y: f32,
@@ -467,6 +469,79 @@ impl PetEngine {
         if self.wave_timer > 0.0 {
             self.wave_timer = (self.wave_timer - dt).max(0.0);
         }
+        if self.music_sparkle_cd > 0.0 {
+            self.music_sparkle_cd = (self.music_sparkle_cd - dt).max(0.0);
+        }
+
+        // === Real-Time Music Groove Driver (WASAPI loopback 3-band + beat onset) ===
+        let m_act = self.music.active.clamp(0.0, 1.0);
+        let m_gain = (m_act * self.music_sensitivity).clamp(0.0, 2.0);
+        let m_period = self.music.beat_period.clamp(0.28, 1.05);
+        if m_act > 0.01 {
+            self.music_phase = (self.music_phase + dt * std::f32::consts::PI / m_period)
+                % (std::f32::consts::TAU * 64.0);
+        }
+        let new_beat = self.music.beat_count != self.last_beat_count;
+        if new_beat {
+            self.last_beat_count = self.music.beat_count;
+            if m_gain > 0.08 {
+                let bs = (self.music.beat_strength * m_gain).clamp(0.0, 1.35);
+                let beat_dir = if self.music.beat_count % 2 == 0 { 1.0f32 } else { -1.0f32 };
+                // Gently nudge sway phase toward alternating L/R beat peaks without snapping
+                let target_ph = (self.music.beat_count as f32) * std::f32::consts::PI
+                    + std::f32::consts::FRAC_PI_2;
+                let mut diff = (target_ph - self.music_phase) % std::f32::consts::TAU;
+                if diff > std::f32::consts::PI {
+                    diff -= std::f32::consts::TAU;
+                } else if diff < -std::f32::consts::PI {
+                    diff += std::f32::consts::TAU;
+                }
+                self.music_phase += diff * 0.28;
+
+                // Poised subtle body groove + expressive crisp head nod, cat ears & ahoge beat
+                self.sp_music_bounce.impulse(bs * 8.5);
+                self.sp_groove_nod.impulse(bs * 11.5);
+                self.sp_hair_float.impulse(bs * 18.0);
+                self.sp_ahoge.impulse(beat_dir * bs * 4.8);
+                self.sp_hi_y.impulse(-bs * 13.0);
+                self.sp_jelly_sq.impulse(bs * 0.50);
+
+                // Q-bouncy alternating cat ear rhythm perk on clear beats
+                if bs > 0.25 {
+                    let eb = (bs * 1.20).min(1.30);
+                    if beat_dir > 0.0 {
+                        self.sp_ear_rot_l.impulse(-eb * 2.40);
+                        self.sp_ear_rot_r.impulse(eb * 1.15);
+                    } else {
+                        self.sp_ear_rot_r.impulse(eb * 2.40);
+                        self.sp_ear_rot_l.impulse(-eb * 1.15);
+                    }
+                    self.sp_ear_sq_l.impulse(eb * 1.25);
+                    self.sp_ear_sq_r.impulse(eb * 1.25);
+                }
+
+                // Pastel sparkles on energetic beats
+                if bs > 0.62 && self.music_sparkle_cd <= 0.0 && self.particles.len() < 18 {
+                    if let Some(hb) = self.manifest.meta.hitboxes.head {
+                        let sx = hb.particle_x + beat_dir * (65.0 + self.rand_f32() * 75.0);
+                        let sy = hb.particle_y + 20.0 + self.rand_f32() * 70.0;
+                        self.spawn_particles(2, sx, sy);
+                        self.music_sparkle_cd = 1.05;
+                    }
+                }
+            }
+        }
+        let m_bounce = self.sp_music_bounce.step(dt).clamp(-1.2, 1.4);
+        let raw_sway = self.music_phase.sin() * (0.45 + 0.55 * self.music.level) * m_gain;
+        self.sp_groove_sway.target = raw_sway;
+        let groove_sway = self.sp_groove_sway.step(dt).clamp(-1.35, 1.35);
+        self.sp_groove_nod.target = self.music.bass * m_gain * 0.24;
+        let groove_nod = self.sp_groove_nod.step(dt).clamp(-0.60, 1.15);
+        let groove_2x = (self.music_phase * 2.0).sin() * self.music.mid * m_gain;
+
+        // Keep torso poised & subtle while letting the head/ears/ahoge carry the musical groove
+        let groove_x = groove_sway * 7.5;
+        let groove_y = m_bounce * 13.5 + self.music.bass * m_gain * 4.5;
 
         let (cam_z, cam_fy) = match self.state.cam.as_str() {
             "half" => (1.72, 0.30),
@@ -476,8 +551,8 @@ impl PetEngine {
         self.sp_cam_zoom.target = cam_z * self.state.zoom;
         self.sp_cam_y.target = cam_fy;
 
-        let breath = (t * 1.75).sin();
-        let breath_delayed = (t * 1.75 - 0.55).sin();
+        let breath = (t * 1.75).sin() - m_bounce * 0.38;
+        let breath_delayed = (t * 1.75 - 0.55).sin() - m_bounce * 0.26;
         let idle_sway = (t * 0.72).sin() * 0.05 + (t * 1.3).sin() * 0.025;
 
         match self.blink_phase {
@@ -547,12 +622,13 @@ impl PetEngine {
         self.sp_eye_x.target = target_nx;
         self.sp_eye_y.target = target_ny;
 
-        let hx = self.sp_head_x.step(dt);
-        let hy = self.sp_head_y.step(dt);
-        let hz = self.sp_head_z.step(dt);
-        let bx = self.sp_body_x.step(dt).clamp(-1.0, 1.0);
-        let by = self.sp_body_y.step(dt).clamp(-1.0, 1.0);
-        let bz = self.sp_body_z.step(dt).clamp(-1.0, 1.0);
+        // Head-led musical groove (crisp beat nod + cute alternating head tilt/turn) with calm body
+        let hx = (self.sp_head_x.step(dt) + groove_sway * 0.28).clamp(-1.15, 1.15);
+        let hy = (self.sp_head_y.step(dt) + groove_nod * 0.68).clamp(-1.15, 1.20);
+        let hz = (self.sp_head_z.step(dt) + groove_sway * 0.62).clamp(-1.25, 1.25);
+        let bx = (self.sp_body_x.step(dt) + groove_sway * 0.08).clamp(-1.05, 1.05);
+        let by = (self.sp_body_y.step(dt) + groove_nod * 0.12).clamp(-1.05, 1.05);
+        let bz = (self.sp_body_z.step(dt) + groove_sway * 0.24).clamp(-1.05, 1.05);
         let ex = self.sp_eye_x.step(dt);
         let ey = self.sp_eye_y.step(dt);
 
@@ -605,19 +681,23 @@ impl PetEngine {
         let hi_y = self.sp_hi_y.step(dt).clamp(-7.0, 7.0);
         let lash_bounce = self.sp_lash_bounce.step(dt).clamp(-1.0, 1.5);
 
-        // Organic multi-harmonic silk breeze + vertical buoyancy
+        // Organic multi-harmonic silk breeze + graceful musical momentum
         let head_vy = self.sp_head_y.v;
-        let silk_breeze = (t * 1.15).sin() * 0.018 + (t * 2.15 + 0.7).sin() * 0.009 + (t * 3.4 + 1.9).sin() * 0.004;
+        let silk_breeze = (t * 1.15).sin() * 0.018
+            + (t * 2.15 + 0.7).sin() * 0.009
+            + (t * 3.4 + 1.9).sin() * 0.004
+            + groove_sway * 0.042
+            + groove_2x * 0.018;
         self.sp_hair_front.target = -hz * 0.056 - head_vx * 0.028 + silk_breeze * 0.85;
         self.sp_hair_side.target = -hz * 0.112 - head_vx * 0.044 + silk_breeze * 1.35 + (t * 1.65).sin() * 0.010;
         self.sp_hair_side_r.target = -hz * 0.112 - head_vx * 0.044 + silk_breeze * 1.35 - (t * 1.55 + 1.1).sin() * 0.010;
         self.sp_hair_back.target = -hz * 0.158 - head_vx * 0.058 + silk_breeze * 1.85 + (t * 1.25).sin() * 0.014;
         self.sp_hair_back_r.target = -hz * 0.158 - head_vx * 0.058 + silk_breeze * 1.85 - (t * 1.18 + 0.95).sin() * 0.014;
-        self.sp_hair_float.target = (-head_vy * 14.0 + head_ay * 0.035 + breath * 3.2 + if petting { 5.5 } else { 0.0 }).clamp(-14.0, 18.0);
-        self.sp_waist_bow.target = -hz * 0.065 + breath * 0.02;
-        self.sp_skirt.target = -hz * 0.048 + breeze * 0.95;
-        self.sp_arm_l.target = 0.024 * breath + hz * 0.022;
-        self.sp_arm_r.target = -0.024 * breath + hz * 0.022;
+        self.sp_hair_float.target = (-head_vy * 14.0 + head_ay * 0.035 + breath * 3.2 + m_bounce * 5.5 + self.music.bass * m_gain * 4.0 + if petting { 5.5 } else { 0.0 }).clamp(-14.0, 22.0);
+        self.sp_waist_bow.target = -hz * 0.065 + breath * 0.02 + groove_sway * 0.032;
+        self.sp_skirt.target = -hz * 0.048 + breeze * 0.95 + groove_sway * 0.038;
+        self.sp_arm_l.target = 0.024 * breath + hz * 0.022 + groove_sway * 0.045;
+        self.sp_arm_r.target = -0.024 * breath + hz * 0.022 + groove_sway * 0.045;
 
         let hair_front_rot = self.sp_hair_front.step(dt);
         self.sp_hair_front_tip.target = hair_front_rot * 1.45 - head_vx * 0.024;
@@ -668,12 +748,12 @@ impl PetEngine {
         let brooch_rot = self.sp_brooch.step(dt).clamp(-0.20, 0.20);
         let wave_w = self.sp_wave.step(dt).clamp(0.0, 1.0);
 
-        self.sp_elbow_l.target = 0.032 * breath_delayed - bz * 0.035;
+        self.sp_elbow_l.target = 0.032 * breath_delayed - bz * 0.035 + groove_sway * 0.075 + groove_nod * 0.06;
         let wave_osc = (t * 7.6).sin() * 0.24;
         self.sp_elbow_r.target = if wave_w > 0.02 {
-            (-1.18 + wave_osc) * wave_w + (-0.032 * breath_delayed - bz * 0.035) * (1.0 - wave_w)
+            (-1.18 + wave_osc) * wave_w + (-0.032 * breath_delayed - bz * 0.035 + groove_sway * 0.075 - groove_nod * 0.06) * (1.0 - wave_w)
         } else {
-            -0.032 * breath_delayed - bz * 0.035
+            -0.032 * breath_delayed - bz * 0.035 + groove_sway * 0.075 - groove_nod * 0.06
         };
         let elbow_l = self.sp_elbow_l.step(dt).clamp(-0.35, 0.35);
         let elbow_r = self.sp_elbow_r.step(dt).clamp(-1.55, 0.35);
@@ -734,11 +814,20 @@ impl PetEngine {
         self.sp_mouth_round.target = if is_surprised && !petting { 1.0 } else if speaking { 0.22 } else { 0.0 };
         let mouth_round = self.sp_mouth_round.step(dt).clamp(0.0, 1.0);
 
-        let tail_freq = if petting { 7.5 } else { 2.1 };
-        let tail_amp = if petting { 0.16 } else { 0.075 };
-        let tail_rot = (t * tail_freq).sin() * tail_amp * 0.55 + (t * tail_freq * 0.5).sin() * 0.02;
-        let tail_wave_a = if petting { 58.0 } else { 30.0 };
-        let tail_wave_w = if petting { 6.2 } else { 2.0 };
+        // Continuous phase integration + smooth amplitude slew (prevents t * freq(t) phase-jump twitching!)
+        let tail_rate = if petting { 6.4 } else { 2.05 + m_act * 1.45 };
+        self.tail_phase = (self.tail_phase + dt * tail_rate) % (std::f32::consts::TAU * 64.0);
+        let tail_k = 1.0 - (-dt * 5.5).exp();
+        let tail_amp_target = if petting { 0.16 } else { 0.075 + m_gain * 0.055 };
+        let tail_wave_target = if petting { 58.0 } else { 30.0 + m_gain * 22.0 };
+        self.tail_amp_sm += (tail_amp_target - self.tail_amp_sm) * tail_k;
+        self.tail_wave_a_sm += (tail_wave_target - self.tail_wave_a_sm) * tail_k;
+        let music_tail = groove_sway * 0.10;
+        let tail_rot = self.tail_phase.sin() * self.tail_amp_sm * 0.55
+            + (self.tail_phase * 0.5).sin() * 0.02
+            + music_tail;
+        let tail_wave_a = self.tail_wave_a_sm;
+        let tail_phase = self.tail_phase;
 
         let cam_zoom = self.sp_cam_zoom.step(dt);
         let cam_focus_y = self.sp_cam_y.step(dt);
@@ -760,7 +849,9 @@ impl PetEngine {
         let eye_dx = ex * 7.8;
         let eye_dy = ey * 5.0;
         let smile_w = smoothstep(0.30, 0.62, happy_squint);
-        let star_a = (if petting { 0.90 } else if is_happy { 0.55 } else if is_surprised { 0.45 } else { 0.0 })
+        let star_a = ((if petting { 0.90 } else if is_happy { 0.55 } else if is_surprised { 0.45 } else { 0.0 })
+            + self.music.high * m_gain * 0.28)
+            .clamp(0.0, 1.0)
             * (1.0 - smile_w)
             * (1.0 - self.blink_val)
             * (0.72 + 0.28 * (t * 6.5).sin());
@@ -770,6 +861,8 @@ impl PetEngine {
             t,
             breath,
             breath_delayed,
+            groove_x,
+            groove_y,
             hx,
             hy,
             hz,
@@ -838,7 +931,7 @@ impl PetEngine {
             mouth_round,
             tail_rot,
             tail_wave_a,
-            tail_wave_w,
+            tail_phase,
             base_scale,
             origin_x,
             origin_y,
@@ -865,6 +958,8 @@ impl PetEngine {
             t,
             breath,
             breath_delayed,
+            groove_x,
+            groove_y,
             hx,
             hy,
             hz,
@@ -909,7 +1004,7 @@ impl PetEngine {
             mouth_round,
             tail_rot,
             tail_wave_a,
-            tail_wave_w,
+            tail_phase,
             base_scale,
             origin_x,
             origin_y,
@@ -924,8 +1019,8 @@ impl PetEngine {
         let h = self.manifest.canvas.height;
 
         let depth_z = 1.0 - by * 0.026 + breath * 0.007;
-        let space_x = bx * 22.0 + hx * 6.0;
-        let space_y = breath * -6.5 + by * 12.0;
+        let space_x = bx * 22.0 + hx * 6.0 + groove_x;
+        let space_y = breath * -6.5 + by * 12.0 + groove_y;
 
         let root = Mat2D::identity()
             .pre_translate(origin_x, origin_y)
@@ -1162,7 +1257,7 @@ impl PetEngine {
                 }
                 "tail" => {
                     let lag = (-body_vx * 24.0).clamp(-36.0, 36.0);
-                    let wave = |v: f32| tail_wave_a * (t * tail_wave_w - v * 2.6).sin() * v.powf(1.5) + lag * v.powf(1.3);
+                    let wave = |v: f32| tail_wave_a * (tail_phase - v * 2.6).sin() * v.powf(1.5) + lag * v.powf(1.3);
                     draw_warped(d2d, sp, layer, layer_mat(body, layer, -bx * 24.0, -by * 10.0, tail_rot - bx * 0.06, 1.0, 1.0, 0.0), layer.opacity, 14, true, layer.py, &wave);
                     if layer.id == "c_tail" {
                         if let Some((cl, cs)) = self.pro("c_tail_charm") {

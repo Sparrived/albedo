@@ -1,3 +1,4 @@
+use crate::audio::MusicRhythmMonitor;
 use crate::config::AppConfig;
 use crate::engine::PetEngine;
 use crate::hub::PetHub;
@@ -63,6 +64,7 @@ const CMD_RESET_SIZE: usize = 1009;
 const CMD_TOP: usize = 1010;
 const CMD_QUIT: usize = 1011;
 const CMD_PERSPECTIVE_9AXIS: usize = 1012;
+const CMD_MUSIC_RHYTHM: usize = 1013;
 const CMD_PRESET_BASE: usize = 1200;
 
 const IDC_CHAT_HIST: usize = 2001;
@@ -84,6 +86,7 @@ struct MenuSnapshot {
     obs_window_mode: bool,
     hide_bubble: bool,
     perspective_9axis: bool,
+    music_rhythm: bool,
     active_preset: String,
     presets: Vec<(String, String)>,
 }
@@ -100,6 +103,7 @@ struct AppState {
     hub: Arc<PetHub>,
     gpu: D2dHost,
     engine: PetEngine,
+    music: MusicRhythmMonitor,
 
     win_w: u32,
     win_h: u32,
@@ -111,6 +115,8 @@ struct AppState {
     hide_bubble: bool,
     perspective_9axis: bool,
     perspective_strength: f32,
+    music_rhythm: bool,
+    music_sensitivity: f32,
     passthrough: bool,
     chat_show_history: bool,
 
@@ -169,10 +175,13 @@ pub fn run() {
     let init_hide_bubble = cfg.hide_bubble;
     let init_persp = cfg.perspective_9axis;
     let init_persp_strength = cfg.perspective_strength;
+    let init_music = cfg.music_rhythm;
+    let init_music_sens = cfg.music_sensitivity;
     let char_name = manifest.meta.name.clone();
 
     let (ws_out_tx, ws_out_rx) = mpsc::unbounded_channel::<Value>();
     let hub = PetHub::new(cfg, &manifest, ws_out_tx);
+    let music = MusicRhythmMonitor::start(init_music);
 
     // Ultra-light 1-worker Tokio runtime solely for outbound Albedo pet-mcp WebSocket
     let hub_ws = Arc::clone(&hub);
@@ -383,6 +392,7 @@ pub fn run() {
                 hub,
                 gpu,
                 engine,
+                music,
                 win_w: default_w,
                 win_h: default_h,
                 default_w,
@@ -393,6 +403,8 @@ pub fn run() {
                 hide_bubble: init_hide_bubble,
                 perspective_9axis: init_persp,
                 perspective_strength: init_persp_strength,
+                music_rhythm: init_music,
+                music_sensitivity: init_music_sens,
                 passthrough: false,
                 chat_show_history: false,
                 last_frame: Instant::now(),
@@ -488,7 +500,7 @@ impl AppState {
 
     fn apply_obs_window_mode(&mut self, enabled: bool) {
         self.obs_window_mode = enabled;
-        self.hub.save_ui_prefs(self.always_on_top, self.obs_window_mode, self.hide_bubble, self.perspective_9axis);
+        self.hub.save_ui_prefs(self.always_on_top, self.obs_window_mode, self.hide_bubble, self.perspective_9axis, self.music_rhythm);
         unsafe {
             let cur = GetWindowLongW(self.hwnd, GWL_EXSTYLE);
             let updated = if enabled {
@@ -697,6 +709,7 @@ impl AppState {
 
         self.process_hub_events();
         self.update_global_cursor_and_hit_test();
+        self.engine.set_music(self.music.snapshot(), self.music_sensitivity);
 
         let use_3d = self.perspective_9axis
             && self.engine.manifest.rig_3d.enabled
@@ -878,6 +891,7 @@ impl AppState {
             obs_window_mode: self.obs_window_mode,
             hide_bubble: self.hide_bubble,
             perspective_9axis: self.perspective_9axis,
+            music_rhythm: self.music_rhythm,
             active_preset: self.engine.state.preset.clone(),
             presets: self
                 .engine
@@ -944,6 +958,7 @@ impl AppState {
                     self.obs_window_mode,
                     self.hide_bubble,
                     self.perspective_9axis,
+                    self.music_rhythm,
                 );
                 self.show_bubble(
                     if self.perspective_9axis {
@@ -954,16 +969,35 @@ impl AppState {
                     3.0,
                 );
             }
+            CMD_MUSIC_RHYTHM => {
+                self.music_rhythm = !self.music_rhythm;
+                self.music.set_enabled(self.music_rhythm);
+                self.hub.save_ui_prefs(
+                    self.always_on_top,
+                    self.obs_window_mode,
+                    self.hide_bubble,
+                    self.perspective_9axis,
+                    self.music_rhythm,
+                );
+                self.show_bubble(
+                    if self.music_rhythm {
+                        "已开启音乐律动，放首歌试试吧♪"
+                    } else {
+                        "已关闭音乐律动~"
+                    },
+                    3.0,
+                );
+            }
             CMD_HIDE_BUBBLE => {
                 self.hide_bubble = !self.hide_bubble;
-                self.hub.save_ui_prefs(self.always_on_top, self.obs_window_mode, self.hide_bubble, self.perspective_9axis);
+                self.hub.save_ui_prefs(self.always_on_top, self.obs_window_mode, self.hide_bubble, self.perspective_9axis, self.music_rhythm);
             }
             CMD_RESET_SIZE => {
                 self.resize_window(self.default_w);
             }
             CMD_TOP => {
                 self.always_on_top = !self.always_on_top;
-                self.hub.save_ui_prefs(self.always_on_top, self.obs_window_mode, self.hide_bubble, self.perspective_9axis);
+                self.hub.save_ui_prefs(self.always_on_top, self.obs_window_mode, self.hide_bubble, self.perspective_9axis, self.music_rhythm);
                 unsafe {
                     let _ = SetWindowPos(
                         self.hwnd,
@@ -1006,6 +1040,7 @@ fn show_context_menu_popup(snap: &MenuSnapshot) {
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
 
         add(if snap.perspective_9axis { MF_STRING | MF_CHECKED } else { MF_STRING }, CMD_PERSPECTIVE_9AXIS, "九轴 3D 透视 (V)");
+        add(if snap.music_rhythm { MF_STRING | MF_CHECKED } else { MF_STRING }, CMD_MUSIC_RHYTHM, "音乐律动 (M)");
         add(if snap.obs_window_mode { MF_STRING | MF_CHECKED } else { MF_STRING }, CMD_OBS_MODE, "OBS 窗口采集可见");
         add(if snap.hide_bubble { MF_STRING | MF_CHECKED } else { MF_STRING }, CMD_HIDE_BUBBLE, "直播纯净模式（隐藏气泡）");
         add(MF_STRING, CMD_RESET_SIZE, "恢复默认大小");
@@ -1147,6 +1182,8 @@ unsafe extern "system" fn pet_wnd_proc(
                             }
                         } else if vk == b'V' as u16 {
                             app.handle_command(CMD_PERSPECTIVE_9AXIS);
+                        } else if vk == b'M' as u16 {
+                            app.handle_command(CMD_MUSIC_RHYTHM);
                         }
                     }
                 }

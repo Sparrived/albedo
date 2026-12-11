@@ -53,6 +53,7 @@ Located in `clients/albedo-pet/`:
   - `S`: Cycle presets defined in `manifest.meta.presets`
   - `P` / `E` / `B`: Trigger head-pat / ear-flick / jelly-blink manually
   - `V`: Toggle **九轴 3D 透视** (D3D11 v3 9-axis perspective mesh vs classic 2D mode, saved to `config.toml`)
+  - `M`: Toggle **音乐律动** (native Windows WASAPI loopback 3-band beat/BPM groove synced to system playback audio, configurable via `music_rhythm` / `music_sensitivity` in `config.toml`)
 
 ## 5. OBS Studio Streaming Recipe
 

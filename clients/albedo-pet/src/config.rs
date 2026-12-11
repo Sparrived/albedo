@@ -21,6 +21,10 @@ pub struct AppConfig {
     pub perspective_9axis: bool,
     /// Multiplier for 9-axis perspective & 3D rotation amplitude (0.2..2.0, default 1.0).
     pub perspective_strength: f32,
+    /// When true, listens to Windows system playback audio (WASAPI loopback) and grooves to the beat.
+    pub music_rhythm: bool,
+    /// Multiplier for music groove intensity (0.2..2.0, default 1.0).
+    pub music_sensitivity: f32,
     /// Legacy alias kept for seamless migration from older `yuebai-pet` config.toml files.
     #[serde(default, skip_serializing)]
     pub web_dir: String,
@@ -41,6 +45,8 @@ impl Default for AppConfig {
             hide_bubble: false,
             perspective_9axis: true,
             perspective_strength: 1.0,
+            music_rhythm: true,
+            music_sensitivity: 1.0,
             web_dir: String::new(),
         }
     }
@@ -99,6 +105,7 @@ impl AppConfig {
         cfg.width = cfg.width.clamp(160, 1080);
         cfg.height = cfg.height.clamp(240, 1920);
         cfg.perspective_strength = cfg.perspective_strength.clamp(0.2, 2.0);
+        cfg.music_sensitivity = cfg.music_sensitivity.clamp(0.2, 2.0);
         cfg
     }
 
