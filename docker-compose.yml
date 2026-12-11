@@ -59,6 +59,48 @@ services:
       - ./data/yuebai/assets:/data/assets:ro
       - ./data/yuebai:/data/yuebai:ro
 
+  civ-mcp:
+    build:
+      context: .
+      dockerfile: Dockerfile.civ
+    container_name: albedo-civ
+    restart: unless-stopped
+    network_mode: host
+    env_file:
+      - .env
+    environment:
+      - CIV_MCP_HOST=127.0.0.1
+      - CIV_MCP_PORT=8937
+      - CIV_DATA_DIR=/data/civ
+      - CIV_HOME_DIR=/data/home
+      - CIV_STATE_DB=/data/yuebai/state.db
+      - CIV_GACHA_DB=/data/gacha/gacha.db
+      - CIV_SOUL_PATH=/data/yuebai/SOUL.md
+      - CIV_WEBHOOK_URL=http://127.0.0.1:8930/event
+      - CIV_GAZETTE_HOUR=9
+    volumes:
+      - ./data/civ:/data/civ
+      - ./data/yuebai/home:/data/home
+      - ./data/yuebai:/data/yuebai:ro
+      - ./data/gacha:/data/gacha:ro
+
+  pet-mcp:
+    build:
+      context: .
+      dockerfile: Dockerfile.pet
+    container_name: albedo-pet
+    restart: unless-stopped
+    network_mode: host
+    env_file:
+      - .env
+    environment:
+      - PET_MCP_HOST=127.0.0.1
+      - PET_MCP_PORT=8939
+      - PET_DATA_DIR=/data/pet
+      - PET_WEBHOOK_URL=http://127.0.0.1:8930/event
+    volumes:
+      - ./data/pet:/data/pet
+
   albedo:
     build: .
     container_name: albedo
@@ -68,6 +110,8 @@ services:
       - browser-mcp
       - phone-mcp
       - gacha-mcp
+      - civ-mcp
+      - pet-mcp
     env_file:
       - .env
     volumes:

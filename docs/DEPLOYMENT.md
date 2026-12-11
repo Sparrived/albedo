@@ -33,8 +33,9 @@ flowchart LR
 | `albedo-phone` | Docker 容器 | `127.0.0.1:8933/mcp` | 可选 | ADB Wi-Fi / uiautomator2 / scrcpy 操控安卓手机 |
 | `arxiv-research` | 独立 Docker 容器 | `127.0.0.1:8934/mcp` | 可选 | arXiv 论文精读、引文追踪与 GitHub 仓库探测 |
 | `albedo-gacha` | Docker 容器 | `127.0.0.1:8935` (`/mcp`, `/slash`) | 可选 | 群友图鉴抽卡/升星/羁绊 + 零 LLM `/slash` 出图 |
+| `albedo-pet` | Docker 容器 | `127.0.0.1:8939` (`/mcp`, `/ws/pet`) | 可选 | 轻量 Rust 桌面宠物双向桥接（气泡聊天、主动搭话、表情/换装） |
 
-> 所有侧车仅监听 `127.0.0.1`，**切勿将 8930~8935 端口直接暴露到公网**。
+> 所有侧车仅监听 `127.0.0.1`，**切勿将 8930~8939 端口直接暴露到公网**（`albedo-pet` 仅需通过反向代理安全暴露 `/ws/pet` 并开启 Bearer Token 鉴权）。
 
 ---
 
@@ -124,6 +125,10 @@ ALBEDO_WEBHOOK_SECRET=replace_with_random_hex
 ALBEDO_HERMES_MCP_TOKEN=replace_with_random_hex
 ALBEDO_PHONE_MCP_TOKEN=replace_with_random_hex
 ALBEDO_GACHA_MCP_TOKEN=replace_with_random_hex
+ALBEDO_CIV_MCP_TOKEN=replace_with_random_hex
+ALBEDO_PET_MCP_TOKEN=replace_with_random_hex
+# 可选：若希望给本机 Rust 桌宠单独配 Token，可填下方；留空则复用 ALBEDO_PET_MCP_TOKEN
+ALBEDO_PET_CLIENT_TOKEN=replace_with_random_hex
 
 # === 可选：phone-mcp 专属安卓手机配置 ===
 ALBEDO_PHONE_ADB_TARGET=192.168.x.x:5555
@@ -190,7 +195,7 @@ napcat:
   allowed_groups: ["100000000"]    # 允许交互的 QQ 群号白名单
   allowed_private: ["9876543210"]  # 允许私聊的 QQ 号白名单
   allow_all_private: false
-  command_prefixes: ["/抽卡", "/图鉴", "/卡", "/送卡", "/交换", "/同意交换", "/拒绝交换", "/升星", "/觉醒", "/我的卡", "/羁绊", "/重铸"]
+  command_prefixes: ["/抽卡", "/图鉴", "/卡", "/送卡", "/交换", "/同意交换", "/拒绝交换", "/升星", "/觉醒", "/我的卡", "/羁绊", "/重铸", "/文明", "/地图", "/疆域", "/建", "/建造", "/研", "/科技", "/探", "/探索", "/议会", "/法案", "/投", "/投票", "/提案", "/史书", "/编年史", "/伟人", "/公报", "/早报", "/壁画", "/开干", "/快玩", "/下一步"]
 
 # 渐进式工具披露：MCP 默认 eager=false（懒加载，不占日常 Prompt Token），
 # 需要常驻的 MCP 可显式设置 eager: true
@@ -217,10 +222,24 @@ mcp:
     slash_prefixes: ["/抽卡", "/图鉴", "/卡", "/送卡", "/交换", "/同意交换", "/拒绝交换", "/升星", "/觉醒", "/我的卡", "/羁绊", "/重铸"]
     headers:
       Authorization: "Bearer ${ALBEDO_GACHA_MCP_TOKEN}"
+  # 推荐「月白全程主持模式」：配置 eager: true 且只保留极少数或留空 slash_prefixes，
+  # 群友全程用自然语言跟月白聊天即可共建文明（同时将 docs/civ_gm_skill.md 复制到 data/yuebai/skills/civ_gm.md）。
+  # 如偏好熟手秒回快捷指令，保留下方 slash_prefixes 即可进入「混合主持模式」（重要里程碑仍由月白自动串场）。
+  - name: "civ"
+    eager: true
+    url: "http://127.0.0.1:8937/mcp"
+    slash_url: "http://127.0.0.1:8937/slash"
+    slash_prefixes: ["/文明", "/地图", "/疆域", "/建", "/建造", "/研", "/科技", "/探", "/探索", "/议会", "/法案", "/投", "/投票", "/提案", "/史书", "/编年史", "/伟人", "/公报", "/早报", "/壁画", "/开干", "/快玩", "/下一步"]
+    headers:
+      Authorization: "Bearer ${ALBEDO_CIV_MCP_TOKEN}"
   - name: "phone"
     url: "http://127.0.0.1:8933/mcp"
     headers:
       Authorization: "Bearer ${ALBEDO_PHONE_MCP_TOKEN}"
+  - name: "pet"
+    url: "http://127.0.0.1:8939/mcp"
+    headers:
+      Authorization: "Bearer ${ALBEDO_PET_MCP_TOKEN}"
 
 sensors:
   webhook_listen: "127.0.0.1:8930"
