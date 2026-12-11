@@ -1,0 +1,77 @@
+---
+name: l2d-display-guide
+description: >-
+  Deploy, display, tune, and debug Live2D Character Packs in the native Rust GPU desktop
+  pet (`clients/albedo-pet`), configure OBS Studio transparent Window Capture (WGC),
+  connect to Albedo `pet-mcp` for AI chat/emote/outfit control, or hand off PSDs to
+  Live2D Cubism Editor. Use when the user asks how to render, preview, live-stream,
+  fix visual artifacts in, or integrate a generated Live2D character.
+---
+
+# Live2D Display, Desktop Pet & OBS Streaming Guide
+
+Guides end-to-end display of any Character Pack (`manifest.json` + `assets/*.png`) with
+zero WebView overhead (~15–20 MB RAM, <1% CPU) using `clients/albedo-pet` (Direct2D /
+Direct3D11 + DirectComposition), plus OBS transparent capture and Albedo `pet-mcp` bridging.
+
+## Quick Display Checklist
+
+1. **Validate the Character Pack first**:
+   ```bash
+   uv run .agents/skills/l2d-manifest-builder/scripts/manifest_tool.py validate \
+     --manifest <character_dir>/manifest.json
+   ```
+2. **Build `albedo-pet.exe` (Windows / WSL2)**:
+   - On Windows (PowerShell / cmd): run `clients/albedo-pet/build_windows.bat` or `cargo build --release` inside `clients/albedo-pet/`.
+   - From WSL2 calling Windows toolchain:
+     ```bash
+     cd clients/albedo-pet && cargo.exe build --release < /dev/null
+     ```
+     *(Always redirect `< /dev/null` when invoking `.exe` from WSL2 to avoid PTY stdin hangs.)*
+3. **Deploy Character Pack + Generate `config.toml`** via [deploy_pet.py](./scripts/deploy_pet.py):
+   ```bash
+   uv run .agents/skills/l2d-display-guide/scripts/deploy_pet.py \
+     --char-dir work/character \
+     --dest /path/to/MyPet \
+     --exe clients/albedo-pet/target/release/albedo-pet.exe \
+     --obs-mode \
+     --ws-url "wss://your-albedo-host/pet/ws"
+   ```
+   *(Pass `--ws-token` via env var `PET_WS_TOKEN` instead of shell history when possible.)*
+4. **Launch `albedo-pet.exe`**:
+   - Automatically discovers `character/manifest.json` (or custom `character_dir` in `config.toml`,
+     or `ALBEDO_PET_CHARACTER_DIR` env override).
+   - Right-click the character to access the dynamic preset/mood menu, OBS visibility toggle,
+     and Broadcast Clean Mode (hide chat bubbles).
+
+## OBS Studio Transparent Window Capture (Zero Green-Screen / Zero Web)
+
+`albedo-pet` renders directly onto a premultiplied-alpha DirectComposition surface — OBS
+captures transparency natively without a browser source or chroma key:
+
+1. Ensure `obs_window_mode = true` in `config.toml` (or check **OBS 窗口采集可见** in the right-click menu).
+2. In OBS Studio, add **Source -> Window Capture (窗口采集)**:
+   - **Window**: `Albedo Pet - <Character Name>`
+   - **Capture Method**: **Windows 10 (1903 and up)** (WGC preserves native transparent Alpha)
+   - Uncheck **Capture Cursor**.
+3. For clean streaming without desktop speech bubbles, check **直播纯净模式（隐藏气泡）**
+   in the right-click menu (or set `hide_bubble = true` in `config.toml`).
+
+## Connecting to Albedo `pet-mcp` (Remote AI Chat, Emotes & Outfits)
+
+Configure `[ws]` / top-level settings in `config.toml`:
+- `ws_url`: WebSocket endpoint of `mcp/pet/server.py` (e.g., `wss://<server>/pet/ws`)
+- `ws_token`: Matches `PET_WS_TOKEN` on the server
+- On connect, `albedo-pet` sends `hello` with `character: { id, name, presets, moods, features }`
+  so `pet-mcp` dynamically validates outfit/mood commands for **any** character with zero server-side hardcoding.
+
+## Visual & Rigging Troubleshooting
+
+If the user reports visual issues while viewing the character, consult
+[display_and_obs.md](./references/display_and_obs.md) for root causes and exact fixes:
+- Vertical hairline seams across face/body -> never strip-slice `head_base`/`torso_front`; ensure `draw_warped` strip overlap >= `4.5px`.
+- Double-image ghosting at large head angles -> disable/remove 45° alternate sprite alpha cross-fading; use `rig3d` mesh perspective instead.
+- Head detaching from neck on yaw/pitch -> verify `neckPivot` sits at chin/neck junction (`head_base.y + head_base.h * 0.92`) and keep `head` pivot locked to torso/neck.
+- Mouse tracking / ear physics too twitchy -> tune `rig3d` angle caps (`yawDeg`, `pitchDownDeg`, `rollDeg`) in `manifest.json`.
+- Need `.moc3` / VTube Studio instead of `albedo-pet`? Export the Cubism-ready PSD via
+  `l2d-layer-processor/scripts/export_psd.py --verify` and import directly into Live2D Cubism Editor.
