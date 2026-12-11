@@ -87,8 +87,37 @@ TASK: Draw ONLY [PART_DESC] completely isolated on PURE #FFFFFF WHITE:
 - CRITICAL: ISOLATED [PART_NAME] ONLY — NO face, NO skin, NO other body parts, NO text, NO drop shadows.
 ```
 
-## 3. Concurrency & Reliability Tips
+### Template F — Outfit Deep-Split Sub-Parts & Articulated Elbow Arms
+```text
+Live2D model isolated [SUB_PART_NAME] on a PURE SOLID #FFFFFF WHITE background.
+Reference shows ONLY the cropped parent outfit layer ([PARENT_PART]) in [STYLE_ANCHOR].
+
+TASK: Draw ONLY [SUB_PART_DESC] cleanly isolated on PURE #FFFFFF WHITE:
+- Match the EXACT silhouette length, palette, trim, and line weight of the Reference (do NOT invent longer panels or extra ornaments not present in the cropped Reference).
+- For segmented arms (`arm_upper` + `arm_forearm`): draw the upper sleeve as a clean isolated cylinder (ZERO vertical torso-seam line copied along the inner edge), and give the forearm top a smooth CONVEX rounded elbow cap (NEVER concave) so elbow rotation leaves zero gaps.
+- For clean-base layers (`shorts_clean`, `bodice_core`, `choker_band`): cleanly INPAINT the area where the extracted static charm/bow/brooch sat so only smooth base fabric remains.
+- CRITICAL: Pure flat #FFFFFF white background, wide empty margins between parts, ZERO face/skin/body, ZERO boxes/text/shadows.
+```
+
+### Template G — Flagship Multi-Strand Silk Hair & Airy Wisps
+```text
+Live2D Pro-Model multi-strand silk hair layer sheet on a PURE SOLID #FFFFFF WHITE background.
+Reference shows the character's exact [HAIR_DESC] and [STYLE_ANCHOR].
+
+TASK: Draw cleanly separated, widely spaced isolated hair strands arranged side-by-side on PURE #FFFFFF WHITE (wide pure-white margins, ZERO boxes/text/head/face/shoulders):
+- Inner core strand (`back_strand_1` / `twintail_inner`): lush, weighty multi-lock silhouette with complete tapered top root that tucks cleanly behind the head/bow/clip.
+- Outer airy ribbon (`back_strand_2` / `twintail_outer`): lighter, slightly narrower flowing sub-strand with delicate S-curve wave and clean tapered top root (will animate with higher flutter and phase offset).
+- Side curls & cheek wisps (`side_curl` / `wisp`): graceful face-framing curl + feathery translucent fine temple/cheek air wisp with crisp tapered tips.
+- CRITICAL: Complete occluded top roots (NO flat horizontal shoulder-cutout seams!), pure flat #FFFFFF white background, ZERO head/body/accessories/shadows/text.
+```
+
+## 3. Concurrency, Reference Discipline & Reliability Tips
 
 - **Safe concurrency**: 2–4 concurrent requests via `nb3_client.py batch --workers 3 --delay 1.0`. Higher concurrency can trigger upstream rate-limits or intermittent 502/524 responses.
+- **Single-source reference discipline (avoid silhouette contamination)**: When splitting a short sub-part (e.g., short hip flaps `skirt_flap_L/R` from a bodice/corset), pass **ONLY the tight crop of the parent layer** — passing the full-body reference with a floor-length train can make the model hallucinate floor-length train panels instead of short flaps.
 - **Avoid regenerating cohesive bangs into 3 locks via AI**: AI-generated 3-lock bang sheets frequently shift hair color or crown alignment slightly compared to the master `front_bangs`. Instead, generate ONE pristine `front_bangs` (plus optionally a standalone `ahoge`), then deterministically slice it into `bang_L`, `bang_C`, `bang_R` + `bang_shadow` using `l2d-layer-processor/scripts/key_and_slice.py slice-bangs`.
+- **Smart mirroring for symmetric vs organic multi-strand hair**:
+  - For curved symmetric back waves (`strand_L1/L2` vs `R1/R2`), if one side generates cleaner curl direction and taper, horizontally mirror the spotless side rather than fighting inverted curves on the other side.
+  - For multi-strand twintails where two raw sheets each generate an L+R pair, cross-mirror Sheet B's strands against Sheet A's strands to produce organic, non-identical L/R inner+outer pairs with matched line weight.
+- **Clean-base inpainting rule**: Every time you split out a swinging charm, waist bow, brooch, or pendant gem, make sure the underlying base layer has the static copy cleanly inpainted out (or trimmed) so zero double-charm ghosting occurs when the dynamic piece swings.
 - **Keep base sclera/iris/lash aligned**: For symmetric characters, generate the left/right eye pair together on one face crop, or key one pristine eye and mirror around canvas center X if exact symmetry is desired.

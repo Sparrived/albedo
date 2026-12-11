@@ -49,9 +49,11 @@ uv run .agents/skills/l2d-manifest-builder/scripts/manifest_tool.py register-pro
   --manifest work/character/manifest.json \
   --spec work/pro_sprites_spec.json
 ```
-Supports all Pro Pack keys (`eye_smile_L/R`, `eye_lower_L/R`, `mouth_inner`, `mouth_teeth`,
-`mouth_tongue`, `mouth_cat_line`, `face_blush`, `face_sweat`, `eye_star_fx_L/R`,
-`<prefix>_bang_L/C/R`, `<prefix>_ahoge`, `neck_cylinder`, `nose`, `cranium_back`, etc.).
+Supports all Pro Pack keys:
+- Facial & expression upgrades: `eye_smile_L/R`, `eye_lower_L/R`, `mouth_inner`, `mouth_teeth`, `mouth_tongue`, `mouth_cat_line`, `face_blush`, `face_sweat`, `eye_star_fx_L/R`
+- Bangs, ahoge & v3 9-axis anatomy: `<prefix>_bang_L/C/R`, `<prefix>_ahoge`, `neck_cylinder`, `head_base_clean`, `nose`, `<prefix>_cranium_back`, `<prefix>_ear_outer/inner_L/R`
+- Multi-strand silk hair & outfit deep-split: `g_back_inner` / `g_back_tip_C`, `g_back_strand_L1/L2/R1/R2`, `c_twintail_inner/outer_L/R`, `g_side_curl_L/R` / `c_side_sub_L/R`, `<prefix>_wisp_L/R`, articulated arms (`*_arm_upper_L/R`, `*_arm_forearm_L/R`), and independent cloth/ribbon/chain/brooch/charm layers.
+- Always set the exact `"group"` (e.g., `starlight_hair`, `casual_hair`, `starlight_outfit`, `casual_outfit`) on outfit-specific `proSprites` so `albedo-pet` loads only active-skin textures into GPU VRAM!
 
 ### 3. Strictly Validate a Character Pack Before Display
 Always run `validate` before deploying or launching `albedo-pet`:

@@ -40,6 +40,8 @@ def white_bg_key_barrier(
     min_island: int = 20,
     open_holes: bool = False,
     hole_min_px: int = 12,
+    hole_min_y_frac: float = 0.0,
+    hole_max_y_frac: float = 1.0,
 ) -> np.ndarray:
     """
     Closed-barrier exterior flood-fill keying against pure #FFFFFF background.
@@ -64,11 +66,16 @@ def white_bg_key_barrier(
         ultra_white = (dist_w <= tol + 2.2) & (~bg_ext)
         lbl, n = ndimage.label(ultra_white)
         if n > 0:
-            # Open enclosed ultra-white islands whose surrounding ring is saturated/non-white
+            # Open enclosed ultra-white islands within [hole_min_y_frac, hole_max_y_frac] whose ring is colored
+            h_img = arr.shape[0]
             chroma = np.max(arr, axis=-1) - np.min(arr, axis=-1)
             for i in range(1, n + 1):
                 m = lbl == i
                 if int(m.sum()) < hole_min_px:
+                    continue
+                ys = np.where(m)[0]
+                cy_frac = float(ys.mean()) / max(1, h_img)
+                if cy_frac < hole_min_y_frac or cy_frac > hole_max_y_frac:
                     continue
                 ring = ndimage.binary_dilation(m, iterations=3) & (~m) & (dist_w > tol + 4.0)
                 if ring.any() and float((chroma[ring] > 14.0).mean()) > 0.45:
@@ -177,6 +184,9 @@ def key_image(
     tol: float,
     edge_soft: float,
     open_holes: bool,
+    hole_min_px: int = 12,
+    hole_min_y_frac: float = 0.0,
+    hole_max_y_frac: float = 1.0,
     defringe: int,
     white_thresh: float,
     full_dist: float,
@@ -184,7 +194,15 @@ def key_image(
 ) -> np.ndarray:
     if mode == "soft":
         return white_unmultiply_soft(im, white_thresh=white_thresh, full_dist=full_dist, boost=boost)
-    rgba = white_bg_key_barrier(im, tol=tol, edge_soft=edge_soft, open_holes=open_holes)
+    rgba = white_bg_key_barrier(
+        im,
+        tol=tol,
+        edge_soft=edge_soft,
+        open_holes=open_holes,
+        hole_min_px=hole_min_px,
+        hole_min_y_frac=hole_min_y_frac,
+        hole_max_y_frac=hole_max_y_frac,
+    )
     if defringe >= 0:
         rgba = defringe_rgba(rgba, erode_px=defringe)
     return rgba
@@ -202,6 +220,9 @@ def cmd_key(args: argparse.Namespace) -> int:
         tol=args.tol,
         edge_soft=args.edge_soft,
         open_holes=args.open_holes,
+        hole_min_px=args.hole_min_px,
+        hole_min_y_frac=args.hole_min_y_frac,
+        hole_max_y_frac=args.hole_max_y_frac,
         defringe=args.defringe,
         white_thresh=args.white_thresh,
         full_dist=args.full_dist,
@@ -260,6 +281,9 @@ def cmd_slice_grid(args: argparse.Namespace) -> int:
                 tol=args.tol,
                 edge_soft=args.edge_soft,
                 open_holes=args.open_holes,
+                hole_min_px=args.hole_min_px,
+                hole_min_y_frac=args.hole_min_y_frac,
+                hole_max_y_frac=args.hole_max_y_frac,
                 defringe=args.defringe,
                 white_thresh=args.white_thresh,
                 full_dist=args.full_dist,
@@ -284,6 +308,9 @@ def cmd_slice_components(args: argparse.Namespace) -> int:
         tol=args.tol,
         edge_soft=args.edge_soft,
         open_holes=args.open_holes,
+        hole_min_px=args.hole_min_px,
+        hole_min_y_frac=args.hole_min_y_frac,
+        hole_max_y_frac=args.hole_max_y_frac,
         defringe=args.defringe,
         white_thresh=args.white_thresh,
         full_dist=args.full_dist,
@@ -866,7 +893,10 @@ def add_matting_args(sp: argparse.ArgumentParser) -> None:
     sp.add_argument("--mode", choices=["barrier", "soft"], default="barrier", help="Matting mode (default: barrier)")
     sp.add_argument("--tol", type=float, default=4.2, help="[barrier] Pure-white Euclidean tolerance (default: 4.2)")
     sp.add_argument("--edge-soft", type=float, default=15.0, help="[barrier] AA rim ramp width (default: 15.0)")
-    sp.add_argument("--open-holes", action="store_true", help="[barrier] Open enclosed white background holes between hair/lace")
+    sp.add_argument("--open-holes", action="store_true", help="[barrier] Open enclosed white background holes between hair/lace/wisps")
+    sp.add_argument("--hole-min-px", type=int, default=12, help="[barrier --open-holes] Minimum enclosed hole area in px (default: 12)")
+    sp.add_argument("--hole-min-y-frac", type=float, default=0.0, help="[barrier --open-holes] Only open holes whose centroid Y/H >= this (protects top hair crown shine)")
+    sp.add_argument("--hole-max-y-frac", type=float, default=1.0, help="[barrier --open-holes] Only open holes whose centroid Y/H <= this (protects lower charm/gem highlights)")
     sp.add_argument("--defringe", type=int, default=1, help="[barrier] Foreground-pull defringe erosion px (-1 to disable, default: 1)")
     sp.add_argument("--white-thresh", type=float, default=8.0, help="[soft] Max-channel drop floor (default: 8.0)")
     sp.add_argument("--full-dist", type=float, default=135.0, help="[soft] Max-channel drop for full opacity (default: 135.0)")

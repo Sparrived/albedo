@@ -42,11 +42,23 @@ uv run .agents/skills/l2d-layer-processor/scripts/key_and_slice.py key \
   --out work/assets/head_base.png \
   --mode barrier --tol 4.2 --defringe 1 --tight-crop
 
-# Hair part with enclosed white gaps between strands
+# Hair part with enclosed white gaps between lower strands (protects bright upper crown highlights!)
 uv run .agents/skills/l2d-layer-processor/scripts/key_and_slice.py key \
   --in work/raw/back_hair.png \
   --out work/assets/back_hair.png \
-  --mode barrier --tol 4.0 --open-holes --defringe 1 --tight-crop
+  --mode barrier --tol 4.4 --open-holes --hole-min-px 36 --hole-min-y-frac 0.34 --defringe 1 --tight-crop
+
+# Ultra-thin airy wisps / flyaway strands (clears enclosed background loops without eroding 1px tips)
+uv run .agents/skills/l2d-layer-processor/scripts/key_and_slice.py key \
+  --in work/raw/wisp_L.png \
+  --out work/assets/wisp_L.png \
+  --mode barrier --tol 4.5 --open-holes --hole-min-px 15 --defringe 0 --tight-crop
+
+# Pendant gem / charm with a top jump-ring hole (clears upper ring only; keeps white highlights on lower charm solid!)
+uv run .agents/skills/l2d-layer-processor/scripts/key_and_slice.py key \
+  --in work/raw/choker_gem.png \
+  --out work/assets/choker_gem.png \
+  --mode barrier --tol 4.4 --open-holes --hole-max-y-frac 0.35 --defringe 1 --tight-crop
 
 # Fine strokes / eyelashes / blush
 uv run .agents/skills/l2d-layer-processor/scripts/key_and_slice.py key \

@@ -53,8 +53,14 @@ Choose the granularity that fits the user's goal:
   2. `raw_mouth_anatomy.png`: 2x2 sheet -> `mouth_inner`, `mouth_teeth`, `mouth_tongue`, `mouth_cat_line` (5-part continuous lip-sync)
   3. `raw_face_fx_sheet.png`: 1x3 row -> `face_blush`, `eye_star_fx_L/R`, `face_sweat`
   4. Optional `ahoge` + split bangs (note: for 100% seamless color/line match, prefer slicing `front_bangs` deterministically with `l2d-layer-processor/scripts/key_and_slice.py slice-bangs` rather than regenerating bangs from scratch!).
-- **Pro Pack B (0 extra AI calls — deterministic 9-axis 3D anatomy!)**:
+- **Pro Pack B — Deterministic 9-Axis 3D Anatomy (0 extra AI calls)**:
   - For maximum `albedo-pet` v3 9-axis depth (independent chin/neck lift & dynamic chin shadow, 3D nose apex, hollow 2-layer cat-ear parallax, and full crown volume on look-down), run `l2d-layer-processor/scripts/key_and_slice.py extract-anatomy --manifest <manifest.json>` directly on your keyed master layers! Only generate custom AI parts via Template E if the character has non-standard ear geometry or bold stylized nose/neck accessories.
+- **Pro Pack C — Outfit Deep-Split & Articulated Waving Arms (+6–10 calls, optional luxury upgrade)**:
+  - Split complex outfits into independently swinging cloth, ribbon, chain, charm, and brooch layers (`bodice_core` + `chest_brooch`, `skirt_front_petti` + `skirt_flap_L/R`, `waist_bow_core` + `waist_ribbon_L/R` + `waist_chain_L/R`, `train_wing_L/R`, `choker_band` + `choker_gem`/`choker_charm`, `orn_top_L/R` + `tassel_L/R`, `tail_charm`), plus 2-segment articulated arms (`arm_upper_L/R` + `arm_forearm_L/R`) for elbow waving on head-pat and speech.
+  - Whenever extracting a dangling charm/ribbon/brooch from a parent outfit layer, generate or inpaint a **clean base layer** (e.g., `shorts_clean`, `bodice_core`, trimmed `choker_band`) with the static charm removed so it never double-renders underneath when the dynamic part swings!
+- **Pro Pack D — Flagship Multi-Strand Silk Hair (+4–6 calls, optional ultra-silky hair)**:
+  - Split `back_hair_C` into a steady shaded inner base (`back_inner`) + a flowing luminous veil (`back_tip_C`), split `back_hair_L/R` (or twintails) into a weighty lush inner strand (`strand_1`/`inner`) + an airy phase-offset outer strand (`strand_2`/`outer`) that separates silkily in motion, and add face-framing `side_curl_L/R` / `side_sub_L/R` + translucent cheek `wisp_L/R`.
+  - Pair with `albedo-pet`'s `RigSurface::Hair` gravity-hang projection + 3-stage cascaded S-curve physics so long hair flows fluidly without flinging upward on head pitch.
 
 > **Important Anti-Ghosting Rule**: Do **NOT** generate 45° alternate-angle sprites intended for
 > naive alpha cross-fading over front layers — cross-fading front + 45° sprites causes double

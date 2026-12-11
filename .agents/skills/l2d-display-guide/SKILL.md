@@ -25,9 +25,9 @@ Direct3D11 + DirectComposition), plus OBS transparent capture and Albedo `pet-mc
    - On Windows (PowerShell / cmd): run `clients/albedo-pet/build_windows.bat` or `cargo build --release` inside `clients/albedo-pet/`.
    - From WSL2 calling Windows toolchain:
      ```bash
-     cd clients/albedo-pet && cargo.exe build --release < /dev/null
+     cd clients/albedo-pet && cargo.exe build --release --color=never < /dev/null
      ```
-     *(Always redirect `< /dev/null` when invoking `.exe` from WSL2 to avoid PTY stdin hangs.)*
+     *(Always redirect `< /dev/null` when invoking `.exe` from WSL2 to avoid PTY stdin hangs. Prefer default `crates.io` over third-party mirrors if large `windows`/`windows-sys` crates stall, and if `albedo-pet.exe` is currently running on Windows, close it before overwriting or copy to a new filename first.)*
 3. **Deploy Character Pack + Generate `config.toml`** via [deploy_pet.py](./scripts/deploy_pet.py):
    ```bash
    uv run .agents/skills/l2d-display-guide/scripts/deploy_pet.py \
@@ -70,9 +70,11 @@ Configure top-level settings in `config.toml` (matching `clients/albedo-pet/src/
 
 If the user reports visual issues while viewing the character, consult
 [display_and_obs.md](./references/display_and_obs.md) for root causes and exact fixes:
+- Long hair flies upward/outward on head pitch (nodding) -> ensure hair uses `back_hair_C/L/R` or `side_hair_L/R` roles (mapped to `RigSurface::Hair` gravity-hang projection in `rig_3d.rs`, where only the scalp root follows 3D head pitch while hair below the eye-line hangs vertically under gravity).
 - Vertical hairline seams across face/body -> never strip-slice `head_base`/`torso_front`; ensure `draw_warped` strip overlap >= `4.5px`.
 - Double-image ghosting at large head angles -> disable/remove 45° alternate sprite alpha cross-fading; use `rig3d` mesh perspective instead.
 - Head detaching from neck on yaw/pitch -> verify `neckPivot` sits at chin/neck junction (`head_base.y + head_base.h * 0.92`) and keep `head` pivot locked to torso/neck.
 - Mouse tracking / ear physics too twitchy -> tune `rig3d` angle caps (`yawDeg`, `pitchDownDeg`, `rollDeg`) in `manifest.json`.
+- Native desktop pet is the primary OBS streaming source (no need to maintain a parallel WebOBS/browser-source engine).
 - Need `.moc3` / VTube Studio instead of `albedo-pet`? Export the Cubism-ready PSD via
   `l2d-layer-processor/scripts/export_psd.py --verify` and import directly into Live2D Cubism Editor.

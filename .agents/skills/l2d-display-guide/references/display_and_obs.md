@@ -3,8 +3,8 @@
 ## 1. `albedo-pet` Runtime Architecture
 
 Located in `clients/albedo-pet/`:
-- **Rendering**: Pure Windows GPU pipeline (`Direct3D11` v3 9-point perspective subdivided mesh + per-vertex dynamic anime cel-shading + `FaceMask`/`MouthMask` offscreen alpha clipping + `Direct2D` particle overlay + `DirectComposition` premultiplied alpha swapchain + `DirectWrite` speech bubbles). Zero WebView, zero OpenGL, zero local HTTP port.
-- **Footprint**: ~0.95–1.0 MB native binary, ~15–20 MB RAM, <1% CPU at 60 FPS.
+- **Rendering**: Pure Windows GPU pipeline (`Direct3D11` v3 9-point perspective subdivided mesh + per-vertex dynamic anime cel-shading + `RigSurface::Hair` gravity-hang hair projection + 3-stage cascaded silk hair physics with vertical buoyancy & arc-conserving `WaveCurve` + articulated elbow waving & independent cloth/jewelry springs + `FaceMask`/`MouthMask` offscreen alpha clipping + `Direct2D` particle overlay + `DirectComposition` premultiplied alpha swapchain + `DirectWrite` speech bubbles). Zero WebView, zero OpenGL, zero local HTTP port (replaces legacy WebOBS browser sources).
+- **Footprint**: ~1.05 MB native binary, ~20–25 MB RAM, <1% CPU at 60 FPS (loads only active-skin sprites into GPU VRAM).
 - **Character Auto-Discovery Order**:
   1. `ALBEDO_PET_CHARACTER_DIR` environment variable
   2. `character_dir` in `config.toml`
@@ -34,9 +34,11 @@ Located in `clients/albedo-pet/`:
 | **Head shifts off the neck when turning** | `neckPivot` misplaced or `head` horizontal shift much larger than `torso`/`neck_acc` | Place `neckPivot` at `(head_base.x + w/2, head_base.y + h * 0.92)` and lock head translation to neck anchor. |
 | **Dark or milky outline around hair on dark wallpaper** | Incomplete white un-premultiplication or green-screen spill | Re-key from `#FFFFFF` source with `key_and_slice.py key --mode barrier --defringe 1`. |
 | **Far eye clipped off cheek ("cyclops") at extreme yaw** | `headDepthRatio` too deep (`> 0.6`, basketball sphere) or `yawDeg` too large (`> 22°`) / double-stacking body+head yaw | Keep bas-relief `headDepthRatio` around `0.38–0.45` and `yawDeg` around `16°–19°`; rely on v3 9-point nonlinear keystone (`cheekSculpt`) for dramatic perspective without pushing eyes past `FaceMask`. |
-| **Long back hair flies sideways like a rigid board** | Layer uses unknown role (e.g., bare `back_hair`) instead of `back_hair_C/L/R` | Use roles `back_hair_C`, `back_hair_L`, `back_hair_R` so `albedo-pet` automatically activates gravity-drape damping below `neckPivot.y` and the 2-segment S-curve hair chain. |
+| **Long back/side hair flies upward or swings like a rigid board when nodding (pitch)** | Hair layer projected on rigid `RigSurface::Head` (or uses unknown bare `back_hair` role) instead of gravity-hang `RigSurface::Hair` | Use standard roles `back_hair_C`, `back_hair_L`, `back_hair_R`, `side_hair_L`, `side_hair_R` (and multi-strand silk hair keys): `albedo-pet` maps them to `RigSurface::Hair` so only the scalp root rides 3D head pitch while hair below `head_cy - head_ry * 0.10` transitions smoothly to vertical gravity hang (preserving yaw Z-parallax + 3-stage silk wind sway). Keep face-hugging `front_bangs`/`ahoge`/`wisp_L/R` on `RigSurface::Head`. |
+| **Static charm/bow visible underneath swinging dynamic charm** | Base outfit sprite (`shorts`, `choker`, `bodice`) still has the original static charm painted on it | Generate/inpaint a clean base sprite (`c_shorts_clean`, `g_bodice_core`, trimmed `c_choker_band`) with the static charm removed and register it in `proSprites`. |
 | **Double ear fur ghosting during 3D ear parallax** | Original white inner fur left painted inside `ear_outer_L/R` behind `ear_inner_L/R` | Run `key_and_slice.py extract-anatomy` so `ear_outer_L/R` fills its hollow interior with a clean shaded pastel backing. |
 | **Menu/UI crash on right-click in custom Win32 forks** | Holding a Rust `RefCell` borrow across modal `TrackPopupMenu` while 60 FPS `WM_TICK` runs | Always snapshot UI state and drop borrows before `TrackPopupMenu`; use `try_borrow`/`try_borrow_mut`. |
+| **Cannot overwrite `albedo-pet.exe` from WSL2 (`Input/output error`)** | Running Windows process locks the `.exe` binary on NTFS | Close the running pet before copying, or copy to a temporary filename (`albedo-pet-new.exe`) and rename after closing. |
 
 ## 4. Controls & Interactive Shortcuts (`albedo-pet`)
 
