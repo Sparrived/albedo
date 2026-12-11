@@ -67,6 +67,7 @@ func bootBeing(ctx context.Context, cfgPath string, logger *slog.Logger) (*core.
 		time.Duration(cfg.LLM.ImageTimeoutSeconds*float64(time.Second)),
 		cfg.LLM.MaxRetries,
 	)
+	client.Logger = logger
 
 	if strings.TrimSpace(cfg.LLM.AdminAPIKey) != "" {
 		syncCtx, cancel := context.WithTimeout(ctx, 15*time.Second)

@@ -92,12 +92,13 @@ func (tc ToolCall) ToWire() WireToolCall {
 
 // ChatRequest asks AMKR to run one completion round for a task name.
 type ChatRequest struct {
-	Model        string
-	SystemPrompt string
-	Messages     []Message
-	Tools        []ToolDefinition
-	ToolChoice   any // nil, "auto", "none"
-	OnDelta      func(string)
+	Model          string
+	SystemPrompt   string
+	Messages       []Message
+	Tools          []ToolDefinition
+	ToolChoice     any    // nil, "auto", "none"
+	PromptCacheKey string // optional sticky session / prompt-cache affinity key sent via HTTP headers
+	OnDelta        func(string)
 }
 
 // PromptTokensDetails holds OpenAI/Gemini-style prompt cache breakdown.

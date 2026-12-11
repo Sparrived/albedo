@@ -16,9 +16,13 @@ import (
 func TestClientChatSSEAndToolCalls(t *testing.T) {
 	var capturedBody map[string]any
 	var capturedWorkspace string
+	var capturedSession string
+	var capturedAMKRSession string
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		capturedWorkspace = r.Header.Get("X-AMKR-Workspace")
+		capturedSession = r.Header.Get("X-Session-Id")
+		capturedAMKRSession = r.Header.Get("X-AMKR-Session")
 		_ = json.NewDecoder(r.Body).Decode(&capturedBody)
 		w.Header().Set("Content-Type", "text/event-stream")
 		flusher, _ := w.(http.Flusher)
@@ -44,8 +48,9 @@ func TestClientChatSSEAndToolCalls(t *testing.T) {
 
 	cli := NewClient(srv.URL, "amkr_ik_test", "albedo/yuebai", 5*time.Second, 5*time.Second, 0)
 	res, err := cli.Chat(context.Background(), ChatRequest{
-		Model:        "response_generate",
-		SystemPrompt: "你是月白",
+		Model:          "response_generate",
+		SystemPrompt:   "你是月白",
+		PromptCacheKey: "qq:group:1057020972#ep1",
 		Messages: []Message{{
 			Role: "user",
 			Content: []ContentPart{
@@ -59,6 +64,9 @@ func TestClientChatSSEAndToolCalls(t *testing.T) {
 	}
 	if capturedWorkspace != "albedo/yuebai" {
 		t.Fatalf("unexpected workspace header: %q", capturedWorkspace)
+	}
+	if capturedSession != "qq:group:1057020972#ep1" || capturedAMKRSession != "qq:group:1057020972#ep1" {
+		t.Fatalf("unexpected session headers: X-Session-Id=%q X-AMKR-Session=%q", capturedSession, capturedAMKRSession)
 	}
 	// Verify AMKR contract: no sampling parameters sent.
 	for _, forbidden := range []string{"temperature", "top_p", "max_tokens"} {

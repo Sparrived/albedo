@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"mime/multipart"
 	"net"
 	"net/http"
@@ -38,6 +39,7 @@ type Client struct {
 	ImageTimeout time.Duration
 	MaxRetries   int
 	HTTPClient   *http.Client
+	Logger       *slog.Logger
 }
 
 // NewClient creates an AMKR client. HTTPClient.Timeout is intentionally 0 so
@@ -110,6 +112,9 @@ func (c *Client) Chat(ctx context.Context, req ChatRequest) (*ChatResult, error)
 	var lastErr error
 	for attempt := 0; attempt <= c.MaxRetries; attempt++ {
 		if attempt > 0 {
+			if c.Logger != nil {
+				c.Logger.Warn("llm chat retrying", "model", req.Model, "attempt", attempt, "err", lastErr)
+			}
 			select {
 			case <-ctx.Done():
 				return nil, ctx.Err()
@@ -148,6 +153,10 @@ func (c *Client) chatOnce(ctx context.Context, req ChatRequest) (*ChatResult, er
 	}
 	if c.Workspace != "" {
 		httpReq.Header.Set("X-AMKR-Workspace", c.Workspace)
+	}
+	if key := strings.TrimSpace(req.PromptCacheKey); key != "" {
+		httpReq.Header.Set("X-AMKR-Session", key)
+		httpReq.Header.Set("X-Session-Id", key)
 	}
 
 	wd := newWatchdog(c.ChunkTimeout, cancel)
