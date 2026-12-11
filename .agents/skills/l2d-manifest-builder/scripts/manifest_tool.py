@@ -51,38 +51,50 @@ DEFAULT_RIG3D = {
     "cheekSculpt": 0.92,
 }
 
-# Standard back-to-front draw priority when scanning an un-ordered assets folder
+# Standard back-to-front draw priority matching clients/albedo-pet/src/engine/{d2d_render,mesh_render,rig_3d}.rs
 ROLE_Z_ORDER = [
-    "back_hair",
     "tail",
+    "back_hair_R",
+    "back_hair_L",
+    "back_hair_C",
+    "skirt_back",
+    "torso_back",
     "cranium_back",
-    "ear_L",
-    "ear_R",
     "leg_L",
     "leg_R",
+    "torso_base",
     "arm_L",
     "arm_R",
     "torso_front",
+    "waist_bow",
     "neck",
     "neck_acc",
     "head_base",
     "bang_shadow",
-    "eye_sclera_L",
-    "eye_sclera_R",
-    "eye_iris_L",
-    "eye_iris_R",
-    "eye_lash_L",
-    "eye_lash_R",
-    "eyebrow_L",
-    "eyebrow_R",
     "nose",
     "mouth_happy",
     "mouth_cat",
     "mouth_o",
     "mouth_neutral",
-    "side_hair_L",
+    "eye_sclera_R",
+    "eye_iris_R",
+    "eye_lash_R",
+    "eye_sclera_L",
+    "eye_iris_L",
+    "eye_lash_L",
+    "ear_R",
+    "ear_inner_R",
+    "ear_L",
+    "ear_inner_L",
     "side_hair_R",
+    "side_hair_L",
     "front_bangs",
+    "eyebrow_R",
+    "eyebrow_L",
+    "hair_acc_R",
+    "hair_acc_L",
+    "hair_orn_R",
+    "hair_orn_L",
     "head_crown",
     "head_front_acc",
 ]
@@ -90,18 +102,23 @@ ROLE_Z_ORDER = [
 
 def infer_role_and_group(stem: str) -> tuple[str, str]:
     """Infer generic (role, group) from a PNG filename stem."""
+    # Accept legacy bare `back_hair` filenames by normalizing to `back_hair_C`
+    if stem == "back_hair":
+        return "back_hair_C", "shared"
+    if stem.endswith("_back_hair"):
+        return "back_hair_C", f"{stem[:-len('_back_hair')]}_hair"
     for known in ROLE_Z_ORDER:
         if stem == known:
             return known, "shared"
         if stem.endswith("_" + known):
             prefix = stem[: -(len(known) + 1)]
-            if "hair" in known or "bang" in known:
+            if "hair" in known or "bang" in known or known == "cranium_back":
                 return known, f"{prefix}_hair"
             if known.startswith("ear_"):
                 return known, f"{prefix}_ear"
             if known == "tail":
                 return known, f"{prefix}_tail"
-            if "acc" in known or "crown" in known:
+            if "acc" in known or "orn" in known or "crown" in known:
                 return known, f"{prefix}_acc"
             return known, f"{prefix}_outfit"
     return stem, "shared"
@@ -109,16 +126,26 @@ def infer_role_and_group(stem: str) -> tuple[str, str]:
 
 def infer_default_pivot(role: str, x: float, y: float, w: float, h: float) -> tuple[float, float]:
     """Compute sensible anchor pivot (px, py) by anatomical role."""
-    if role in ("front_bangs", "side_hair_L", "side_hair_R", "back_hair", "bang_shadow"):
+    if role in (
+        "front_bangs",
+        "side_hair_L",
+        "side_hair_R",
+        "back_hair_C",
+        "back_hair_L",
+        "back_hair_R",
+        "bang_shadow",
+    ):
         return round(x + w * 0.5, 1), round(y + h * 0.14, 1)
-    if role == "ear_L":
+    if role in ("ear_L", "ear_inner_L"):
         return round(x + w * 0.72, 1), round(y + h * 0.85, 1)
-    if role == "ear_R":
+    if role in ("ear_R", "ear_inner_R"):
         return round(x + w * 0.28, 1), round(y + h * 0.85, 1)
     if role == "tail":
         return round(x + w * 0.25, 1), round(y + h * 0.20, 1)
     if role == "head_base":
         return round(x + w * 0.5, 1), round(y + h * 0.92, 1)
+    if role == "neck":
+        return round(x + w * 0.5, 1), round(y + h * 0.62, 1)
     return round(x + w * 0.5, 1), round(y + h * 0.5, 1)
 
 
@@ -414,6 +441,19 @@ def cmd_validate(args: argparse.Namespace) -> int:
     if isinstance(pro, dict):
         for pk, pv in pro.items():
             check_sprite(pv, f"proSprites[{pk}]")
+        # Check v3 paired anatomy consistency
+        has_neck = "neck_cylinder" in pro
+        has_clean = "head_base_clean" in pro
+        if has_neck != has_clean:
+            warnings.append(
+                "proSprites should pair 'neck_cylinder' and 'head_base_clean' together "
+                "(albedo-pet v3 only activates independent neck when both are present)"
+            )
+    if "back_hair" in seen_roles:
+        warnings.append(
+            "Layer uses bare role 'back_hair'; rename to 'back_hair_C' (and optional 'back_hair_L'/'back_hair_R') "
+            "so albedo-pet applies head-attached reverse parallax and gravity-drape hair physics"
+        )
 
     # Preset coverage check
     presets = (m.get("meta") or {}).get("presets") or []

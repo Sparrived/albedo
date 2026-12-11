@@ -90,14 +90,28 @@ uv run .agents/skills/l2d-layer-processor/scripts/key_and_slice.py slice-bangs \
 Outputs `bang_L.png`, `bang_C.png`, `bang_R.png`, `bang_shadow.png` and prints exact canvas
 coordinates + root pivots ready for `l2d-manifest-builder`.
 
-### 4. Mirror Symmetric L/R Assets
+### 4. Deterministically Extract v3 9-Axis 3D Anatomy Layers (Zero AI Drift)
+To unlock `albedo-pet` v3's full 9-axis depth (independent neck lift + dynamic chin-cast shadow,
+3D nose apex, hollow 2-layer animal-ear parallax, and smooth back-of-crown hair dome on look-down)
+without risking AI color/line drift, run `extract-anatomy` on a validated `manifest.json`:
+
+```bash
+uv run .agents/skills/l2d-layer-processor/scripts/key_and_slice.py extract-anatomy \
+  --manifest work/character/manifest.json
+```
+Generates non-destructive `assets/pro_*.png` files (`head_base_clean`, `neck_cylinder`, `nose`,
+`<proPrefix>_ear_outer/inner_L/R`, `<proPrefix>_cranium_back`) and registers them automatically
+in `manifest.json["proSprites"]` (original `head_base.png` and `ear_L/R.png` remain intact for
+classic 2D fallback). Always visually inspect the extracted sprites on a dark QC grid!
+
+### 5. Mirror Symmetric L/R Assets
 ```bash
 uv run .agents/skills/l2d-layer-processor/scripts/key_and_slice.py mirror \
   --in work/assets/ear_L.png --out work/assets/ear_R.png \
   --canvas-w 1512 --x 520 --y 80 --px 610 --py 240
 ```
 
-### 5. Render Mandatory Multi-Background QC Composite
+### 6. Render Mandatory Multi-Background QC Composite
 Always verify keyed parts on **dark navy (`#121628`)**, **light neutral**, and **checkerboard**
 before shipping — white halos invisible on light backgrounds jump out immediately on dark navy:
 
@@ -114,7 +128,7 @@ uv run .agents/skills/l2d-layer-processor/scripts/key_and_slice.py qc-sheet \
   --out work/qc/parts_grid_qc.png
 ```
 
-### 6. Export Cubism-Ready PSD (Optional — for Live2D Cubism Editor)
+### 7. Export Cubism-Ready PSD (Optional — for Live2D Cubism Editor)
 ```bash
 uv run .agents/skills/l2d-layer-processor/scripts/export_psd.py \
   --manifest work/character/manifest.json \

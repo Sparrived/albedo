@@ -74,18 +74,22 @@ fields (`meta.eyeAnchor`, `meta.hitboxes`, `meta.moods`, `meta.presets`, `rig3d.
 | Head & Neck | `head_base`, `neck` (optional), `nose` (optional), `cranium_back` (optional) | Head 9-axis pivot locked to neck; `head_base` provides face clipping mask. |
 | Eyes (Jelly Rig) | `eye_sclera_L`, `eye_sclera_R`, `eye_iris_L`, `eye_iris_R`, `eye_lash_L`, `eye_lash_R`, `eyebrow_L`, `eyebrow_R` | 7-layer jelly eye deformation, blink spring, mouse gaze tracking, and brow follow. |
 | Mouth (Base) | `mouth_happy`, `mouth_cat`, `mouth_o`, `mouth_neutral` | Mood switching + lip-sync fallback when `proSprites` continuous mouth is absent. |
-| Hair | `back_hair`, `side_hair_L`, `side_hair_R`, `front_bangs`, `bang_shadow` | Secondary spring inertia + curve mesh sway. |
-| Features & Acc | `ear_L`, `ear_R`, `tail`, `head_crown`, `head_front_acc`, `neck_acc` | Interactive ear-flick springs, tail sway, and head/neck parallax. |
-| Body | `torso_front`, `arm_L`, `arm_R`, `leg_L`, `leg_R` | Breathing + waist-pivot body 3-axis sway. |
+| Hair | `back_hair_C`, `back_hair_L`, `back_hair_R`, `side_hair_L`, `side_hair_R`, `front_bangs`, `bang_shadow` | 2-segment cascaded spring chain, reverse rear-head parallax, and long-hair gravity-drape damping below `neckPivot.y`. *(Use `back_hair_C`, not bare `back_hair`.)* |
+| Features & Acc | `ear_L`, `ear_R`, `ear_inner_L`, `ear_inner_R`, `tail`, `head_crown`, `head_front_acc`, `hair_acc_L/R`, `hair_orn_L/R`, `neck_acc`, `waist_bow` | Interactive ear-flick springs, tail S-wave, and head/neck/waist parallax. |
+| Body | `torso_base`, `torso_back`, `torso_front`, `skirt_back`, `arm_L`, `arm_R`, `leg_L`, `leg_R` | Breathing + waist-pivot body 3-axis cylinder sway and continuous cloth waves. |
 
 ## Recognized `proSprites` Keys (Optional Upgrades)
 
 When present in `manifest.json["proSprites"]`, `albedo-pet` upgrades rendering automatically:
 
 - **Pro Eyes**: `eye_smile_L`, `eye_smile_R` (crescent happy eyes on head-pat), `eye_lower_L`, `eye_lower_R` (lower eyelashes), `eye_star_fx_L`, `eye_star_fx_R` (starry eye glints).
-- **5-Part Continuous Mouth**: `mouth_inner`, `mouth_teeth`, `mouth_tongue`, `mouth_cat_line` (replaces discrete base mouth layers with smooth jaw-open animation + interior clipping).
+- **5-Part Continuous Mouth**: `mouth_inner`, `mouth_teeth`, `mouth_tongue`, `mouth_cat_line` (replaces discrete base mouth layers with smooth jaw-open animation + `mouth_inner ∩ head_base` clipping).
 - **Expression FX**: `face_blush` (head-pat / shy cheek blush), `face_sweat` (surprised sweat drop).
 - **3-Lock Independent Bangs + Ahoge**: `<proPrefix>_bang_L`, `<proPrefix>_bang_C`, `<proPrefix>_bang_R`, `<proPrefix>_ahoge` (or `bang_L/C/R`, `ahoge` when `proPrefix` is empty).
-- **Optional 3D Anatomy**: `neck_cylinder`, `head_base_clean`, `nose`, `cranium_back`, `ear_inner_L/R`, `ear_outer_L/R`.
+- **Optional v3 9-Axis 3D Anatomy** *(generated deterministically via `key_and_slice.py extract-anatomy`)*:
+  - `neck_cylinder` + `head_base_clean` (**must be paired** — unlocks independent body-attached neck + dynamic chin-cast shadow in 3D mode while preserving `head_base` for 2D fallback)
+  - `nose` (independent face-dome apex)
+  - `<proPrefix>_cranium_back` (or `cranium_back` when `proPrefix` is empty — fills crown hair on deep look-down)
+  - `<proPrefix>_ear_outer_L/R` + `<proPrefix>_ear_inner_L/R` (or `ear_outer_L/R` + `ear_inner_L/R` when `proPrefix` is empty — hollow 2-layer animal-ear parallax)
 
 Optional per-layer 3D overrides: `"zOffset"` (additive depth in head-radius units, `+` toward camera) and `"meshDiv"` (explicit mesh subdivision count, `0` = auto).

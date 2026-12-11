@@ -3,12 +3,12 @@
 ## 1. `albedo-pet` Runtime Architecture
 
 Located in `clients/albedo-pet/`:
-- **Rendering**: Pure Windows GPU pipeline (`Direct3D11` + `Direct2D` + `DirectComposition` premultiplied alpha swapchain + `DirectWrite` speech bubbles). Zero WebView, zero OpenGL, zero local HTTP port.
-- **Footprint**: ~0.9–1.2 MB native binary, ~15–20 MB RAM, <1% CPU at 60 FPS.
+- **Rendering**: Pure Windows GPU pipeline (`Direct3D11` v3 9-point perspective subdivided mesh + per-vertex dynamic anime cel-shading + `FaceMask`/`MouthMask` offscreen alpha clipping + `Direct2D` particle overlay + `DirectComposition` premultiplied alpha swapchain + `DirectWrite` speech bubbles). Zero WebView, zero OpenGL, zero local HTTP port.
+- **Footprint**: ~0.95–1.0 MB native binary, ~15–20 MB RAM, <1% CPU at 60 FPS.
 - **Character Auto-Discovery Order**:
   1. `ALBEDO_PET_CHARACTER_DIR` environment variable
   2. `character_dir` in `config.toml`
-  3. `./character/manifest.json` next to `albedo-pet.exe`
+  3. `./character`, `./characters/<first>`, `./web`, `../character`, `../web` next to `albedo-pet.exe`
 
 ## 2. Tuning 9-Axis Perspective (`rig3d` in `manifest.json`)
 
@@ -33,6 +33,9 @@ Located in `clients/albedo-pet/`:
 | **Double-chin / double-ear ghosting at side angles** | Alpha cross-fading front layers with 45° alternate PNGs | Never alpha-blend 45° sprites over front layers; drive turns with `rig3d` mesh deformation + parallax. |
 | **Head shifts off the neck when turning** | `neckPivot` misplaced or `head` horizontal shift much larger than `torso`/`neck_acc` | Place `neckPivot` at `(head_base.x + w/2, head_base.y + h * 0.92)` and lock head translation to neck anchor. |
 | **Dark or milky outline around hair on dark wallpaper** | Incomplete white un-premultiplication or green-screen spill | Re-key from `#FFFFFF` source with `key_and_slice.py key --mode barrier --defringe 1`. |
+| **Far eye clipped off cheek ("cyclops") at extreme yaw** | `headDepthRatio` too deep (`> 0.6`, basketball sphere) or `yawDeg` too large (`> 22°`) / double-stacking body+head yaw | Keep bas-relief `headDepthRatio` around `0.38–0.45` and `yawDeg` around `16°–19°`; rely on v3 9-point nonlinear keystone (`cheekSculpt`) for dramatic perspective without pushing eyes past `FaceMask`. |
+| **Long back hair flies sideways like a rigid board** | Layer uses unknown role (e.g., bare `back_hair`) instead of `back_hair_C/L/R` | Use roles `back_hair_C`, `back_hair_L`, `back_hair_R` so `albedo-pet` automatically activates gravity-drape damping below `neckPivot.y` and the 2-segment S-curve hair chain. |
+| **Double ear fur ghosting during 3D ear parallax** | Original white inner fur left painted inside `ear_outer_L/R` behind `ear_inner_L/R` | Run `key_and_slice.py extract-anatomy` so `ear_outer_L/R` fills its hollow interior with a clean shaded pastel backing. |
 | **Menu/UI crash on right-click in custom Win32 forks** | Holding a Rust `RefCell` borrow across modal `TrackPopupMenu` while 60 FPS `WM_TICK` runs | Always snapshot UI state and drop borrows before `TrackPopupMenu`; use `try_borrow`/`try_borrow_mut`. |
 
 ## 4. Controls & Interactive Shortcuts (`albedo-pet`)
@@ -47,6 +50,7 @@ Located in `clients/albedo-pet/`:
   - `1`–`9`: Switch moods defined in `manifest.meta.moods`
   - `S`: Cycle presets defined in `manifest.meta.presets`
   - `P` / `E` / `B`: Trigger head-pat / ear-flick / jelly-blink manually
+  - `V`: Toggle **九轴 3D 透视** (D3D11 v3 9-axis perspective mesh vs classic 2D mode, saved to `config.toml`)
 
 ## 5. OBS Studio Streaming Recipe
 

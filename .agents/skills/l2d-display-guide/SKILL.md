@@ -35,14 +35,14 @@ Direct3D11 + DirectComposition), plus OBS transparent capture and Albedo `pet-mc
      --dest /path/to/MyPet \
      --exe clients/albedo-pet/target/release/albedo-pet.exe \
      --obs-mode \
-     --ws-url "wss://your-albedo-host/pet/ws"
+     --ws-url "wss://your-albedo-host/ws/pet"
    ```
-   *(Pass `--ws-token` via env var `PET_WS_TOKEN` instead of shell history when possible.)*
+   *(Pass `--ws-token` via env var `ALBEDO_PET_TOKEN` instead of shell history when possible.)*
 4. **Launch `albedo-pet.exe`**:
-   - Automatically discovers `character/manifest.json` (or custom `character_dir` in `config.toml`,
-     or `ALBEDO_PET_CHARACTER_DIR` env override).
-   - Right-click the character to access the dynamic preset/mood menu, OBS visibility toggle,
-     and Broadcast Clean Mode (hide chat bubbles).
+   - Automatically discovers `character/manifest.json`, `characters/*/manifest.json`, or `web/manifest.json`
+     (overridable via `character_dir` in `config.toml` or `ALBEDO_PET_CHARACTER_DIR`).
+   - Right-click the character to access presets, moods, **`九轴 3D 透视 (V)`** (live 2D↔3D A/B toggle,
+     hotkey **`V`**), OBS visibility toggle, and Broadcast Clean Mode (hide chat bubbles).
 
 ## OBS Studio Transparent Window Capture (Zero Green-Screen / Zero Web)
 
@@ -59,9 +59,10 @@ captures transparency natively without a browser source or chroma key:
 
 ## Connecting to Albedo `pet-mcp` (Remote AI Chat, Emotes & Outfits)
 
-Configure `[ws]` / top-level settings in `config.toml`:
-- `ws_url`: WebSocket endpoint of `mcp/pet/server.py` (e.g., `wss://<server>/pet/ws`)
-- `ws_token`: Matches `PET_WS_TOKEN` on the server
+Configure top-level settings in `config.toml` (matching `clients/albedo-pet/src/config.rs`):
+- `server_ws_url`: WebSocket endpoint of `mcp/pet/server.py` (e.g., `wss://<server>/ws/pet` or `ws://127.0.0.1:8939/ws/pet`; env override: `ALBEDO_PET_WS_URL`)
+- `token`: Matches `ALBEDO_PET_CLIENT_TOKEN` / `ALBEDO_PET_MCP_TOKEN` on the server (env override: `ALBEDO_PET_TOKEN`)
+- `perspective_9axis` / `perspective_strength`: Enable D3D11 v3 9-axis perspective mesh engine (default `true` / `1.0`, toggle live via **`V`**)
 - On connect, `albedo-pet` sends `hello` with `character: { id, name, presets, moods, features }`
   so `pet-mcp` dynamically validates outfit/mood commands for **any** character with zero server-side hardcoding.
 

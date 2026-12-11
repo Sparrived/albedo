@@ -11,6 +11,8 @@ Subcommands:
   slice-grid        Slice an RxC sprite sheet and key each cell independently.
   slice-components  Extract top-N connected components cleanly without rectangular bleed.
   slice-bangs       Master-slice front_bangs.png into feathered bang_L/C/R + warm bang_shadow.
+  extract-anatomy   Deterministically derive v3 9-axis anatomy proSprites from a manifest
+                    (head_base_clean, neck_cylinder, nose, ear_outer/inner_L/R, cranium_back).
   mirror            Mirror an RGBA asset horizontally and compute mirrored canvas coordinates.
   qc-sheet          Render dark-navy / light / checkerboard QC contact sheet or manifest composite.
 """
@@ -22,7 +24,7 @@ import math
 from pathlib import Path
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageOps
+from PIL import Image, ImageDraw, ImageFilter, ImageOps
 from scipy import ndimage
 
 
@@ -553,6 +555,309 @@ def cmd_qc_sheet(args: argparse.Namespace) -> int:
     raise SystemExit("Provide either --manifest or --parts-dir for qc-sheet.")
 
 
+def cmd_extract_anatomy(args: argparse.Namespace) -> int:
+    """Deterministically extract v3 9-axis anatomy proSprites from any Character Pack manifest.
+
+    Generates non-destructive `pro_*.png` layers and registers them into `manifest["proSprites"]`:
+      - `head_base_clean` + `neck_cylinder` + `nose` (derived from `head_base` + `neckPivot`)
+      - `<proPrefix>_ear_outer_{L,R}` + `<proPrefix>_ear_inner_{L,R}` (from `ear_L/R`, optional)
+      - `<proPrefix>_cranium_back` (band-free smooth crown dome sampled from `front_bangs`)
+    """
+    mpath = Path(args.manifest).resolve()
+    char_dir = mpath.parent
+    assets_dir = char_dir / "assets"
+    assets_dir.mkdir(parents=True, exist_ok=True)
+    m = json.loads(mpath.read_text(encoding="utf-8"))
+    layers = m.get("layers") or []
+    pro = m.setdefault("proSprites", {})
+
+    def save_pro(
+        key: str,
+        filename: str,
+        group: str,
+        role: str,
+        im: Image.Image,
+        x: float,
+        y: float,
+        px: float,
+        py: float,
+        z_offset: float = 0.0,
+    ) -> None:
+        im.save(assets_dir / filename)
+        pro[key] = {
+            "id": key,
+            "file": f"assets/{filename}",
+            "group": group,
+            "role": role,
+            "x": round(float(x), 1),
+            "y": round(float(y), 1),
+            "w": float(im.width),
+            "h": float(im.height),
+            "px": round(float(px), 1),
+            "py": round(float(py), 1),
+            "opacity": 1.0,
+            "zOffset": round(float(z_offset), 3),
+        }
+        print(f"  [PRO] {key:20s} -> assets/{filename} ({im.width}x{im.height})")
+
+    # 1. Head / Neck / Nose separation from `head_base`
+    hb_def = next((l for l in layers if l.get("role") == "head_base"), None)
+    if hb_def and not args.skip_head:
+        hb_im = Image.open(char_dir / str(hb_def["file"]).split("?")[0]).convert("RGBA")
+        hb = np.array(hb_im, dtype=np.float32)
+        h_h, h_w = hb.shape[:2]
+        neck_piv = m.get("neckPivot") or {"x": hb_def["x"] + h_w * 0.5, "y": hb_def["y"] + h_h * 0.92}
+        eye_anchor = (m.get("meta") or {}).get("eyeAnchor") or {
+            "x": hb_def["x"] + h_w * 0.5,
+            "y": hb_def["y"] + h_h * 0.58,
+        }
+
+        cx = float(neck_piv["x"]) - float(hb_def["x"])
+        chin_tip_y = float(neck_piv["y"]) - float(hb_def["y"])
+        # Trace jawline dark lineart symmetrically around cx
+        chin_ys = np.zeros(h_w, dtype=np.float32)
+        half_span = max(32.0, h_w * 0.19)
+        for x in range(h_w):
+            dx = abs(x - cx)
+            y_est = chin_tip_y - 0.345 * dx - 0.0005 * dx * dx
+            if dx <= half_span:
+                y0 = max(int(h_h * 0.72), int(y_est) - 9)
+                y1 = min(h_h - 1, int(y_est) + 9)
+                col = hb[y0 : y1 + 1, x, :]
+                vis = col[:, 3] > 100
+                if vis.any():
+                    luma = np.where(vis, col[:, :3].mean(axis=1), 999.0)
+                    best = int(np.argmin(luma))
+                    if luma[best] < 190.0:
+                        y_est = 0.35 * y_est + 0.65 * (y0 + best)
+            chin_ys[x] = y_est
+        chin_ys = ndimage.gaussian_filter1d(chin_ys, sigma=2.2, mode="nearest")
+
+        hb_clean = hb.copy()
+        yy = np.arange(h_h, dtype=np.float32)[:, None]
+        neck_band = np.abs(np.arange(h_w, dtype=np.float32) - cx) <= (half_span + 6.0)
+        keep = np.clip((chin_ys[None, :] + 1.6 - yy) / 1.8, 0.0, 1.0)
+        hb_clean[..., 3] *= np.where(neck_band[None, :], keep, 1.0)
+
+        # Sample clean mid-face skin color (never chin shadow!) for neck & nose inpaint
+        sc_x0, sc_x1 = max(0, int(cx - 20)), min(h_w, int(cx + 20))
+        sc_y0, sc_y1 = max(0, int(float(eye_anchor["y"]) - float(hb_def["y"]) - 15)), min(h_h, int(float(eye_anchor["y"]) - float(hb_def["y"]) + 25))
+        mid_patch = hb[sc_y0:sc_y1, sc_x0:sc_x1, :]
+        vis_mid = mid_patch[..., 3] > 200
+        skin_center = (
+            np.median(mid_patch[vis_mid, :3], axis=0)
+            if vis_mid.any()
+            else np.array([252.0, 236.0, 228.0], dtype=np.float32)
+        )
+        skin_side = skin_center * np.array([0.96, 0.91, 0.89], dtype=np.float32)
+        outline_col = np.clip(skin_center * np.array([0.60, 0.45, 0.48], dtype=np.float32), 60.0, 185.0)
+
+        # Extract / synthesize warm anime nose & inpaint out of head_base_clean
+        nose_cx = float(eye_anchor["x"])
+        nose_cy = float(eye_anchor["y"]) + h_h * 0.09
+        n_sz = 32
+        nx0 = int(round(nose_cx - n_sz * 0.5))
+        ny0 = int(round(nose_cy - n_sz * 0.5))
+        lx0 = max(0, nx0 - int(hb_def["x"]))
+        ly0 = max(0, ny0 - int(hb_def["y"]))
+        lx1 = min(h_w, lx0 + n_sz)
+        ly1 = min(h_h, ly0 + n_sz)
+        if lx1 - lx0 >= 12 and ly1 - ly0 >= 12:
+            patch = hb_clean[ly0:ly1, lx0:lx1, :].copy()
+            ph, pw = patch.shape[:2]
+            skin_bg = patch.copy()
+            for r_i in range(ph):
+                lc = patch[r_i, :4, :3].mean(axis=0)
+                rc = patch[r_i, -4:, :3].mean(axis=0)
+                t_arr = np.linspace(0.0, 1.0, pw, dtype=np.float32)[:, None]
+                skin_bg[r_i, :, :3] = lc[None, :] * (1.0 - t_arr) + rc[None, :] * t_arr
+            skin_bg = np.array(
+                Image.fromarray(np.clip(skin_bg, 0, 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(radius=2.0)),
+                dtype=np.float32,
+            )
+            py_g, px_g = np.mgrid[0:ph, 0:pw].astype(np.float32)
+            ell = ((px_g - pw * 0.5) / (pw * 0.34)) ** 2 + ((py_g - ph * 0.5) / (ph * 0.36)) ** 2
+            inpaint_w = np.clip((1.0 - ell) / 0.35, 0.0, 1.0)
+            hb_clean[ly0:ly1, lx0:lx1, :3] = (
+                patch[..., :3] * (1.0 - inpaint_w[..., None]) + skin_bg[..., :3] * inpaint_w[..., None]
+            )
+
+            d_dot = ((px_g - pw * 0.5) / 3.4) ** 2 + ((py_g - ph * 0.56) / 2.6) ** 2
+            a_dot = np.clip(1.0 - d_dot, 0.0, 1.0) ** 1.35 * 0.70
+            d_hi = ((px_g - pw * 0.5) / 2.2) ** 2 + ((py_g - ph * 0.36) / 4.2) ** 2
+            a_hi = np.clip(1.0 - d_hi, 0.0, 1.0) ** 1.4 * 0.52
+            nose_a = np.clip(a_dot + a_hi, 0.0, 1.0)
+            dot_col = skin_center * np.array([0.80, 0.65, 0.63], dtype=np.float32)
+            hi_col = np.clip(skin_center * 1.04, 0.0, 255.0)
+            w_dot = a_dot / np.maximum(a_dot + a_hi, 1e-5)
+            nose_rgb = dot_col[None, None, :] * w_dot[..., None] + hi_col[None, None, :] * (1.0 - w_dot[..., None])
+            nose_rgba = np.zeros((ph, pw, 4), dtype=np.uint8)
+            nose_rgba[..., :3] = np.clip(nose_rgb, 0, 255).astype(np.uint8)
+            nose_rgba[..., 3] = np.where(nose_a > 0.08, np.clip(nose_a * 255.0, 0, 255), 0).astype(np.uint8)
+            save_pro("nose", "pro_nose.png", "shared", "nose", Image.fromarray(nose_rgba), nx0, ny0, nose_cx, nose_cy, z_offset=0.14)
+
+        save_pro(
+            "head_base_clean",
+            "pro_head_base_clean.png",
+            "shared",
+            "head_base",
+            Image.fromarray(np.clip(hb_clean, 0, 255).astype(np.uint8)),
+            hb_def["x"],
+            hb_def["y"],
+            hb_def["px"],
+            hb_def["py"],
+        )
+
+        # Continuous warm-skin neck cylinder extending well behind chin with smooth top/bottom fades
+        neck_w = int(round(max(76.0, h_w * 0.38)))
+        neck_h = int(round(max(120.0, h_h * 0.38)))
+        neck_x0 = int(round(float(neck_piv["x"]) - neck_w * 0.5))
+        neck_y0 = int(round(float(neck_piv["y"]) - neck_h * 0.56))
+        neck_arr = np.zeros((neck_h, neck_w, 4), dtype=np.float32)
+        base_half_w = neck_w * 0.34
+        for row in range(neck_h):
+            cy_abs = neck_y0 + row
+            t_bot = np.clip((cy_abs - float(neck_piv["y"])) / (neck_h * 0.42), 0.0, 1.0)
+            half_w = base_half_w + base_half_w * 0.18 * (t_bot ** 1.45)
+            ax = np.abs(np.arange(neck_w, dtype=np.float32) - neck_w * 0.5)
+            cyl_t = np.clip(ax / max(half_w, 1.0), 0.0, 1.0)
+            rgb = skin_center[None, :] * (1.0 - (cyl_t ** 1.8)[:, None]) + skin_side[None, :] * ((cyl_t ** 1.8)[:, None])
+            line_w = np.exp(-((ax - (half_w - 1.2)) / 1.35) ** 2) * (1.0 - t_bot * 0.6)
+            rgb = rgb * (1.0 - line_w[:, None] * 0.70) + outline_col[None, :] * (line_w[:, None] * 0.70)
+            chin_sh = np.exp(-((cy_abs - (float(neck_piv["y"]) - 14.0)) / 18.0) ** 2) * 0.10
+            rgb[:, 0] *= 1.0 - chin_sh * 0.55
+            rgb[:, 1] *= 1.0 - chin_sh * 1.15
+            rgb[:, 2] *= 1.0 - chin_sh * 1.00
+            alpha_x = np.clip((half_w + 0.8 - ax) / 1.8, 0.0, 1.0)
+            top_fade = np.clip((row) / 22.0, 0.0, 1.0)
+            bot_fade = np.clip((neck_h - 1 - row) / 20.0, 0.0, 1.0)
+            neck_arr[row, :, :3] = rgb
+            neck_arr[row, :, 3] = alpha_x * top_fade * bot_fade * 255.0
+        save_pro(
+            "neck_cylinder",
+            "pro_neck_cylinder.png",
+            "shared",
+            "neck",
+            Image.fromarray(np.clip(neck_arr, 0, 255).astype(np.uint8)),
+            neck_x0,
+            neck_y0,
+            neck_piv["x"],
+            float(neck_piv["y"]) + 10.0,
+            z_offset=-0.04,
+        )
+
+    # Map hair group prefix -> proPrefix from manifest presets
+    presets = (m.get("meta") or {}).get("presets") or []
+
+    def prefix_for_group(group: str) -> str:
+        hair_key = group.rsplit("_", 1)[0] if "_" in group else ""
+        for p in presets:
+            if p.get("hair") == hair_key or p.get("id") == hair_key:
+                return str(p.get("proPrefix") or "")
+        return ""
+
+    def key_with_prefix(pref: str, suffix: str) -> str:
+        return f"{pref}_{suffix}" if pref else suffix
+
+    # 2. Inner/Outer Animal Ear Separation (de-fringed inner fur + clean hollow outer backing)
+    if not args.skip_ears:
+        for ed in layers:
+            role = ed.get("role", "")
+            if role not in ("ear_L", "ear_R"):
+                continue
+            side = "L" if role == "ear_L" else "R"
+            pref = prefix_for_group(ed.get("group", "shared"))
+            im = Image.open(char_dir / str(ed["file"]).split("?")[0]).convert("RGBA")
+            arr = np.array(im, dtype=np.float32)
+            eh, ew = arr.shape[:2]
+            r_c, g_c, b_c, a_c = arr[..., 0], arr[..., 1], arr[..., 2], arr[..., 3]
+            vis = a_c > 35
+            interior = ndimage.binary_erosion(vis, iterations=5)
+            # Detect bright inner-ear fur/skin region by high luminance & warm/neutral chroma
+            luma = 0.299 * r_c + 0.587 * g_c + 0.114 * b_c
+            sat = np.maximum(np.maximum(r_c, g_c), b_c) - np.minimum(np.minimum(r_c, g_c), b_c)
+            raw_inner = interior & (luma > 180.0) & ((b_c - r_c) < 26.0) & (sat < 85.0)
+            labeled, num = ndimage.label(raw_inner)
+            if num == 0:
+                continue
+            counts = np.bincount(labeled.ravel())
+            counts[0] = 0
+            largest = int(np.argmax(counts))
+            if counts[largest] < max(120, int(vis.sum() * 0.08)):
+                continue
+            inner_bin = (labeled == largest)
+            # Erode slightly to strip dark outline remnants, then feather
+            inner_eroded = ndimage.binary_erosion(inner_bin, iterations=1).astype(np.float32)
+            inner_soft = ndimage.gaussian_filter(inner_eroded, sigma=1.8) * np.clip(a_c / 255.0, 0.0, 1.0)
+            inner_arr = arr.copy()
+            inner_arr[..., 3] = np.clip(a_c * inner_soft, 0, 255)
+
+            # Fill outer shell hollow cavity cleanly so parallax never ghosts double fur
+            cav_bin = ndimage.binary_dilation(inner_bin, iterations=2).astype(np.float32)
+            cav_mask = np.clip(ndimage.gaussian_filter(cav_bin, sigma=2.5), 0.0, 1.0)
+            inner_med = np.median(arr[inner_bin, :3], axis=0)
+            cav_top = np.clip(inner_med * np.array([0.88, 0.84, 0.92], dtype=np.float32), 0, 255)
+            cav_bot = np.clip(inner_med * np.array([0.96, 0.92, 0.96], dtype=np.float32), 0, 255)
+            y_norm = np.linspace(0.0, 1.0, eh, dtype=np.float32)[:, None, None]
+            cav_rgb = cav_top[None, None, :] * (1.0 - y_norm) + cav_bot[None, None, :] * y_norm
+            outer_arr = arr.copy()
+            outer_arr[..., :3] = outer_arr[..., :3] * (1.0 - cav_mask[..., None]) + cav_rgb * cav_mask[..., None]
+
+            k_out = key_with_prefix(pref, f"ear_outer_{side}")
+            k_in = key_with_prefix(pref, f"ear_inner_{side}")
+            save_pro(
+                k_out, f"pro_{k_out}.png", ed.get("group", "shared"), f"ear_{side}",
+                Image.fromarray(np.clip(outer_arr, 0, 255).astype(np.uint8)),
+                ed["x"], ed["y"], ed["px"], ed["py"], z_offset=-0.06,
+            )
+            save_pro(
+                k_in, f"pro_{k_in}.png", ed.get("group", "shared"), f"ear_inner_{side}",
+                Image.fromarray(np.clip(inner_arr, 0, 255).astype(np.uint8)),
+                ed["x"], ed["y"], ed["px"], ed["py"], z_offset=0.14,
+            )
+
+    # 3. Band-Free Smooth Cranium Back Hair Dome from each `front_bangs`
+    if not args.skip_cranium:
+        for bd in layers:
+            if bd.get("role") != "front_bangs":
+                continue
+            pref = prefix_for_group(bd.get("group", "shared"))
+            bim = Image.open(char_dir / str(bd["file"]).split("?")[0]).convert("RGBA")
+            ba = np.array(bim, dtype=np.float32)
+            top_slice = ba[: max(1, int(ba.shape[0] * 0.35)), :, :]
+            vis = top_slice[..., 3] > 180
+            med_rgb = np.median(top_slice[vis, :3], axis=0) if vis.any() else np.array([175.0, 198.0, 250.0])
+            hi_rgb = np.percentile(top_slice[vis, :3], 82, axis=0) if vis.any() else np.clip(med_rgb * 1.2, 0, 255)
+            sh_rgb = np.percentile(top_slice[vis, :3], 28, axis=0) if vis.any() else med_rgb * 0.80
+
+            cw = int(round(max(220.0, float(bd["w"]) * 0.72)))
+            ch = int(round(max(130.0, float(bd["h"]) * 0.56)))
+            cx0 = int(round(float(bd["px"]) - cw * 0.5))
+            cy0 = int(round(float(bd["y"]) - ch * 0.07))
+            yg, xg = np.mgrid[0:ch, 0:cw].astype(np.float32)
+            nx = (xg - cw * 0.5) / (cw * 0.46)
+            ny = (yg - ch * 0.56) / (ch * 0.52)
+            dist = np.sqrt(nx * nx + ny * ny)
+            alpha = np.clip((1.0 - dist) / 0.08, 0.0, 1.0) * np.clip((ch - yg) / 42.0, 0.0, 1.0)
+            crown_hi = np.exp(-((ny + 0.32) / 0.48) ** 2) * np.exp(-(nx / 0.72) ** 2)
+            rim_dark = np.clip((dist - 0.76) / 0.24, 0.0, 1.0) * 0.42
+            rgb = med_rgb[None, None, :] * (1.0 - crown_hi[..., None] * 0.48) + hi_rgb[None, None, :] * (crown_hi[..., None] * 0.48)
+            rgb = rgb * (1.0 - rim_dark[..., None]) + sh_rgb[None, None, :] * rim_dark[..., None]
+            out = np.zeros((ch, cw, 4), dtype=np.uint8)
+            out[..., :3] = np.clip(rgb, 0, 255).astype(np.uint8)
+            out[..., 3] = np.clip(alpha * 255.0, 0, 255).astype(np.uint8)
+
+            k_cr = key_with_prefix(pref, "cranium_back")
+            save_pro(
+                k_cr, f"pro_{k_cr}.png", bd.get("group", "shared"), "cranium_back",
+                Image.fromarray(out), cx0, cy0, bd["px"], float(bd["y"]) + ch * 0.5, z_offset=-0.22,
+            )
+
+    mpath.write_text(json.dumps(m, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    print(f"UPDATED {mpath} with v3 9-axis anatomy proSprites (total proSprites={len(pro)})")
+    return 0
+
+
 # ---------------------------------------------------------------------------
 # CLI Construction
 # ---------------------------------------------------------------------------
@@ -637,6 +942,16 @@ def build_parser() -> argparse.ArgumentParser:
     sp_qc.add_argument("--tile-size", type=int, default=260, help="Tile size for parts-dir QC grid (default: 260)")
     sp_qc.add_argument("--out", dest="output", required=True, help="Output QC PNG path")
     sp_qc.set_defaults(func=cmd_qc_sheet)
+
+    sp_anat = sub.add_parser(
+        "extract-anatomy",
+        help="Deterministically extract v3 9-axis anatomy proSprites (neck, clean chin, nose, inner/outer ears, cranium_back)",
+    )
+    sp_anat.add_argument("--manifest", required=True, help="Character Pack manifest.json path (updated in place)")
+    sp_anat.add_argument("--skip-head", action="store_true", help="Skip head_base_clean / neck_cylinder / nose extraction")
+    sp_anat.add_argument("--skip-ears", action="store_true", help="Skip animal ear_outer / ear_inner separation")
+    sp_anat.add_argument("--skip-cranium", action="store_true", help="Skip cranium_back crown dome synthesis")
+    sp_anat.set_defaults(func=cmd_extract_anatomy)
 
     return p
 

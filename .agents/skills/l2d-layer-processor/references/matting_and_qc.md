@@ -27,3 +27,6 @@
 5. **Neighbor bleed when slicing a multi-part sheet**:
    - **Cause**: Rectangular cell crop cut into an adjacent part.
    - **Fix**: Use `slice-components` instead of `slice-grid` (masks each extracted bounding box by its exact connected component + 2px AA halo).
+6. **Dark/muddy `neck_cylinder` or double-fur ghosting inside `ear_outer_L/R` (v3 9-axis anatomy)**:
+   - **Cause**: Sampling the chin-shadow rows of `head_base` instead of bright mid-face skin, or leaving original white inner tufts painted inside `ear_outer_L/R`.
+   - **Fix**: Use `key_and_slice.py extract-anatomy` — it samples clean mid-face skin with generous top/bottom fades (~20px), cleanly fills the hollow cavity of `ear_outer_L/R` with shaded pastel backing, erodes `ear_inner_L/R` to strip dark outline fringes, and renders band-free radial gradients for `cranium_back`.

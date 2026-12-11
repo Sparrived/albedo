@@ -45,14 +45,16 @@ Choose the granularity that fits the user's goal:
 - **Core Base Pack (~10–14 calls)** — minimum viable rigged character:
   1. `head_base` (clean face + ears-free/hair-free scalp contour, optional separate `neck` cylinder)
   2. Facial parts sheet: `eye_sclera_L/R`, `eye_iris_L/R`, `eye_lash_L/R`, `eyebrow_L/R`, `mouth_happy/cat/o/neutral`
-  3. Hair layers: `back_hair`, `front_bangs`, `side_hair_L`, `side_hair_R`
+  3. Hair layers: `back_hair_C` (plus optional `back_hair_L`, `back_hair_R` for twintails/waves — avoid bare `back_hair` so `albedo-pet` activates gravity-drape & 2-segment S-curve physics), `front_bangs`, `side_hair_L`, `side_hair_R`
   4. Animal/extra features (if applicable): `ear_L`, `ear_R`, `tail`
-  5. Body / Outfit: `torso_front` (or `base_doll` + layered `outfit_inner` / `outfit_outer`), `arm_L/R`, `leg_L/R`, `neck_acc`, `head_crown` / `head_front_acc`
+  5. Body / Outfit: `torso_front` (plus optional `torso_base`, `torso_back`, `skirt_back`, `waist_bow`), `arm_L/R`, `leg_L/R`, `neck_acc`, `head_crown` / `head_front_acc`, `hair_acc_L/R`
 - **Pro Pack A (+3–5 calls)** — studio-grade Live2D liveliness (supported natively by `albedo-pet`):
   1. `raw_eye_smile_and_lower.png`: 2x2 sheet -> `eye_smile_L/R` (crescent closed happy eyes) + `eye_lower_L/R` (dainty lower lashes)
   2. `raw_mouth_anatomy.png`: 2x2 sheet -> `mouth_inner`, `mouth_teeth`, `mouth_tongue`, `mouth_cat_line` (5-part continuous lip-sync)
   3. `raw_face_fx_sheet.png`: 1x3 row -> `face_blush`, `eye_star_fx_L/R`, `face_sweat`
   4. Optional `ahoge` + split bangs (note: for 100% seamless color/line match, prefer slicing `front_bangs` deterministically with `l2d-layer-processor/scripts/key_and_slice.py slice-bangs` rather than regenerating bangs from scratch!).
+- **Pro Pack B (0 extra AI calls — deterministic 9-axis 3D anatomy!)**:
+  - For maximum `albedo-pet` v3 9-axis depth (independent chin/neck lift & dynamic chin shadow, 3D nose apex, hollow 2-layer cat-ear parallax, and full crown volume on look-down), run `l2d-layer-processor/scripts/key_and_slice.py extract-anatomy --manifest <manifest.json>` directly on your keyed master layers! Only generate custom AI parts via Template E if the character has non-standard ear geometry or bold stylized nose/neck accessories.
 
 > **Important Anti-Ghosting Rule**: Do **NOT** generate 45° alternate-angle sprites intended for
 > naive alpha cross-fading over front layers — cross-fading front + 45° sprites causes double
