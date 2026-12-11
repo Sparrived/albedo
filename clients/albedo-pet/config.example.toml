@@ -1,0 +1,40 @@
+# Albedo Desktop Pet 通用配置文件
+# 重命名为 config.toml 放在 albedo-pet.exe 同目录即可生效（首次运行会自动生成）
+
+# 角色包目录（内含 manifest.json 与 assets/）
+# 留空会自动按顺序查找：./character、./characters/<首个角色>、./web、../web
+character_dir = ""
+
+# 连接到 Albedo pet-mcp 的 WebSocket 地址（留空则纯单机运行）
+# 例如：
+#   通过 HTTPS 反代：wss://your-domain.com/ws/pet
+#   通过内网/SSH隧道：ws://127.0.0.1:8939/ws/pet
+server_ws_url = ""
+
+# 对应服务端 .env 中的 ALBEDO_PET_CLIENT_TOKEN（或 ALBEDO_PET_MCP_TOKEN）
+token = ""
+
+# 聊天记录里显示的你的称呼（留空默认 "我"）
+user_name = ""
+
+# 默认窗口宽度（高度自动按角色画布比例计算；滚轮可随时自由缩放）
+width = 260
+height = 462
+
+# 窗口置顶 & 勿扰模式（开启勿扰会拦截 AI 主动搭话，但不影响你主动发消息）
+always_on_top = true
+dnd = false
+
+# OBS 窗口采集兼容模式（默认开启）
+# 开启后：OBS 添加「窗口采集」-> 采集方式选「Windows 10 (1903 及以上)」，直接选中桌宠窗口即可透明无背景捕获！
+# 关闭后：隐藏任务栏图标（纯托盘模式）
+obs_window_mode = true
+
+# 直播纯净模式：设为 true 时不在人物头顶绘制对话气泡（右键菜单可随时切换）
+hide_bubble = false
+
+# 九轴 3D 透视网格渲染（默认开启；右键菜单可一键开关对比 2D / 3D 效果）
+perspective_9axis = true
+
+# 九轴透视幅度倍率（0.2 ~ 2.0，默认 1.0；越大透视与转头立体感越强）
+perspective_strength = 1.0
