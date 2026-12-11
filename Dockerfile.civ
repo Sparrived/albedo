@@ -1,0 +1,10 @@
+ARG BASE_IMAGE=sirius-pulse:latest
+FROM ${BASE_IMAGE}
+USER root
+WORKDIR /app
+
+COPY mcp/civ /app/civ_pkg
+COPY mcp/gacha/assets/ZCOOLKuaiLe-Regular.ttf /app/civ_pkg/assets/ZCOOLKuaiLe-Regular.ttf
+ENV PYTHONPATH=/app
+HEALTHCHECK NONE
+ENTRYPOINT ["/app/.venv/bin/python3", "-m", "civ_pkg.server"]
