@@ -51,6 +51,9 @@ func (b *Being) executeToolBatch(
 	}
 
 	runOne := func(call llm.ToolCall) ToolResult {
+		if len(tc.priorCalls) > 0 && tc.priorCalls[handoffCallKey(call.Name, call.Arguments)] {
+			return ToolResult{Output: "这个调用在前台已尝试过，请用已有记录，不要重做。", IsError: true}
+		}
 		if excluded != nil && excluded[call.Name] {
 			return ToolResult{
 				Output: "后台分身不能直接调用该工具，请把结果写进最终摘要交回主意识处理。",

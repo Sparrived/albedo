@@ -25,16 +25,17 @@ type TurnContext struct {
 	TriggerChannel  string
 	TriggerActor    string
 	TriggerActorID  string
-	TriggerIsMaster bool            // strictly true only when every triggering event in the batch came from Master
-	DirectTrigger   bool            // true when replying inside a direct or active conversation on TriggerChannel
-	AddressedTurn   bool            // true when at least one triggering event explicitly addressed the being
-	PartnerTurn     bool            // true when addressed OR continuing with an active conversation partner
-	TriggerActors   []string        // human actor IDs in the triggering batch
-	BotOnlyTurn     bool            // true when the turn was triggered exclusively by another bot
+	TriggerIsMaster bool     // strictly true only when every triggering event in the batch came from Master
+	DirectTrigger   bool     // true when replying inside a direct or active conversation on TriggerChannel
+	AddressedTurn   bool     // true when at least one triggering event explicitly addressed the being
+	PartnerTurn     bool     // true when addressed OR continuing with an active conversation partner
+	TriggerActors   []string // human actor IDs in the triggering batch
+	BotOnlyTurn     bool     // true when the turn was triggered exclusively by another bot
 	TriggerEventID  string
 	SentCount       int
 	LoadedGroups    map[string]bool // deferred MCP/extension tool groups disclosed during this turn
 	ExcludedTools   map[string]bool // optional tool names blocked in this turn (e.g. background workers)
+	priorCalls      map[string]bool // attempted foreground calls, read-only during worker execution
 }
 
 // Tool is a single callable capability exposed to the LLM.
@@ -135,29 +136,29 @@ func (r *ToolRegistry) DeferredGroups() []DeferredGroupSummary {
 // and returns matched canonical group names plus any unknown names.
 func (r *ToolRegistry) ResolveGroupNames(requested []string) (matched []string, unknown []string) {
 	aliases := map[string]string{
-		"arxiv":  "arxiv-research",
-		"论文":     "arxiv-research",
-		"浏览器":    "browser",
-		"网页":     "browser",
-		"手机":     "phone",
-		"小墨":     "hermes",
-		"宿主机":    "hermes",
-		"图鉴":     "gacha",
-		"抽卡":     "gacha",
-		"文件":     "workspace",
-		"本地文件":   "workspace",
-		"工作区":    "workspace",
-		"后台命令":   "workspace",
-		"文档":     "media",
-		"视频":     "media",
-		"看视频":    "media",
-		"读文档":    "media",
-		"世界":     "world",
-		"订阅":     "world",
-		"黑话":     "world",
-		"唤醒":     "world",
-		"自唤醒":    "world",
-		"备忘":     "world",
+		"arxiv": "arxiv-research",
+		"论文":    "arxiv-research",
+		"浏览器":   "browser",
+		"网页":    "browser",
+		"手机":    "phone",
+		"小墨":    "hermes",
+		"宿主机":   "hermes",
+		"图鉴":    "gacha",
+		"抽卡":    "gacha",
+		"文件":    "workspace",
+		"本地文件":  "workspace",
+		"工作区":   "workspace",
+		"后台命令":  "workspace",
+		"文档":    "media",
+		"视频":    "media",
+		"看视频":   "media",
+		"读文档":   "media",
+		"世界":    "world",
+		"订阅":    "world",
+		"黑话":    "world",
+		"唤醒":    "world",
+		"自唤醒":   "world",
+		"备忘":    "world",
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()

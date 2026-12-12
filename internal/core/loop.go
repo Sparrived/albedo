@@ -754,6 +754,7 @@ func (b *Being) ProcessBatch(ctx context.Context, batch []Event) {
 	var toolDur time.Duration
 	stepsUsed := 0
 	longTurnHintSent := false
+	var handoffProgress foregroundProgress
 
 	// Keep tool definitions 100% static across all steps and turns so upstream KV prompt caches
 	// are never invalidated by mid-turn load_tools calls (deferred tools run via call_extension).
@@ -775,6 +776,9 @@ func (b *Being) ProcessBatch(ctx context.Context, batch []Event) {
 		llmDur += time.Since(llmStart)
 		if err != nil {
 			b.Logger.Error("llm chat failed", "step", step, "channel", primary.Channel, "err", err)
+			if retryableHandoffError(err) && b.tryAutoHandoff(ctx, primary, tc, messages, handoffProgress) {
+				break
+			}
 			if primary.Kind == "wake_due" && tc.SentCount == 0 && !containsTool(calledTools, "schedule_wake") && !containsTool(calledTools, "ext:schedule_wake") {
 				b.maybeRetryFailedWake(primary, err)
 			}
@@ -825,6 +829,7 @@ func (b *Being) ProcessBatch(ctx context.Context, batch []Event) {
 		allEndTurn := true
 		for i, call := range res.ToolCalls {
 			result := results[i]
+			handoffProgress.record(call, result)
 			if result.IsError || !result.EndTurn {
 				allEndTurn = false
 			}
@@ -862,6 +867,9 @@ func (b *Being) ProcessBatch(ctx context.Context, batch []Event) {
 			allEndTurn = false
 		}
 		if allEndTurn {
+			break
+		}
+		if (step == maxSteps-1 || time.Since(turnStarted) >= foregroundHandoffAge) && b.tryAutoHandoff(ctx, primary, tc, messages, handoffProgress) {
 			break
 		}
 		if !longTurnHintSent && step >= 4 && step < maxSteps-2 && time.Since(turnStarted) > 120*time.Second {

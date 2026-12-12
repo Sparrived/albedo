@@ -26,6 +26,7 @@ type BackgroundTaskRequest struct {
 	ToolGroups      []string // optional deferred MCP tool groups to pre-load on step 0
 	MaxSteps        int
 	Timeout         time.Duration
+	Continuation    []llm.Message // optional foreground transcript, including completed tool results
 }
 
 // RunBackgroundTask executes an async sub-agent ReAct loop and submits a job_done
@@ -138,12 +139,18 @@ func (b *Being) RunBackgroundTask(req BackgroundTaskRequest) {
 	}
 
 	messages := []llm.Message{{Role: "user", Content: userPrompt.String()}}
+	if req.Continuation != nil {
+		tc.priorCalls = priorHandoffCalls(req.Continuation)
+		messages = append([]llm.Message(nil), req.Continuation...)
+		messages = append(messages, llm.Message{Role: "user", Content: userPrompt.String() + "\n\n从以上记录继续只做剩余工作；不要重做已有工具调用。此前报错的有副作用调用结果也可能不确定，不要自动重试。若无法完成，请明确报告进度和卡点。"})
+	}
 	var calledTools []string
 	var totalPrompt int
 	var totalCached int
 	var step0Prompt int
 	var step0Cached int
 	var finalText string
+	var finished bool
 	var runErr error
 	var llmDur time.Duration
 	var toolDur time.Duration
@@ -215,6 +222,7 @@ func (b *Being) RunBackgroundTask(req BackgroundTaskRequest) {
 			finalText = strings.TrimSpace(res.Content)
 		}
 		if len(res.ToolCalls) == 0 {
+			finished = strings.TrimSpace(res.Content) != ""
 			break
 		}
 
@@ -270,7 +278,14 @@ func (b *Being) RunBackgroundTask(req BackgroundTaskRequest) {
 	}
 
 	status := "done"
-	if runErr != nil && finalText == "" {
+	if req.Continuation != nil && (!finished || runErr != nil) {
+		status = "failed"
+		if runErr != nil {
+			finalText = "后台续跑中断，未完成任务。" + partialHandoffText(finalText)
+		} else {
+			finalText = "后台续跑已停止，未确认完成（预算用尽或未生成结论）。" + partialHandoffText(finalText)
+		}
+	} else if runErr != nil && finalText == "" {
 		status = "failed"
 		finalText = fmt.Sprintf("后台任务执行中断：%v", runErr)
 	} else if finalText == "" {
