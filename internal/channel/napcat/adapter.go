@@ -1605,10 +1605,14 @@ func splitForDelivery(text string) []string {
 	if strings.Contains(text, "```") || strings.Contains(text, "\n- ") || strings.Contains(text, "\n1. ") || len(runes) > 320 || len(runes) <= 22 {
 		return []string{text}
 	}
-	matches := sentenceSplitRe.FindAllString(text, -1)
+	matches := sentenceSplitRe.FindAllStringIndex(text, -1)
 	var parts []string
+	previousEnd := 0
 	for _, m := range matches {
-		part := strings.TrimSpace(m)
+		// Consume the whole original span since the previous match so that
+		// chunks before a newline (or before leading punctuation) are kept.
+		part := strings.TrimSpace(text[previousEnd:m[1]])
+		previousEnd = m[1]
 		if part == "" {
 			continue
 		}
@@ -1617,6 +1621,13 @@ func splitForDelivery(text string) []string {
 			continue
 		}
 		parts = append(parts, part)
+	}
+	if tail := strings.TrimSpace(text[previousEnd:]); tail != "" {
+		if len(parts) > 0 && isStandaloneEmoticonFragment(tail) {
+			parts[len(parts)-1] += tail
+		} else {
+			parts = append(parts, tail)
+		}
 	}
 	var out []string
 	var cur strings.Builder
