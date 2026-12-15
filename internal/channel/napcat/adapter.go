@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"math/rand"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -40,13 +41,13 @@ type Adapter struct {
 	allowedPrivate map[string]bool
 	knownBots      map[string]bool
 
-	connMu   sync.Mutex
-	conn     *websocket.Conn
-	writeMu  sync.Mutex
-	pending  map[string]chan onebotResp
-	pendMu   sync.Mutex
-	echoSeq  atomic.Uint64
-	selfID   atomic.Value // string
+	connMu  sync.Mutex
+	conn    *websocket.Conn
+	writeMu sync.Mutex
+	pending map[string]chan onebotResp
+	pendMu  sync.Mutex
+	echoSeq atomic.Uint64
+	selfID  atomic.Value // string
 }
 
 type onebotResp struct {
@@ -308,9 +309,11 @@ func (a *Adapter) handleMessageEvent(ctx context.Context, raw []byte) {
 	}
 
 	replySummary := ""
+	var replyImages []string
 	if replyID != "" {
-		summary, repliedToSelf := a.fetchReplySummary(ctx, replyID, self)
+		summary, repliedToSelf, images := a.fetchReplySummary(ctx, replyID, self, chID)
 		replySummary = summary
+		replyImages = images
 		if repliedToSelf {
 			addressed = true
 		}
@@ -330,6 +333,7 @@ func (a *Adapter) handleMessageEvent(ctx context.Context, raw []byte) {
 		Media:            media,
 		PlatformMsgID:    msgID,
 		ReplyToSummary:   replySummary,
+		ReplyImages:      replyImages,
 		AddressedToSelf:  addressed,
 		AddressedToOther: mentionedOther && !addressed,
 		Timestamp:        time.Now().UTC(),
@@ -948,45 +952,251 @@ func (a *Adapter) ExecuteAction(ctx context.Context, action string, params map[s
 	}
 }
 
-func (a *Adapter) fetchReplySummary(ctx context.Context, msgID, selfID string) (string, bool) {
+// replyImageHosts lists the QQ image CDN hosts that are safe to download for quoted replies.
+var replyImageHosts = []string{
+	"multimedia.nt.qq.com.cn",
+	"gchat.qpic.cn",
+	"multimedia.qpic.cn",
+}
+
+// replyImageClient downloads quoted-reply images only, validating every redirect hop stays on QQ CDNs.
+var replyImageClient = &http.Client{
+	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 5 {
+			return fmt.Errorf("too many redirects")
+		}
+		if !isQQImageHost(req.URL.String()) {
+			return fmt.Errorf("reply image redirect to non-QQ host %q", req.URL.Host)
+		}
+		return nil
+	},
+}
+
+func isQQImageHost(rawURL string) bool {
+	u, err := url.Parse(rawURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	for _, h := range replyImageHosts {
+		h = strings.ToLower(h)
+		if host == h || strings.HasSuffix(host, "."+h) {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *Adapter) fetchReplySummary(ctx context.Context, msgID, selfID, chID string) (string, bool, []string) {
 	reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	resp, err := a.callAPI(reqCtx, "get_msg", map[string]any{"message_id": toIntOrString(msgID)})
 	if err != nil || len(resp.Data) == 0 {
-		return "", false
+		return "", false, nil
 	}
+	summary, images, repliedToSelf := a.replyFromGetMsg(ctx, resp.Data, selfID, chID)
+	return summary, repliedToSelf, images
+}
+
+// replyFromGetMsg parses a get_msg payload into a quoted summary plus cached reply images.
+// A quoted message that does not belong to the current channel (another group, or any group
+// reply in a private chat) is dropped entirely so cross-group content never leaks.
+func (a *Adapter) replyFromGetMsg(ctx context.Context, data json.RawMessage, selfID, chID string) (string, []string, bool) {
 	var payload struct {
-		RawMessage string `json:"raw_message"`
-		UserID     any    `json:"user_id"`
+		RawMessage string          `json:"raw_message"`
+		Message    json.RawMessage `json:"message"`
+		UserID     any             `json:"user_id"`
+		GroupID    any             `json:"group_id"`
 		Sender     struct {
 			UserID   any    `json:"user_id"`
 			Nickname string `json:"nickname"`
 			Card     string `json:"card"`
 		} `json:"sender"`
 	}
-	if err := json.Unmarshal(resp.Data, &payload); err != nil {
-		return "", false
+	if err := json.Unmarshal(data, &payload); err != nil {
+		return "", nil, false
+	}
+	groupID := idString(payload.GroupID)
+	if !replyChannelMatches(chID, groupID) {
+		return "", nil, false
 	}
 	senderID := idString(payload.Sender.UserID)
 	if senderID == "" {
 		senderID = idString(payload.UserID)
 	}
 	repliedToSelf := selfID != "" && senderID == selfID
+	if strings.HasPrefix(chID, "qq:private:") && !repliedToSelf && chID != "qq:private:"+senderID {
+		return "", nil, false
+	}
 	who := payload.Sender.Card
 	if who == "" {
 		who = payload.Sender.Nickname
 	}
-	raw := strings.TrimSpace(payload.RawMessage)
-	if len([]rune(raw)) > 120 {
-		raw = string([]rune(raw)[:120]) + "..."
+
+	text, images, ok := a.replySegments(ctx, payload.Message)
+	if !ok {
+		text, images = replyRawFallback(payload.RawMessage), nil
 	}
 	if who != "" {
-		return fmt.Sprintf("%s: %s", who, raw), repliedToSelf
+		return fmt.Sprintf("%s: %s", who, text), images, repliedToSelf
 	}
-	return raw, repliedToSelf
+	return text, images, repliedToSelf
+}
+
+// replyChannelMatches reports whether a quoted message belongs to the current channel.
+func replyChannelMatches(chID, groupID string) bool {
+	isGroup, id, err := parseQQChannel(chID)
+	if err != nil || id == "" {
+		return false
+	}
+	if !isGroup {
+		return groupID == "" || groupID == "0"
+	}
+	return id == groupID
+}
+
+// replySegments renders the quoted message segments and caches up to 4 QQ images (6s budget).
+// The bool reports whether the segment payload was usable at all (false triggers raw fallback).
+func (a *Adapter) replySegments(ctx context.Context, raw json.RawMessage) (string, []string, bool) {
+	var segs []struct {
+		Type string         `json:"type"`
+		Data map[string]any `json:"data"`
+	}
+	if len(raw) == 0 || json.Unmarshal(raw, &segs) != nil || len(segs) == 0 {
+		return "", nil, false
+	}
+	dlCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	defer cancel()
+
+	var sb strings.Builder
+	var images []string
+	for _, seg := range segs {
+		switch seg.Type {
+		case "text":
+			writeBoundedText(&sb, fmt.Sprint(seg.Data["text"]))
+		case "at":
+			if qq := idString(seg.Data["qq"]); qq != "" {
+				sb.WriteString("@" + qq + " ")
+			}
+		case "face":
+			sb.WriteString(fmt.Sprintf("[QQ表情:%v]", seg.Data["id"]))
+		case "image", "mface":
+			u := strVal(seg.Data["url"])
+			if u == "" {
+				u = strVal(seg.Data["file"])
+			}
+			summary := strings.TrimSpace(strVal(seg.Data["summary"]))
+			if !strings.HasPrefix(u, "https://") && !strings.HasPrefix(u, "http://") {
+				u = ""
+			}
+			if len(images) < 4 && isQQImageHost(u) {
+				if p := a.downloadReplyImage(dlCtx, u); p != "" {
+					images = append(images, p)
+				}
+			}
+			if seg.Type == "mface" && summary != "" {
+				sb.WriteString(summary)
+				if u != "" {
+					sb.WriteString(" ")
+				}
+			}
+			if u != "" {
+				sb.WriteString(fmt.Sprintf("[图片: %s]", u))
+			} else if seg.Type != "mface" || summary == "" {
+				sb.WriteString("[图片]")
+			}
+		case "file":
+			if name := strVal(seg.Data["file"]); name != "" {
+				sb.WriteString(fmt.Sprintf("[文件: %s]", name))
+			}
+		default:
+		}
+	}
+	return sb.String(), images, sb.Len() > 0 || len(images) > 0
+}
+
+// downloadReplyImage fetches a quoted-reply image through the QQ-only client.
+func (a *Adapter) downloadReplyImage(ctx context.Context, rawURL string) string {
+	return a.downloadMediaVia(ctx, rawURL, ".png", replyImageClient)
+}
+
+// replyRawFallback renders raw_message/CQ codes without truncating links, limiting only non-link prose.
+func replyRawFallback(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	cqRe := regexp.MustCompile(`\[CQ:([a-zA-Z_]+)((?:,[^\]]*)?)\]`)
+	var sb strings.Builder
+	last := 0
+	for _, m := range cqRe.FindAllStringSubmatchIndex(raw, -1) {
+		writeBoundedText(&sb, raw[last:m[0]])
+		typ := raw[m[2]:m[3]]
+		attrs := raw[m[4]:m[5]]
+		switch typ {
+		case "image", "mface":
+			u := ""
+			for _, kv := range strings.Split(attrs, ",") {
+				if strings.HasPrefix(kv, "url=") {
+					u = html.UnescapeString(strings.TrimPrefix(kv, "url="))
+				}
+			}
+			if u == "" {
+				sb.WriteString("[图片]")
+			} else {
+				sb.WriteString(fmt.Sprintf("[图片: %s]", u))
+			}
+		case "face":
+			sb.WriteString("[QQ表情]")
+		case "file":
+			sb.WriteString("[文件]")
+		default:
+			sb.WriteString(fmt.Sprintf("[%s]", typ))
+		}
+		last = m[1]
+	}
+	writeBoundedText(&sb, raw[last:])
+	return sb.String()
+}
+
+// writeBoundedText writes text, truncating long non-link prose but keeping http(s) links intact.
+func writeBoundedText(sb *strings.Builder, text string) {
+	if text == "" {
+		return
+	}
+	linkRe := regexp.MustCompile(`https?://\S+`)
+	urls := linkRe.FindAllStringIndex(text, -1)
+	if len(urls) == 0 {
+		sb.WriteString(limitNonLink(text, 200))
+		return
+	}
+	// Keep every link whole; cap surrounding prose segments.
+	last := 0
+	for i, idx := range urls {
+		sb.WriteString(limitNonLink(text[last:idx[0]], 60))
+		if i > 0 {
+			sb.WriteString(" ")
+		}
+		sb.WriteString(text[idx[0]:idx[1]])
+		last = idx[1]
+	}
+	sb.WriteString(limitNonLink(text[last:], 60))
+}
+
+func limitNonLink(text string, max int) string {
+	r := []rune(text)
+	if len(r) <= max {
+		return text
+	}
+	return string(r[:max]) + "..."
 }
 
 func (a *Adapter) downloadMedia(ctx context.Context, url, defaultExt string) string {
+	return a.downloadMediaVia(ctx, url, defaultExt, http.DefaultClient)
+}
+
+// downloadMediaVia downloads url into the media cache using the given HTTP client.
+func (a *Adapter) downloadMediaVia(ctx context.Context, url, defaultExt string, client *http.Client) string {
 	if !strings.HasPrefix(url, "http://") && !strings.HasPrefix(url, "https://") {
 		if _, err := os.Stat(url); err == nil {
 			return url
@@ -1005,7 +1215,7 @@ func (a *Adapter) downloadMedia(ctx context.Context, url, defaultExt string) str
 	if err != nil {
 		return ""
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return ""
 	}
@@ -1377,10 +1587,10 @@ func toIntOrString(s string) any {
 }
 
 var (
-	xmlAttrBriefRe   = regexp.MustCompile(`brief="([^"]+)"`)
-	xmlAttrURLRe     = regexp.MustCompile(`url="([^"]+)"`)
-	xmlTagTitleRe    = regexp.MustCompile(`<title[^>]*>([^<]+)</title>`)
-	xmlTagSummaryRe  = regexp.MustCompile(`<summary[^>]*>([^<]+)</summary>`)
+	xmlAttrBriefRe  = regexp.MustCompile(`brief="([^"]+)"`)
+	xmlAttrURLRe    = regexp.MustCompile(`url="([^"]+)"`)
+	xmlTagTitleRe   = regexp.MustCompile(`<title[^>]*>([^<]+)</title>`)
+	xmlTagSummaryRe = regexp.MustCompile(`<summary[^>]*>([^<]+)</summary>`)
 )
 
 // parseJSONCard extracts readable source/title/description/URL fields from QQ Ark JSON cards

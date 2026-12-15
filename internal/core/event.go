@@ -30,6 +30,7 @@ type Event struct {
 	Media           []MediaAttachment
 	PlatformMsgID   string
 	ReplyToSummary   string
+	ReplyImages      []string // transient cached paths of quoted images (never persisted)
 	AddressedToSelf  bool // true when explicitly @mentioned, private chat, or poked
 	AddressedToOther bool // true when explicitly @mentioning someone else (and not self)
 	Timestamp        time.Time

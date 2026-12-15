@@ -246,6 +246,13 @@ func formatEventLines(batch []Event, now time.Time) (string, []string) {
 		}
 		if ev.ReplyToSummary != "" {
 			textBuf.WriteString(fmt.Sprintf("  (引用：%s)\n", ev.ReplyToSummary))
+			for _, p := range ev.ReplyImages {
+				if p == "" {
+					continue
+				}
+				imagePaths = append(imagePaths, p)
+				textBuf.WriteString(fmt.Sprintf("  [引用图: %s]\n", p))
+			}
 		}
 		textBuf.WriteString(fmt.Sprintf("[%s] %s (id=%s)%s: %s\n", ts, who, ev.Actor.ID, flags, ev.Content))
 		for _, m := range ev.Media {
