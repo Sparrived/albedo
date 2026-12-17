@@ -46,6 +46,101 @@ func TestSplitForDeliveryAndTypingDelay(t *testing.T) {
 	}
 }
 
+func TestSplitForDeliveryPreservesBracketsQuotesRangesAndURLs(t *testing.T) {
+	// 1. Corner quotes with internal question/exclamation must never be split or gain spaces before closing quote.
+	q1 := splitForDelivery("这回真点到我啦！接柚子那个开场，面试官问「剧本呢？」几小只齐刷刷掏出手机，开始往上翻群聊喵 (ฅ˙꒳˙ฅ)")
+	if len(q1) != 1 || q1[0] != "这回真点到我啦！接柚子那个开场，面试官问「剧本呢？」几小只齐刷刷掏出手机，开始往上翻群聊喵 (ฅ˙꒳˙ฅ)" {
+		t.Fatalf("corner quote split unexpectedly: %q", q1)
+	}
+
+	// 2. Multi-line dialogue with corner quotes preserves newline and never injects space before 」.
+	q2 := splitForDelivery("面试官：「那下一句呢？」\n我在镜头外小声提醒柚子：「快记，他又写了一句。」")
+	if len(q2) != 1 || strings.Contains(q2[0], "？ 」") || !strings.Contains(q2[0], "「那下一句呢？」\n我在") {
+		t.Fatalf("multi-line corner quote mangled: %q", q2)
+	}
+
+	// 3. Two long lines with corner quotes split cleanly at the newline without breaking either quote.
+	q3 := splitForDelivery("我猜五天前是「你是语言模型，能不能好好说人话！」\n现在是「你都能建模剪视频了，应该……还记得怎么说人话吧？」喵 (・ω・)")
+	if len(q3) != 2 || q3[0] != "我猜五天前是「你是语言模型，能不能好好说人话！」" || !strings.HasPrefix(q3[1], "现在是「") {
+		t.Fatalf("expected clean newline split around quotes, got %q", q3)
+	}
+
+	// 4. Book titles containing ! or ? stay intact with no space before 》.
+	book1 := splitForDelivery("辣妹姐姐和妹妹……我想到《别当欧尼酱了！》里的穗月枫和红叶了！但哥哥叫真寻啊，你说的那对姐妹是她俩吗喵？")
+	if len(book1) != 2 || book1[0] != "辣妹姐姐和妹妹……我想到《别当欧尼酱了！》里的穗月枫和红叶了！" || book1[1] != "但哥哥叫真寻啊，你说的那对姐妹是她俩吗喵？" {
+		t.Fatalf("book title split unexpectedly: %q", book1)
+	}
+	book2 := splitForDelivery("我押《Angel Beats!》的由依！岩泽消失后接任 Girls Dead Monster 主唱，背后还有条小恶魔尾巴，是她吗喵？")
+	if len(book2) != 2 || book2[0] != "我押《Angel Beats!》的由依！" {
+		t.Fatalf("ASCII ! in book title mangled: %q", book2)
+	}
+
+	// 5. Parentheses, square/lenticular/double quotes, and ASCII double quotes all stay intact.
+	for _, tc := range []string{
+		"今天先休息一下（其实我早就想躺平了！）明天再继续写代码喵。",
+		"【注意！】今晚八点群里准时开播，大家别忘了带小板凳过来。",
+		"『真的假的？！』她惊呼道，然后掏出手机疯狂翻聊天记录。",
+		"改好啦，狐狐版“我吗？”来咯喵，快来看看喜不喜欢呀！",
+		`She said "Wait, really?!" and laughed before walking away.`,
+		"刚才问了客服(这单能直接全额退吗?)然后那边秒回说马上处理。",
+	} {
+		chunks := splitForDelivery(tc)
+		for _, ch := range chunks {
+			if strings.Contains(ch, "！ ）") || strings.Contains(ch, "！ 】") || strings.Contains(ch, "！ 』") || strings.Contains(ch, "？ ”") || strings.Contains(ch, "? )") {
+				t.Fatalf("spurious space before closer in %q -> %q", tc, chunks)
+			}
+		}
+		joined := strings.Join(chunks, "")
+		for _, needle := range []string{"（其实我早就想躺平了！）", "【注意！】", "『真的假的？！』", "“我吗？”", `"Wait, really?!"`, "(这单能直接全额退吗?)"} {
+			if strings.Contains(tc, needle) && !containsChunk(chunks, needle) {
+				t.Fatalf("bracketed span %q was split across bubbles in %q (joined=%q)", needle, chunks, joined)
+			}
+		}
+	}
+
+	// 6. Unmatched playful opener ("喵（") must not disable splitting for later sentences.
+	playful := splitForDelivery("吃！……临雀，刚才上家打的啥来着喵（\n算了不问了，下一局本猫自己摸个大四喜回来！顺便再赢走你两袋小鱼干。")
+	if len(playful) < 2 {
+		t.Fatalf("unmatched opener locked out splitting: %q", playful)
+	}
+
+	// 7. Numeric range tildes (1300～1500, 0～300) must not split mid-range.
+	rng := splitForDelivery("拿十来万的家用车、每月跑 1000 公里来算，不含车贷和折旧，油车每月留 1300～1500 元，有家充的纯电车留 800～1000 元，差不多喵。比如油车百公里 7 个油，按 8 块一升算，油费 560。")
+	if !containsChunk(rng, "1300～1500") || !containsChunk(rng, "800～1000") {
+		t.Fatalf("numeric range tilde was split: %q", rng)
+	}
+
+	// 8. Query string '?' inside URLs must not split or corrupt the URL.
+	urlMsg := splitForDelivery("你要是有西部数码账号，可以登录后看看这页：https://sales.west.cn/view?domain=sparrived.top 我这边没登录看不到具体报价，你看完告诉我一声喵。")
+	if !containsChunk(urlMsg, "https://sales.west.cn/view?domain=sparrived.top") {
+		t.Fatalf("URL query string was split: %q", urlMsg)
+	}
+
+	// 9. Kaomoji with internal punctuation or spaces stays glued to its sentence.
+	kaoSpaced := splitForDelivery("这回真没冤枉你，咱俩应聘交的确实是同一份简历啊喵！ ( •̀ω•́ )")
+	if len(kaoSpaced) != 1 || !strings.HasSuffix(kaoSpaced[0], "( •̀ω•́ )") {
+		t.Fatalf("spaced kaomoji detached: %q", kaoSpaced)
+	}
+	kaoPunct := splitForDelivery("你歇着，我替你转两圈加载图标喵，顺便给你泡杯热茶 (～￣▽￣)～")
+	if len(kaoPunct) != 1 || !strings.HasSuffix(kaoPunct[0], "(～￣▽￣)～") {
+		t.Fatalf("kaomoji with internal tilde detached: %q", kaoPunct)
+	}
+
+	// 10. Punctuation-only first line followed by newline must never be dropped.
+	leadPunctLine := splitForDelivery("？\n今日被临雀戳戳次数：NaN，看来你今晚真的很想撸猫喵")
+	if len(leadPunctLine) != 1 || !strings.HasPrefix(leadPunctLine[0], "？\n") {
+		t.Fatalf("punctuation-only first line dropped: %q", leadPunctLine)
+	}
+}
+
+func containsChunk(chunks []string, sub string) bool {
+	for _, c := range chunks {
+		if strings.Contains(c, sub) {
+			return true
+		}
+	}
+	return false
+}
 
 func TestParseJSONAndXMLCards(t *testing.T) {
 	// 1. Bilibili mini-program JSON card (detail_1)

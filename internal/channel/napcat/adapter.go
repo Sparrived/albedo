@@ -1907,7 +1907,203 @@ func firstNonEmpty(vals ...string) string {
 	return ""
 }
 
-var sentenceSplitRe = regexp.MustCompile(`([^。！？!?～\n]+(?:[。！？!?～]+|$))`)
+type textSpan struct {
+	start int
+	end   int
+}
+
+var pairedDelimClose = map[rune]rune{
+	'(': ')',
+	'（': '）',
+	'[': ']',
+	'【': '】',
+	'{': '}',
+	'「': '」',
+	'『': '』',
+	'《': '》',
+	'〈': '〉',
+	'“': '”',
+	'‘': '’',
+}
+
+var closingDelimSet = map[rune]bool{
+	')': true, '）': true,
+	']': true, '】': true,
+	'}': true,
+	'」': true, '』': true,
+	'》': true, '〉': true,
+	'”': true, '’': true,
+}
+
+func isSentenceTerm(r rune) bool {
+	switch r {
+	case '。', '！', '？', '!', '?', '～':
+		return true
+	}
+	return false
+}
+
+func isASCIIDigit(r rune) bool {
+	return r >= '0' && r <= '9'
+}
+
+// isNumericRangeTilde reports whether runes[i] ('～') sits inside a numeric range
+// such as "1300～1500" or "0～300" and should not be treated as a sentence ending.
+func isNumericRangeTilde(runes []rune, i int) bool {
+	if i <= 0 || i >= len(runes)-1 {
+		return false
+	}
+	prev := runes[i-1]
+	next := runes[i+1]
+	return (isASCIIDigit(prev) || prev == '%') && isASCIIDigit(next)
+}
+
+func hasURLPrefix(runes []rune) bool {
+	if len(runes) >= 7 && string(runes[:7]) == "http://" {
+		return true
+	}
+	if len(runes) >= 8 && string(runes[:8]) == "https://" {
+		return true
+	}
+	return false
+}
+
+func isURLTerminator(r rune) bool {
+	if unicode.IsSpace(r) {
+		return true
+	}
+	switch r {
+	case '，', '。', '！', '？', '、', '；', '：', '（', '）', '「', '」', '『', '』', '《', '》', '【', '】', '“', '”':
+		return true
+	}
+	return false
+}
+
+// computePairedDepthDeltas matches balanced bracket/quote pairs in runes and
+// returns per-rune nesting depth deltas (+1 at matched openers, -1 at matched
+// closers). Unmatched stray openers (e.g. playful trailing "喵（") are left at
+// delta 0 so they never lock out sentence splitting for the rest of the reply.
+func computePairedDepthDeltas(runes []rune) []int {
+	deltas := make([]int, len(runes))
+	type openEntry struct {
+		closer rune
+		idx    int
+	}
+	var stack []openEntry
+	for i, r := range runes {
+		if r == '"' {
+			matched := -1
+			for k := len(stack) - 1; k >= 0; k-- {
+				if stack[k].closer == '"' {
+					matched = k
+					break
+				}
+			}
+			if matched >= 0 {
+				deltas[stack[matched].idx]++
+				deltas[i]--
+				stack = stack[:matched]
+			} else {
+				stack = append(stack, openEntry{closer: '"', idx: i})
+			}
+			continue
+		}
+		if closer, ok := pairedDelimClose[r]; ok {
+			stack = append(stack, openEntry{closer: closer, idx: i})
+			continue
+		}
+		if closingDelimSet[r] {
+			for k := len(stack) - 1; k >= 0; k-- {
+				if stack[k].closer == r {
+					deltas[stack[k].idx]++
+					deltas[i]--
+					stack = stack[:k]
+					break
+				}
+			}
+		}
+	}
+	return deltas
+}
+
+// splitSentenceSpans partitions text into byte spans at top-level sentence
+// endings and line breaks, without ever splitting inside matched brackets/quotes,
+// numeric ranges ("1300～1500"), or URLs.
+func splitSentenceSpans(text string) []textSpan {
+	runes := []rune(text)
+	if len(runes) == 0 {
+		return nil
+	}
+	bytePos := make([]int, len(runes)+1)
+	off := 0
+	for i, r := range runes {
+		bytePos[i] = off
+		off += len(string(r))
+	}
+	bytePos[len(runes)] = len(text)
+
+	deltas := computePairedDepthDeltas(runes)
+	var spans []textSpan
+	depth := 0
+	segStart := 0
+	segHasBody := false
+
+	for i := 0; i < len(runes); {
+		if deltas[i] != 0 {
+			depth += deltas[i]
+			segHasBody = true
+			i++
+			continue
+		}
+		if depth == 0 {
+			if hasURLPrefix(runes[i:]) {
+				for i < len(runes) && deltas[i] == 0 && !isURLTerminator(runes[i]) {
+					i++
+				}
+				segHasBody = true
+				continue
+			}
+			if runes[i] == '\n' || runes[i] == '\r' {
+				if strings.TrimSpace(text[bytePos[segStart]:bytePos[i]]) != "" {
+					spans = append(spans, textSpan{start: bytePos[segStart], end: bytePos[i]})
+					segHasBody = false
+				}
+				for i < len(runes) && (runes[i] == '\n' || runes[i] == '\r') {
+					i++
+				}
+				segStart = i
+				continue
+			}
+			if isSentenceTerm(runes[i]) && !(runes[i] == '～' && isNumericRangeTilde(runes, i)) {
+				if !segHasBody {
+					i++
+					continue
+				}
+				for i < len(runes) && deltas[i] == 0 && isSentenceTerm(runes[i]) && !(runes[i] == '～' && isNumericRangeTilde(runes, i)) {
+					i++
+				}
+				for i < len(runes) && deltas[i] == 0 && closingDelimSet[runes[i]] {
+					i++
+				}
+				spans = append(spans, textSpan{start: bytePos[segStart], end: bytePos[i]})
+				segHasBody = false
+				for i < len(runes) && (runes[i] == ' ' || runes[i] == '\t') {
+					i++
+				}
+				segStart = i
+				continue
+			}
+		}
+		if !unicode.IsSpace(runes[i]) {
+			segHasBody = true
+		}
+		i++
+	}
+	if segStart < len(runes) && strings.TrimSpace(text[bytePos[segStart]:]) != "" {
+		spans = append(spans, textSpan{start: bytePos[segStart], end: len(text)})
+	}
+	return spans
+}
 
 // isStandaloneEmoticonFragment reports whether s is a pure kaomoji / emoji /
 // short symbolic tail (no CJK prose and no multi-word text) that should stay
@@ -1922,28 +2118,61 @@ func isStandaloneEmoticonFragment(s string) bool {
 		return false
 	}
 	hasSymbolOrBracket := false
+	hasKaomojiGlyph := false
 	hasSpace := false
+	asciiWordRun := 0
+	maxASCIIWord := 0
 	for _, r := range runes {
 		if unicode.Is(unicode.Han, r) {
 			return false
 		}
 		if unicode.IsSpace(r) {
 			hasSpace = true
+			asciiWordRun = 0
+			continue
+		}
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') {
+			asciiWordRun++
+			if asciiWordRun > maxASCIIWord {
+				maxASCIIWord = asciiWordRun
+			}
+		} else {
+			asciiWordRun = 0
 		}
 		if unicode.IsSymbol(r) || unicode.IsPunct(r) || r > 0x7f {
 			hasSymbolOrBracket = true
 		}
+		if (unicode.IsSymbol(r) || r > 0x7f) && r != '（' && r != '）' {
+			hasKaomojiGlyph = true
+		}
 	}
-	if hasSymbolOrBracket {
-		return !hasSpace
+	if !hasSpace {
+		if hasSymbolOrBracket {
+			return true
+		}
+		// Short single-token ASCII emoticon/interjection like QAQ, OwO, hhh, www.
+		return len(runes) <= 8
 	}
-	// Short single-token ASCII emoticon/interjection like QAQ, OwO, hhh, www.
-	return !hasSpace && len(runes) <= 8
+	// Allow kaomoji with internal spaces like "( •̀ω•́ )" or "( ｡•̀ᴗ-)✧".
+	if !hasKaomojiGlyph || maxASCIIWord > 1 {
+		return false
+	}
+	closer, ok := pairedDelimClose[runes[0]]
+	if !ok {
+		return false
+	}
+	for _, r := range runes[1:] {
+		if r == closer {
+			return true
+		}
+	}
+	return false
 }
 
 // splitForDelivery packs casual chat prose into at most 3 natural bubbles
 // (packing short sentences together so replies don't fragment into too many messages),
-// while keeping code blocks, structured Markdown lists/tables, and trailing kaomoji intact.
+// while keeping code blocks, structured Markdown lists/tables, matched brackets/quotes,
+// numeric ranges, URLs, and trailing kaomoji intact.
 func splitForDelivery(text string) []string {
 	text = strings.TrimSpace(text)
 	if text == "" {
@@ -1953,55 +2182,48 @@ func splitForDelivery(text string) []string {
 	if strings.Contains(text, "```") || strings.Contains(text, "\n- ") || strings.Contains(text, "\n1. ") || len(runes) > 320 || len(runes) <= 22 {
 		return []string{text}
 	}
-	matches := sentenceSplitRe.FindAllStringIndex(text, -1)
-	var parts []string
-	previousEnd := 0
-	for _, m := range matches {
-		// Consume the whole original span since the previous match so that
-		// chunks before a newline (or before leading punctuation) are kept.
-		part := strings.TrimSpace(text[previousEnd:m[1]])
-		previousEnd = m[1]
+	rawSpans := splitSentenceSpans(text)
+	var parts []textSpan
+	for _, sp := range rawSpans {
+		part := strings.TrimSpace(text[sp.start:sp.end])
 		if part == "" {
 			continue
 		}
 		if len(parts) > 0 && isStandaloneEmoticonFragment(part) {
-			parts[len(parts)-1] += part
+			parts[len(parts)-1].end = sp.end
 			continue
 		}
-		parts = append(parts, part)
+		parts = append(parts, sp)
 	}
-	if tail := strings.TrimSpace(text[previousEnd:]); tail != "" {
-		if len(parts) > 0 && isStandaloneEmoticonFragment(tail) {
-			parts[len(parts)-1] += tail
-		} else {
-			parts = append(parts, tail)
-		}
-	}
-	var out []string
-	var cur strings.Builder
+	var outSpans []textSpan
 	const minChunkRunes = 20
 	const maxBubbles = 3
-	for _, part := range parts {
-		if cur.Len() > 0 && len([]rune(cur.String())) >= minChunkRunes && len(out) < maxBubbles-1 {
-			out = append(out, cur.String())
-			cur.Reset()
+	hasCur := false
+	var cur textSpan
+	for _, sp := range parts {
+		if hasCur && len([]rune(strings.TrimSpace(text[cur.start:cur.end]))) >= minChunkRunes && len(outSpans) < maxBubbles-1 {
+			outSpans = append(outSpans, cur)
+			hasCur = false
 		}
-		if cur.Len() > 0 {
-			cur.WriteString(" ")
+		if !hasCur {
+			cur = sp
+			hasCur = true
+		} else {
+			cur.end = sp.end
 		}
-		cur.WriteString(part)
 	}
-	if cur.Len() > 0 {
-		out = append(out, cur.String())
+	if hasCur {
+		outSpans = append(outSpans, cur)
 	}
 	// Avoid sending a tiny orphan tail bubble (e.g. a 3-8 char exclamation or leftover emoticon).
-	if len(out) >= 2 && len([]rune(out[len(out)-1])) <= 8 {
-		last := out[len(out)-1]
-		out = out[:len(out)-1]
-		if isStandaloneEmoticonFragment(last) {
-			out[len(out)-1] += last
-		} else {
-			out[len(out)-1] += " " + last
+	if len(outSpans) >= 2 && len([]rune(strings.TrimSpace(text[outSpans[len(outSpans)-1].start:outSpans[len(outSpans)-1].end]))) <= 8 {
+		outSpans[len(outSpans)-2].end = outSpans[len(outSpans)-1].end
+		outSpans = outSpans[:len(outSpans)-1]
+	}
+	out := make([]string, 0, len(outSpans))
+	for _, sp := range outSpans {
+		if s := strings.TrimSpace(text[sp.start:sp.end]); s != "" {
+			out = append(out, s)
 		}
 	}
 	if len(out) == 0 {
