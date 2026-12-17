@@ -285,6 +285,24 @@ func inlineLocalImages(m Message) (Message, error) {
 					ImageURL: &ImageURL{URL: "data:" + mime + ";base64," + b64},
 				}
 			}
+		} else if part.Type == "input_video" && part.InputVideo != nil {
+			raw := strings.TrimSpace(part.InputVideo.Data)
+			if raw != "" {
+				b, err := os.ReadFile(raw)
+				if err != nil {
+					if os.IsNotExist(err) {
+						copied[i] = ContentPart{Type: "text", Text: fmt.Sprintf("（原视频文件已不存在：%s）", filepath.Base(raw))}
+						continue
+					}
+					return m, fmt.Errorf("inline video %s: %w", raw, err)
+				}
+				// Same image_url trick as audio: AMKR only passes text / image_url parts through
+				// as-is, so the video must ride image_url to reach Gemini as native inlineData.
+				copied[i] = ContentPart{
+					Type:     "image_url",
+					ImageURL: &ImageURL{URL: "data:video/mp4;base64," + base64.StdEncoding.EncodeToString(b)},
+				}
+			}
 		}
 	}
 	m.Content = copied

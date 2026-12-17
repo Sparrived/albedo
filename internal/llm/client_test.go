@@ -108,3 +108,46 @@ func TestClientContentPolicyBlock(t *testing.T) {
 		t.Fatalf("expected CONTENT_FILTERED, got %v", err)
 	}
 }
+
+func TestClientInlinesAudioAndVideoAsImageURL(t *testing.T) {
+	var capturedBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&capturedBody)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	wav := filepath.Join(dir, "voice.wav")
+	_ = os.WriteFile(wav, []byte("RIFF\x00\x00\x00\x00WAVEfmt "), 0o644)
+	mp4 := filepath.Join(dir, "clip.mp4")
+	_ = os.WriteFile(mp4, []byte("\x00\x00\x00\x18ftypisom"), 0o644)
+
+	cli := NewClient(srv.URL, "k", "", 5*time.Second, 5*time.Second, 0)
+	if _, err := cli.Chat(context.Background(), ChatRequest{
+		Model: "m",
+		Messages: []Message{{
+			Role: "user",
+			Content: []ContentPart{
+				{Type: "text", Text: "听听看看"},
+				{Type: "input_audio", InputAudio: &InputAudio{Data: wav}},
+				{Type: "input_video", InputVideo: &InputVideo{Data: mp4}},
+			},
+		}},
+	}); err != nil {
+		t.Fatalf("Chat failed: %v", err)
+	}
+
+	raw, _ := json.Marshal(capturedBody)
+	for _, want := range []string{"data:audio/wav;base64,", "data:video/mp4;base64,"} {
+		if !strings.Contains(string(raw), want) {
+			t.Fatalf("expected wire body to contain %q, got: %s", want, raw)
+		}
+	}
+	for _, unwanted := range []string{"input_audio", "input_video"} {
+		if strings.Contains(string(raw), unwanted) {
+			t.Fatalf("expected no %q part on the wire, got: %s", unwanted, raw)
+		}
+	}
+}

@@ -84,3 +84,28 @@ func TestPruneVisionMessagesBatchDelaysUntilThreshold(t *testing.T) {
 		}
 	}
 }
+
+func TestPruneVisionMessagesBatchFoldsAudioAndVideo(t *testing.T) {
+	msgs := []llm.Message{
+		{Role: "user", Content: []llm.ContentPart{
+			{Type: "text", Text: "听"},
+			{Type: "input_audio", InputAudio: &llm.InputAudio{Data: "/tmp/a.mp3"}},
+		}},
+		{Role: "assistant", Content: "ok"},
+		{Role: "user", Content: []llm.ContentPart{
+			{Type: "text", Text: "看"},
+			{Type: "input_video", InputVideo: &llm.InputVideo{Data: "/tmp/v.mp4"}},
+		}},
+	}
+
+	if pruned := pruneVisionMessagesBatch(msgs, 1, 1); pruned != 1 {
+		t.Fatalf("expected 1 pruned, got %d", pruned)
+	}
+	folded, ok := msgs[0].Content.(string)
+	if !ok || !strings.Contains(folded, "已听过音频") {
+		t.Fatalf("expected audio folded to placeholder, got %#v", msgs[0].Content)
+	}
+	if _, ok := msgs[2].Content.([]llm.ContentPart); !ok {
+		t.Fatalf("expected latest video message kept intact")
+	}
+}

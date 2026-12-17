@@ -25,7 +25,8 @@ func TestFormatEventLinesReplyImages(t *testing.T) {
 	if strings.Index(out, "/cache/reply1.png") > strings.Index(out, "[附带图片: /cache/cur1.png") {
 		t.Fatalf("reply image should be labelled under the quote, before current attachments: %q", out)
 	}
-	if len(paths) != 2 || paths[0] != "/cache/reply1.png" || paths[1] != "/cache/cur1.png" {
-		t.Fatalf("unexpected imagePaths: %v", paths)
+	if len(paths) != 2 || paths[0].Type != "image_url" || paths[0].ImageURL == nil || paths[0].ImageURL.URL != "/cache/reply1.png" ||
+		paths[1].Type != "image_url" || paths[1].ImageURL == nil || paths[1].ImageURL.URL != "/cache/cur1.png" {
+		t.Fatalf("unexpected media parts: %+v", paths)
 	}
 }

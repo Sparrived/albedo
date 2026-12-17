@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -28,6 +29,18 @@ import (
 	"github.com/Sparrived/albedo/internal/channel"
 	"github.com/Sparrived/albedo/internal/config"
 	"github.com/Sparrived/albedo/internal/core"
+)
+
+const (
+	maxMediaDownloadBytes = 20 << 20
+	maxVideoDownloadBytes = 100 << 20
+	maxInlineMediaBytes   = 12 << 20 // base64 内联后约 16MB，贴近上游请求体上限
+)
+
+// 聊天里当文件发来的音视频按扩展名走原生多模态输入，其余仍当普通文件。
+var (
+	videoFileExts = map[string]bool{".mp4": true, ".mov": true, ".webm": true, ".mkv": true}
+	audioFileExts = map[string]bool{".mp3": true, ".wav": true, ".ogg": true, ".flac": true, ".m4a": true, ".aac": true, ".aiff": true, ".opus": true, ".wma": true, ".amr": true}
 )
 
 // Adapter bridges a NapCat OneBot v11 forward WebSocket to an Albedo Being.
@@ -416,7 +429,7 @@ func (a *Adapter) parseSegments(ctx context.Context, raw json.RawMessage, fallba
 			if u == "" {
 				u = strVal(seg.Data["file"])
 			}
-			localPath := a.downloadMedia(ctx, u, ".png")
+			localPath := a.downloadMedia(ctx, u, ".png", maxMediaDownloadBytes)
 			kind := "image"
 			if strVal(seg.Data["sub_type"]) == "1" || strVal(seg.Data["subType"]) == "1" {
 				kind = "sticker"
@@ -433,24 +446,34 @@ func (a *Adapter) parseSegments(ctx context.Context, raw json.RawMessage, fallba
 			summary := strings.TrimSpace(strVal(seg.Data["summary"]))
 			localPath := ""
 			if strings.HasPrefix(u, "http://") || strings.HasPrefix(u, "https://") {
-				localPath = a.downloadMedia(ctx, u, ".png")
+				localPath = a.downloadMedia(ctx, u, ".png", maxMediaDownloadBytes)
 			}
 			if localPath != "" || summary != "" {
 				media = append(media, core.MediaAttachment{Kind: "sticker", Path: localPath, Caption: summary})
 			}
 		case "file":
 			name := strVal(seg.Data["file"])
-			u := strVal(seg.Data["url"])
+			ext := strings.ToLower(filepath.Ext(name))
+			kind := "file"
 			localPath := ""
-			if strings.HasPrefix(u, "http://") || strings.HasPrefix(u, "https://") {
-				ext := filepath.Ext(name)
-				if ext == "" {
-					ext = ".bin"
+			switch {
+			case videoFileExts[ext]:
+				kind = "video"
+				localPath = a.fetchVideo(ctx, seg.Data, ext)
+			case audioFileExts[ext]:
+				kind = "audio"
+				localPath = a.fetchAudio(ctx, seg.Data, ext)
+			default:
+				u := strVal(seg.Data["url"])
+				if strings.HasPrefix(u, "http://") || strings.HasPrefix(u, "https://") {
+					if ext == "" {
+						ext = ".bin"
+					}
+					localPath = a.downloadMedia(ctx, u, ext, maxMediaDownloadBytes)
 				}
-				localPath = a.downloadMedia(ctx, u, ext)
 			}
 			if localPath != "" {
-				media = append(media, core.MediaAttachment{Kind: "file", Path: localPath, Name: name})
+				media = append(media, core.MediaAttachment{Kind: kind, Path: localPath, Name: name})
 			} else if name != "" {
 				text.WriteString(fmt.Sprintf("[文件: %s]", name))
 			}
@@ -478,9 +501,17 @@ func (a *Adapter) parseSegments(ctx context.Context, raw json.RawMessage, fallba
 				text.WriteString("[XML卡片消息]")
 			}
 		case "video":
-			text.WriteString("[视频]")
+			if p := a.fetchVideo(ctx, seg.Data, ".mp4"); p != "" {
+				media = append(media, core.MediaAttachment{Kind: "video", Path: p})
+			} else {
+				text.WriteString("[视频]")
+			}
 		case "record":
-			text.WriteString("[语音消息]")
+			if p := a.fetchVoice(ctx, seg.Data); p != "" {
+				media = append(media, core.MediaAttachment{Kind: "audio", Path: p})
+			} else {
+				text.WriteString("[语音消息]")
+			}
 		}
 	}
 	return text.String(), media, addressed, mentionedOther, replyID
@@ -1117,7 +1148,7 @@ func (a *Adapter) replySegments(ctx context.Context, raw json.RawMessage) (strin
 
 // downloadReplyImage fetches a quoted-reply image through the QQ-only client.
 func (a *Adapter) downloadReplyImage(ctx context.Context, rawURL string) string {
-	return a.downloadMediaVia(ctx, rawURL, ".png", replyImageClient)
+	return a.downloadMediaVia(ctx, rawURL, ".png", replyImageClient, maxMediaDownloadBytes)
 }
 
 // replyRawFallback renders raw_message/CQ codes without truncating links, limiting only non-link prose.
@@ -1191,12 +1222,12 @@ func limitNonLink(text string, max int) string {
 	return string(r[:max]) + "..."
 }
 
-func (a *Adapter) downloadMedia(ctx context.Context, url, defaultExt string) string {
-	return a.downloadMediaVia(ctx, url, defaultExt, http.DefaultClient)
+func (a *Adapter) downloadMedia(ctx context.Context, url, defaultExt string, maxBytes int64) string {
+	return a.downloadMediaVia(ctx, url, defaultExt, http.DefaultClient, maxBytes)
 }
 
 // downloadMediaVia downloads url into the media cache using the given HTTP client.
-func (a *Adapter) downloadMediaVia(ctx context.Context, url, defaultExt string, client *http.Client) string {
+func (a *Adapter) downloadMediaVia(ctx context.Context, url, defaultExt string, client *http.Client, maxBytes int64) string {
 	if !strings.HasPrefix(url, "http://") && !strings.HasPrefix(url, "https://") {
 		if _, err := os.Stat(url); err == nil {
 			return url
@@ -1223,11 +1254,118 @@ func (a *Adapter) downloadMediaVia(ctx context.Context, url, defaultExt string, 
 	if resp.StatusCode >= 400 {
 		return ""
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 20*1024*1024))
-	if err != nil || len(data) == 0 {
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes))
+	if err != nil || len(data) == 0 || int64(len(data)) >= maxBytes {
 		return ""
 	}
 	if err := os.WriteFile(dst, data, 0o644); err != nil {
+		return ""
+	}
+	return dst
+}
+
+// fetchVideo caches a video for native model input, shrinking it first unless it is already a small MP4.
+func (a *Adapter) fetchVideo(ctx context.Context, data map[string]any, ext string) string {
+	path := a.downloadMedia(ctx, mediaSource(data), ext, maxVideoDownloadBytes)
+	if path == "" {
+		return ""
+	}
+	st, err := os.Stat(path)
+	if err != nil {
+		return ""
+	}
+	if ext == ".mp4" && st.Size() <= maxInlineMediaBytes {
+		return path
+	}
+	return a.shrinkVideo(ctx, path)
+}
+
+// fetchAudio caches an audio file for native model input, transcoding it unless it is already a small MP3/WAV.
+func (a *Adapter) fetchAudio(ctx context.Context, data map[string]any, ext string) string {
+	path := a.downloadMedia(ctx, mediaSource(data), ext, maxMediaDownloadBytes)
+	if path == "" {
+		return ""
+	}
+	st, err := os.Stat(path)
+	if err != nil {
+		return ""
+	}
+	if (ext == ".mp3" || ext == ".wav") && st.Size() <= maxInlineMediaBytes {
+		return path
+	}
+	return a.transcodeAudio(ctx, path)
+}
+
+func mediaSource(data map[string]any) string {
+	if u := strVal(data["url"]); u != "" {
+		return u
+	}
+	return strVal(data["file"])
+}
+
+func (a *Adapter) shrinkVideo(ctx context.Context, src string) string {
+	return a.runFFmpeg(ctx, src, ".small.mp4",
+		"-vf", "scale='min(640,iw)':-2", "-r", "12",
+		"-c:v", "libx264", "-preset", "veryfast", "-crf", "30",
+		"-c:a", "aac", "-b:a", "48k", "-ac", "1")
+}
+
+func (a *Adapter) transcodeAudio(ctx context.Context, src string) string {
+	return a.runFFmpeg(ctx, src, ".small.mp3", "-vn", "-c:a", "libmp3lame", "-q:a", "5")
+}
+
+// runFFmpeg transcodes src into a cached file with the given suffix, returning it only when small enough to inline.
+func (a *Adapter) runFFmpeg(ctx context.Context, src, suffix string, args ...string) string {
+	ffmpegBin, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(src))
+	dst := filepath.Join(a.cacheDir, hex.EncodeToString(sum[:12])+suffix)
+	if st, err := os.Stat(dst); err == nil && st.Size() > 0 && st.Size() <= maxInlineMediaBytes {
+		return dst
+	}
+	ffCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ffCtx, ffmpegBin, append(append([]string{"-y", "-v", "error", "-i", src}, args...), dst)...)
+	if err := cmd.Run(); err != nil {
+		_ = os.Remove(dst)
+		return ""
+	}
+	st, err := os.Stat(dst)
+	if err != nil || st.Size() == 0 || st.Size() > maxInlineMediaBytes {
+		_ = os.Remove(dst)
+		return ""
+	}
+	return dst
+}
+
+// fetchVoice has NapCat decode the SILK voice message to MP3 (ffmpeg cannot decode SILK)
+// and copies the result into the local media cache.
+func (a *Adapter) fetchVoice(ctx context.Context, data map[string]any) string {
+	file := strVal(data["file"])
+	if file == "" {
+		return ""
+	}
+	resp, err := a.callAPI(ctx, "get_record", map[string]any{"file": file, "out_format": "mp3"})
+	if err != nil {
+		a.logger.Warn("voice: get_record failed, using text placeholder", "file", file, "err", err)
+		return ""
+	}
+	var out struct {
+		File string `json:"file"`
+	}
+	if err := json.Unmarshal(resp.Data, &out); err != nil || out.File == "" {
+		return ""
+	}
+	b, err := os.ReadFile(out.File)
+	if err != nil || len(b) == 0 {
+		a.logger.Warn("voice: converted file unreadable, mount NapCat's temp dir into albedo", "file", out.File, "err", err)
+		return ""
+	}
+	sum := sha256.Sum256([]byte(out.File))
+	dst := filepath.Join(a.cacheDir, hex.EncodeToString(sum[:12])+".mp3")
+	if err := os.WriteFile(dst, b, 0o644); err != nil {
 		return ""
 	}
 	return dst

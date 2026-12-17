@@ -10,9 +10,9 @@ type Actor struct {
 	IsBot    bool
 }
 
-// MediaAttachment represents a downloaded/local image or file attached to an Event.
+// MediaAttachment represents a downloaded/local image, audio, video, or file attached to an Event.
 type MediaAttachment struct {
-	Kind     string `json:"kind"` // "image" | "file" | "sticker"
+	Kind     string `json:"kind"` // "image" | "file" | "sticker" | "audio" | "video"
 	Path     string `json:"path"`
 	Name     string `json:"name,omitempty"`
 	Caption  string `json:"caption,omitempty"`

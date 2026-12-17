@@ -37,7 +37,7 @@ func pruneVisionMessagesBatch(msgs []llm.Message, maxInline, keepLast int) int {
 		}
 		hasMedia := false
 		for _, p := range parts {
-			if (p.Type == "image_url" && p.ImageURL != nil) || (p.Type == "input_audio" && p.InputAudio != nil) {
+			if (p.Type == "image_url" && p.ImageURL != nil) || (p.Type == "input_audio" && p.InputAudio != nil) || (p.Type == "input_video" && p.InputVideo != nil) {
 				hasMedia = true
 				break
 			}
@@ -68,6 +68,8 @@ func pruneVisionMessagesBatch(msgs []llm.Message, maxInline, keepLast int) int {
 				}
 			case p.Type == "input_audio" && p.InputAudio != nil:
 				folded = append(folded, "（较早步骤已听过音频）")
+			case p.Type == "input_video" && p.InputVideo != nil:
+				folded = append(folded, "（较早步骤已看过视频）")
 			}
 		}
 		msgs[idx].Content = strings.Join(folded, "\n")

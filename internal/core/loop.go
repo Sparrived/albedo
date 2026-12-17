@@ -1062,7 +1062,7 @@ func (b *Being) buildTurnMessages(
 	if deltaBlock != "" {
 		textBuf.WriteString(deltaBlock + "\n\n")
 	}
-	var imagePaths []string
+	var eventMedia []llm.ContentPart
 	nowStamp := now.Format("2006-01-02 15:04 (Mon)")
 
 	switch primary.Kind {
@@ -1125,9 +1125,9 @@ func (b *Being) buildTurnMessages(
 		} else {
 			textBuf.WriteString(fmt.Sprintf("[新消息 | 时间=%s | 通道=%s]\n", nowStamp, primary.Channel))
 		}
-		lines, imgs := formatEventLines(batch, now)
+		lines, media := formatEventLines(batch, now)
 		textBuf.WriteString(lines)
-		imagePaths = append(imagePaths, imgs...)
+		eventMedia = append(eventMedia, media...)
 	}
 
 	// Append volatile per-turn context at the tail of the triggering message so systemPrompt,
@@ -1175,11 +1175,8 @@ func (b *Being) buildTurnMessages(
 		textBuf.WriteString("\n\n" + strings.Join(dynSections, "\n\n"))
 	}
 
-	if len(imagePaths) > 0 {
-		parts := []llm.ContentPart{{Type: "text", Text: strings.TrimSpace(textBuf.String())}}
-		for _, p := range imagePaths {
-			parts = append(parts, llm.ContentPart{Type: "image_url", ImageURL: &llm.ImageURL{URL: p}})
-		}
+	if len(eventMedia) > 0 {
+		parts := append([]llm.ContentPart{{Type: "text", Text: strings.TrimSpace(textBuf.String())}}, eventMedia...)
 		msgs = append(msgs, llm.Message{Role: "user", Content: parts})
 	} else {
 		msgs = append(msgs, llm.Message{Role: "user", Content: strings.TrimSpace(textBuf.String())})
@@ -1363,6 +1360,14 @@ func formatHistoryMedia(mediaJSON string) string {
 		case "image":
 			if m.Path != "" {
 				notes = append(notes, fmt.Sprintf("[图片: %s]", m.Path))
+			}
+		case "audio":
+			if m.Path != "" {
+				notes = append(notes, fmt.Sprintf("[语音: %s]", m.Path))
+			}
+		case "video":
+			if m.Path != "" {
+				notes = append(notes, fmt.Sprintf("[视频: %s]", m.Path))
 			}
 		case "file":
 			if m.Name != "" {

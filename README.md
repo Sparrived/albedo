@@ -69,7 +69,7 @@
 
 ### 5. 原生 AMKR 直连 (`internal/llm`)
 - 无额外侧车代理，内置流式 SSE 聚合与块间静默超时检测（`chunk_timeout_seconds`）。
-- 视觉消息自动内联本地图片，支持分离配置主对话（`chat_task`）、群聊瞥一眼（`glance_task`）、表情包一次性打标（`caption_task`）与生图任务（`image_task`）。
+- 视觉消息自动内联本地图片，QQ 语音（经 NapCat 转码）、视频消息及聊天里发送的音频/视频文件原生内联送模型，支持分离配置主对话（`chat_task`）、群聊瞥一眼（`glance_task`）、表情包一次性打标（`caption_task`）与生图任务（`image_task`）。
 - 可选启动时自动幂等创建并同步 AMKR Workspace Task（`SyncAMKRTasks`）。
 
 ### 6. 丰富的真实世界工具与 MCP 生态 (`internal/tools`, `mcp/`)

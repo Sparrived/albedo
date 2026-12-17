@@ -1,11 +1,19 @@
 package napcat
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/gorilla/websocket"
 
 	"github.com/Sparrived/albedo/internal/config"
 )
@@ -37,6 +45,7 @@ func TestSplitForDeliveryAndTypingDelay(t *testing.T) {
 		t.Fatalf("unexpected typing delay: %v", d)
 	}
 }
+
 
 func TestParseJSONAndXMLCards(t *testing.T) {
 	// 1. Bilibili mini-program JSON card (detail_1)
@@ -148,5 +157,149 @@ func TestMatchesCommandPrefix(t *testing.T) {
 		if a.matchesCommandPrefix(no) {
 			t.Fatalf("expected %q NOT to match command prefix", no)
 		}
+	}
+}
+
+// newFakeNapCat returns an Adapter wired to a fake OneBot WS that answers get_record with convertedFile.
+func newFakeNapCat(t *testing.T, convertedFile string) *Adapter {
+	t.Helper()
+	upgrader := websocket.Upgrader{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		for {
+			_, data, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			var req struct {
+				Action string            `json:"action"`
+				Params map[string]string `json:"params"`
+				Echo   string            `json:"echo"`
+			}
+			_ = json.Unmarshal(data, &req)
+			if req.Action != "get_record" || req.Params["out_format"] != "mp3" {
+				return
+			}
+			resp, _ := json.Marshal(map[string]any{
+				"status": "ok", "retcode": 0, "echo": req.Echo,
+				"data": map[string]any{"file": convertedFile},
+			})
+			_ = conn.WriteMessage(websocket.TextMessage, resp)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+	if err != nil {
+		t.Fatalf("dial fake napcat: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+
+	a := &Adapter{
+		cacheDir: t.TempDir(),
+		logger:   slog.Default(),
+		conn:     conn,
+		pending:  make(map[string]chan onebotResp),
+	}
+	go func() {
+		for {
+			_, data, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			var resp onebotResp
+			if json.Unmarshal(data, &resp) != nil || resp.Echo == "" {
+				continue
+			}
+			a.pendMu.Lock()
+			ch := a.pending[resp.Echo]
+			delete(a.pending, resp.Echo)
+			a.pendMu.Unlock()
+			if ch != nil {
+				ch <- resp
+			}
+		}
+	}()
+	return a
+}
+
+func TestParseSegmentsRecordViaGetRecord(t *testing.T) {
+	converted := filepath.Join(t.TempDir(), "voice.mp3")
+	if err := os.WriteFile(converted, []byte("ID3fake"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	a := newFakeNapCat(t, converted)
+
+	text, media, _, _, _ := a.parseSegments(context.Background(), json.RawMessage(`[{"type":"record","data":{"file":"/napcat/temp/x.silk"}}]`), "", "1")
+	if text != "" || len(media) != 1 || media[0].Kind != "audio" {
+		t.Fatalf("expected one native audio attachment, got text=%q media=%+v", text, media)
+	}
+	b, err := os.ReadFile(media[0].Path)
+	if err != nil || string(b) != "ID3fake" {
+		t.Fatalf("expected converted mp3 copied into cache, got %q err=%v", b, err)
+	}
+}
+
+func TestParseSegmentsRecordFallsBackWhenFileUnreadable(t *testing.T) {
+	a := newFakeNapCat(t, filepath.Join(t.TempDir(), "missing.mp3"))
+
+	text, media, _, _, _ := a.parseSegments(context.Background(), json.RawMessage(`[{"type":"record","data":{"file":"/napcat/temp/x.silk"}}]`), "", "1")
+	if text != "[语音消息]" || len(media) != 0 {
+		t.Fatalf("expected text placeholder, got text=%q media=%+v", text, media)
+	}
+}
+
+func TestParseSegmentsVideoNativeAndOversizeFallback(t *testing.T) {
+	small := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("fake-mp4"))
+	}))
+	defer small.Close()
+	a := &Adapter{cacheDir: t.TempDir(), logger: slog.Default()}
+
+	text, media, _, _, _ := a.parseSegments(context.Background(), json.RawMessage(`[{"type":"video","data":{"url":"`+small.URL+`/clip.mp4"}}]`), "", "1")
+	if text != "" || len(media) != 1 || media[0].Kind != "video" {
+		t.Fatalf("expected one native video attachment, got text=%q media=%+v", text, media)
+	}
+
+	// Oversize and not a decodable video: shrinking fails, so it degrades to the text placeholder.
+	big := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(bytes.Repeat([]byte("x"), maxInlineMediaBytes+1))
+	}))
+	defer big.Close()
+
+	text, media, _, _, _ = a.parseSegments(context.Background(), json.RawMessage(`[{"type":"video","data":{"url":"`+big.URL+`/big.mp4"}}]`), "", "1")
+	if text != "[视频]" || len(media) != 0 {
+		t.Fatalf("expected text placeholder for oversize video, got text=%q media=%+v", text, media)
+	}
+}
+
+func TestParseSegmentsFileAudioAndVideo(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("fake-bytes"))
+	}))
+	defer srv.Close()
+	a := &Adapter{cacheDir: t.TempDir(), logger: slog.Default()}
+
+	for _, tc := range []struct{ name, wantKind string }{
+		{"song.mp3", "audio"},
+		{"clip.mp4", "video"},
+		{"notes.txt", "file"},
+	} {
+		raw := json.RawMessage(`[{"type":"file","data":{"file":"` + tc.name + `","url":"` + srv.URL + `/` + tc.name + `"}}]`)
+		text, media, _, _, _ := a.parseSegments(context.Background(), raw, "", "1")
+		if text != "" || len(media) != 1 || media[0].Kind != tc.wantKind || media[0].Name != tc.name {
+			t.Fatalf("%s: expected kind %q, got text=%q media=%+v", tc.name, tc.wantKind, text, media)
+		}
+	}
+
+	// Needs transcoding and is not decodable audio: falls back to the plain file placeholder.
+	raw := json.RawMessage(`[{"type":"file","data":{"file":"voice.m4a","url":"` + srv.URL + `/voice.m4a"}}]`)
+	text, media, _, _, _ := a.parseSegments(context.Background(), raw, "", "1")
+	if text != "[文件: voice.m4a]" || len(media) != 0 {
+		t.Fatalf("expected file placeholder for undecodable audio, got text=%q media=%+v", text, media)
 	}
 }

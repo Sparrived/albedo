@@ -428,6 +428,7 @@ cp -a /root/albedo/data/yuebai/{config.yaml,SOUL.md,MEMORY.md,memory,skills,asse
 | 日志频繁报 `HTTP 503 auth_unavailable` | AMKR 上游模型凭据池冷却或需账号验证；登录 AMKR 面板检查对应 Provider 健康度或增加备用凭据 |
 | 日志报 `task ... is not configured` | AMKR 面板里该 Task 尚未绑定具体模型；到 AMKR 绑定即可（`worker_task`/`glance_task` 会自动回退 `chat_task`，`image_caption` 会自动暂停 30 分钟不阻塞主循环） |
 | `napcat ws disconnected, retrying` | 检查 NapCat 进程是否在线、端口 `3001` 与 `ALBEDO_NAPCAT_TOKEN` 是否一致；偶发断连会自动指数退避重连 |
+| 语音消息只显示 `[语音消息]` 占位 | 日志出现 `voice: get_record failed` 或 `voice: converted file unreadable`：NapCat 解码出的 MP3 要能被 albedo 读到，需让 `get_record` 返回的文件路径在 albedo 侧可访问（如把 NapCat 的临时目录共享挂载进 albedo 容器） |
 | 手机工具报“手机暂时离线” | 确认手机 Wi-Fi 与服务器同网段、`ALBEDO_PHONE_ADB_TARGET` IP 未变；手机重启后需重新插线执行 `adb tcpip 5555` |
 | 图鉴卡片部分生僻字/符号显示方框 | 确认 `mcp/gacha/assets/` 下已放置完整中文字体（如 `LXGWWenKai-Medium.ttf`）并重建 `gacha-mcp` |
 | 世界订阅轮询报 `WARN world feed poll finished with errors` | 查看日志中的 `details=` 字段，排查对应订阅源是否失效（HTML 重定向）或触发限流（HTTP 429），编辑 `data/yuebai/memory/subscriptions.yaml` 替换即可 |

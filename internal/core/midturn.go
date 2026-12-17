@@ -205,19 +205,15 @@ func (b *Being) injectMidTurnMessages(
 	}
 
 	now := time.Now().In(b.Config.Location())
-	lines, imagePaths := formatEventLines(flushed, now)
+	lines, media := formatEventLines(flushed, now)
 	header := fmt.Sprintf(
 		"[中途新消息 | 时间=%s | 通道=%s]\n（你正在处理手头任务时，当前通道新发来了以下消息。如果对方在补充要求、改主意、提供新线索或让你先停下，请顺势调整并回应；如果只是顺带的旁白，继续手头的事即可。）\n",
 		now.Format("2006-01-02 15:04 (Mon)"),
 		inbox.channel,
 	)
 	text := strings.TrimSpace(header + lines)
-	if len(imagePaths) > 0 {
-		parts := []llm.ContentPart{{Type: "text", Text: text}}
-		for _, p := range imagePaths {
-			parts = append(parts, llm.ContentPart{Type: "image_url", ImageURL: &llm.ImageURL{URL: p}})
-		}
-		*messages = append(*messages, llm.Message{Role: "user", Content: parts})
+	if len(media) > 0 {
+		*messages = append(*messages, llm.Message{Role: "user", Content: append([]llm.ContentPart{{Type: "text", Text: text}}, media...)})
 	} else {
 		*messages = append(*messages, llm.Message{Role: "user", Content: text})
 	}
@@ -225,9 +221,9 @@ func (b *Being) injectMidTurnMessages(
 	return true
 }
 
-func formatEventLines(batch []Event, now time.Time) (string, []string) {
+func formatEventLines(batch []Event, now time.Time) (string, []llm.ContentPart) {
 	var textBuf strings.Builder
-	var imagePaths []string
+	var media []llm.ContentPart
 	for _, ev := range batch {
 		ts := ev.Timestamp.In(now.Location()).Format("15:04:05")
 		who := ev.Actor.Name
@@ -250,7 +246,7 @@ func formatEventLines(batch []Event, now time.Time) (string, []string) {
 				if p == "" {
 					continue
 				}
-				imagePaths = append(imagePaths, p)
+				media = append(media, llm.ContentPart{Type: "image_url", ImageURL: &llm.ImageURL{URL: p}})
 				textBuf.WriteString(fmt.Sprintf("  [引用图: %s]\n", p))
 			}
 		}
@@ -269,8 +265,18 @@ func formatEventLines(batch []Event, now time.Time) (string, []string) {
 				}
 			case "image":
 				if m.Path != "" {
-					imagePaths = append(imagePaths, m.Path)
+					media = append(media, llm.ContentPart{Type: "image_url", ImageURL: &llm.ImageURL{URL: m.Path}})
 					textBuf.WriteString(fmt.Sprintf("  [附带图片: %s]\n", m.Path))
+				}
+			case "audio":
+				if m.Path != "" {
+					media = append(media, llm.ContentPart{Type: "input_audio", InputAudio: &llm.InputAudio{Data: m.Path}})
+					textBuf.WriteString(fmt.Sprintf("  [附带音频: %s]\n", mediaLabel(m)))
+				}
+			case "video":
+				if m.Path != "" {
+					media = append(media, llm.ContentPart{Type: "input_video", InputVideo: &llm.InputVideo{Data: m.Path}})
+					textBuf.WriteString(fmt.Sprintf("  [附带视频: %s]\n", mediaLabel(m)))
 				}
 			default:
 				if m.Path != "" {
@@ -279,5 +285,13 @@ func formatEventLines(batch []Event, now time.Time) (string, []string) {
 			}
 		}
 	}
-	return textBuf.String(), imagePaths
+	return textBuf.String(), media
+}
+
+// mediaLabel keeps the sender's original file name visible for media that arrived as a chat file.
+func mediaLabel(m MediaAttachment) string {
+	if m.Name != "" {
+		return m.Name + " | " + m.Path
+	}
+	return m.Path
 }
