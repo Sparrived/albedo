@@ -27,6 +27,9 @@ func TestParseDuckDuckGoHTML(t *testing.T) {
 func TestSearchTavily(t *testing.T) {
 	var gotBody map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/search" || r.Header.Get("Authorization") != "Bearer test-inference" {
+			t.Error("expected authenticated search")
+		}
 		if r.Method != http.MethodPost {
 			t.Errorf("expected POST, got %s", r.Method)
 		}
@@ -38,15 +41,11 @@ func TestSearchTavily(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	prev := tavilySearchURL
-	tavilySearchURL = srv.URL
-	defer func() { tavilySearchURL = prev }()
-
-	hits, err := searchTavily(context.Background(), "tvly-test-key", "golang", 12)
+	_, hits, err := searchTavilyWithAnswer(context.Background(), srv.URL+"/search", "test-inference", "golang", 12)
 	if err != nil {
 		t.Fatalf("searchTavily error: %v", err)
 	}
-	if gotBody["api_key"] != "tvly-test-key" || gotBody["query"] != "golang" {
+	if _, leaked := gotBody["api_key"]; leaked || gotBody["query"] != "golang" {
 		t.Fatalf("unexpected request payload: %+v", gotBody)
 	}
 	if gotBody["max_results"] != float64(10) || gotBody["search_depth"] != "basic" {

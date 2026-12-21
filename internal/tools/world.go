@@ -212,7 +212,7 @@ func (t *manageSubscriptionsTool) Execute(ctx context.Context, tc *core.TurnCont
 // web_search (Tavily API primary -> SearXNG JSON -> DuckDuckGo HTML fallback)
 // ---------------------------------------------------------------------------
 
-var tavilySearchURL = "https://api.tavily.com/search"
+const tavilySearchURL = "https://api.tavily.com/search"
 
 type webSearchTool struct{}
 
@@ -270,8 +270,17 @@ func (t *webSearchTool) Execute(ctx context.Context, tc *core.TurnContext, raw j
 	defer cancel()
 
 	runOne := func(q string) (string, []searchHit, error) {
-		if key := strings.TrimSpace(tc.Being.Config.Sensors.TavilyAPIKey); key != "" {
-			return searchTavilyWithAnswer(reqCtx, key, q, limit)
+		cfg := tc.Being.Config
+		if cfg.Sensors.TavilyViaAMKR {
+			base := strings.TrimRight(strings.TrimSpace(cfg.LLM.BaseURL), "/")
+			key := strings.TrimSpace(cfg.LLM.APIKey)
+			if base == "" || key == "" {
+				return "", nil, fmt.Errorf("AMKR search requires a base URL and inference key")
+			}
+			return searchTavilyWithAnswer(reqCtx, base+"/search", key, q, limit)
+		}
+		if key := strings.TrimSpace(cfg.Sensors.TavilyAPIKey); key != "" {
+			return searchTavilyWithAnswer(reqCtx, tavilySearchURL, key, q, limit)
 		}
 		if ep := strings.TrimSpace(tc.Being.Config.Sensors.SearchEndpoint); ep != "" {
 			h, err := searchSearXNG(reqCtx, ep, q, limit)
@@ -326,12 +335,7 @@ func (t *webSearchTool) Execute(ctx context.Context, tc *core.TurnContext, raw j
 	return core.ToolResult{Output: strings.Join(sections, "\n\n")}
 }
 
-func searchTavily(ctx context.Context, apiKey, query string, limit int) ([]searchHit, error) {
-	_, hits, err := searchTavilyWithAnswer(ctx, apiKey, query, limit)
-	return hits, err
-}
-
-func searchTavilyWithAnswer(ctx context.Context, apiKey, query string, limit int) (string, []searchHit, error) {
+func searchTavilyWithAnswer(ctx context.Context, endpoint, apiKey, query string, limit int) (string, []searchHit, error) {
 	if limit <= 0 {
 		limit = 5
 	}
@@ -339,7 +343,6 @@ func searchTavilyWithAnswer(ctx context.Context, apiKey, query string, limit int
 		limit = 10
 	}
 	payload, err := json.Marshal(map[string]any{
-		"api_key":        apiKey,
 		"query":          query,
 		"topic":          "general",
 		"search_depth":   "basic",
@@ -349,10 +352,11 @@ func searchTavilyWithAnswer(ctx context.Context, apiKey, query string, limit int
 	if err != nil {
 		return "", nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, tavilySearchURL, bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
 		return "", nil, err
 	}
+	req.Header.Set("Authorization", "Bearer "+apiKey)
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
