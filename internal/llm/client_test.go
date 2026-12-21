@@ -2,11 +2,13 @@ package llm
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -109,7 +111,7 @@ func TestClientContentPolicyBlock(t *testing.T) {
 	}
 }
 
-func TestClientInlinesAudioAndVideoAsImageURL(t *testing.T) {
+func TestClientInlinesAudioAsStandardInputAudio(t *testing.T) {
 	var capturedBody map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewDecoder(r.Body).Decode(&capturedBody)
@@ -119,10 +121,13 @@ func TestClientInlinesAudioAndVideoAsImageURL(t *testing.T) {
 	defer srv.Close()
 
 	dir := t.TempDir()
+	wavBytes := []byte("RIFF\x00\x00\x00\x00WAVEfmt ")
 	wav := filepath.Join(dir, "voice.wav")
-	_ = os.WriteFile(wav, []byte("RIFF\x00\x00\x00\x00WAVEfmt "), 0o644)
-	mp4 := filepath.Join(dir, "clip.mp4")
-	_ = os.WriteFile(mp4, []byte("\x00\x00\x00\x18ftypisom"), 0o644)
+	_ = os.WriteFile(wav, wavBytes, 0o644)
+	mp3Bytes := []byte("ID3\x03\x00\x00\x00\x00\x00\x00fake")
+	mp3 := filepath.Join(dir, "clip.mp3")
+	_ = os.WriteFile(mp3, mp3Bytes, 0o644)
+	missing := filepath.Join(dir, "gone.mp3")
 
 	cli := NewClient(srv.URL, "k", "", 5*time.Second, 5*time.Second, 0)
 	if _, err := cli.Chat(context.Background(), ChatRequest{
@@ -130,8 +135,73 @@ func TestClientInlinesAudioAndVideoAsImageURL(t *testing.T) {
 		Messages: []Message{{
 			Role: "user",
 			Content: []ContentPart{
-				{Type: "text", Text: "听听看看"},
+				{Type: "text", Text: "听听"},
 				{Type: "input_audio", InputAudio: &InputAudio{Data: wav}},
+				{Type: "input_audio", InputAudio: &InputAudio{Data: mp3}},
+				{Type: "input_audio", InputAudio: &InputAudio{Data: missing}},
+			},
+		}},
+	}); err != nil {
+		t.Fatalf("Chat failed: %v", err)
+	}
+
+	rawBytes, _ := json.Marshal(capturedBody)
+	raw := string(rawBytes)
+	for _, want := range []string{
+		`"type":"input_audio"`,
+		`"format":"wav"`,
+		`"format":"mp3"`,
+		base64.StdEncoding.EncodeToString(wavBytes),
+		base64.StdEncoding.EncodeToString(mp3Bytes),
+		"原音频文件已不存在：gone.mp3",
+	} {
+		if !strings.Contains(raw, want) {
+			t.Fatalf("expected wire body to contain %q, got: %s", want, raw)
+		}
+	}
+	for _, unwanted := range []string{"data:audio/", "data:video/"} {
+		if strings.Contains(raw, unwanted) {
+			t.Fatalf("expected no %q in image_url on the wire, got: %s", unwanted, raw)
+		}
+	}
+}
+
+func TestClientExpandsInputVideoWithoutVideoImageURL(t *testing.T) {
+	var capturedBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&capturedBody)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	mp4 := filepath.Join(dir, "clip.mp4")
+	hasFFmpeg := false
+	if ffmpegBin, err := exec.LookPath("ffmpeg"); err == nil {
+		err = exec.Command(ffmpegBin,
+			"-y", "-v", "error",
+			"-f", "lavfi", "-i", "color=c=blue:s=160x120:d=2",
+			"-f", "lavfi", "-i", "sine=frequency=440:duration=2",
+			"-c:v", "libx264", "-pix_fmt", "yuv420p",
+			"-c:a", "aac", "-shortest",
+			mp4,
+		).Run()
+		if err == nil {
+			hasFFmpeg = true
+		}
+	}
+	if !hasFFmpeg {
+		_ = os.WriteFile(mp4, []byte("\x00\x00\x00\x18ftypisom"), 0o644)
+	}
+
+	cli := NewClient(srv.URL, "k", "", 5*time.Second, 5*time.Second, 0)
+	if _, err := cli.Chat(context.Background(), ChatRequest{
+		Model: "m",
+		Messages: []Message{{
+			Role: "user",
+			Content: []ContentPart{
+				{Type: "text", Text: "看看视频"},
 				{Type: "input_video", InputVideo: &InputVideo{Data: mp4}},
 			},
 		}},
@@ -139,15 +209,16 @@ func TestClientInlinesAudioAndVideoAsImageURL(t *testing.T) {
 		t.Fatalf("Chat failed: %v", err)
 	}
 
-	raw, _ := json.Marshal(capturedBody)
-	for _, want := range []string{"data:audio/wav;base64,", "data:video/mp4;base64,"} {
-		if !strings.Contains(string(raw), want) {
-			t.Fatalf("expected wire body to contain %q, got: %s", want, raw)
-		}
+	rawBytes, _ := json.Marshal(capturedBody)
+	raw := string(rawBytes)
+	if strings.Contains(raw, "data:video/") || strings.Contains(raw, `"input_video"`) {
+		t.Fatalf("expected video never sent as video data URL or raw input_video, got: %s", raw)
 	}
-	for _, unwanted := range []string{"input_audio", "input_video"} {
-		if strings.Contains(string(raw), unwanted) {
-			t.Fatalf("expected no %q part on the wire, got: %s", unwanted, raw)
+	if hasFFmpeg {
+		for _, want := range []string{"data:image/jpeg;base64,", `"type":"input_audio"`, `"format":"mp3"`} {
+			if !strings.Contains(raw, want) {
+				t.Fatalf("expected expanded video storyboard+audio containing %q, got: %s", want, raw)
+			}
 		}
 	}
 }

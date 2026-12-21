@@ -243,80 +243,94 @@ func inlineLocalImages(m Message) (Message, error) {
 	if !ok || len(parts) == 0 {
 		return m, nil
 	}
-	copied := make([]ContentPart, len(parts))
-	for i, part := range parts {
-		copied[i] = part
+	copied := make([]ContentPart, 0, len(parts))
+	for _, part := range parts {
 		if part.Type == "image_url" && part.ImageURL != nil {
 			u := strings.TrimSpace(part.ImageURL.URL)
 			if u != "" && !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") && !strings.HasPrefix(u, "data:") {
 				dataURL, err := fileToDataURL(u)
 				if err != nil {
 					if os.IsNotExist(err) {
-						copied[i] = ContentPart{Type: "text", Text: fmt.Sprintf("（原图片文件已不存在：%s）", filepath.Base(u))}
+						copied = append(copied, ContentPart{Type: "text", Text: fmt.Sprintf("（原图片文件已不存在：%s）", filepath.Base(u))})
 						continue
 					}
 					return m, fmt.Errorf("inline image %s: %w", u, err)
 				}
-				copied[i].ImageURL = &ImageURL{URL: dataURL}
+				part.ImageURL = &ImageURL{URL: dataURL}
 			}
+			copied = append(copied, part)
 		} else if part.Type == "input_audio" && part.InputAudio != nil {
 			raw := strings.TrimSpace(part.InputAudio.Data)
-			if raw != "" {
-				var b64 string
-				fmtName := strings.TrimSpace(part.InputAudio.Format)
-				if st, err := os.Stat(raw); err == nil && !st.IsDir() {
-					b, rerr := os.ReadFile(raw)
-					if rerr != nil {
-						return m, fmt.Errorf("inline audio %s: %w", raw, rerr)
-					}
-					if fmtName == "" {
-						fmtName = detectAudioFormat(b, raw)
-					}
-					b64 = base64.StdEncoding.EncodeToString(b)
-				} else {
-					b64 = raw
-				}
-				// Use data:audio/... URI inside image_url so AMKR / Gemini OpenAI-compat
-				// gateways forward it as true native inlineData audio (~32 tokens/sec)
-				// instead of dumping raw base64 text into the prompt.
-				mime := audioMIMEFromFormat(fmtName)
-				copied[i] = ContentPart{
-					Type:     "image_url",
-					ImageURL: &ImageURL{URL: "data:" + mime + ";base64," + b64},
-				}
+			if raw == "" {
+				continue
 			}
+			var b64 string
+			fmtName := normalizeAudioFormat(part.InputAudio.Format)
+			if st, err := os.Stat(raw); err == nil && !st.IsDir() {
+				b, rerr := os.ReadFile(raw)
+				if rerr != nil {
+					return m, fmt.Errorf("inline audio %s: %w", raw, rerr)
+				}
+				if fmtName == "" {
+					fmtName = detectAudioFormat(b, raw)
+				}
+				b64 = base64.StdEncoding.EncodeToString(b)
+			} else if os.IsNotExist(err) && looksLikeAudioPath(raw) {
+				copied = append(copied, ContentPart{Type: "text", Text: fmt.Sprintf("（原音频文件已不存在：%s）", filepath.Base(raw))})
+				continue
+			} else {
+				if fmtName == "" {
+					fmtName = "wav"
+				}
+				b64 = raw
+			}
+			copied = append(copied, ContentPart{
+				Type: "input_audio",
+				InputAudio: &InputAudio{
+					Data:   b64,
+					Format: fmtName,
+				},
+			})
 		} else if part.Type == "input_video" && part.InputVideo != nil {
 			raw := strings.TrimSpace(part.InputVideo.Data)
-			if raw != "" {
-				b, err := os.ReadFile(raw)
-				if err != nil {
-					if os.IsNotExist(err) {
-						copied[i] = ContentPart{Type: "text", Text: fmt.Sprintf("（原视频文件已不存在：%s）", filepath.Base(raw))}
-						continue
-					}
-					return m, fmt.Errorf("inline video %s: %w", raw, err)
-				}
-				// Same image_url trick as audio: AMKR only passes text / image_url parts through
-				// as-is, so the video must ride image_url to reach Gemini as native inlineData.
-				copied[i] = ContentPart{
-					Type:     "image_url",
-					ImageURL: &ImageURL{URL: "data:video/mp4;base64," + base64.StdEncoding.EncodeToString(b)},
-				}
+			if raw == "" {
+				continue
 			}
+			expanded, err := expandVideoToParts(raw)
+			if err != nil {
+				return m, err
+			}
+			copied = append(copied, expanded...)
+		} else {
+			copied = append(copied, part)
 		}
 	}
 	m.Content = copied
 	return m, nil
 }
 
-func audioMIMEFromFormat(format string) string {
+func normalizeAudioFormat(format string) string {
 	switch strings.ToLower(strings.TrimSpace(format)) {
+	case "":
+		return ""
 	case "mp3", "mpeg", "audio/mpeg", "audio/mp3":
-		return "audio/mp3"
-	case "ogg", "audio/ogg":
-		return "audio/ogg"
+		return "mp3"
+	case "wav", "wave", "audio/wav", "audio/x-wav", "audio/wave":
+		return "wav"
 	default:
-		return "audio/wav"
+		return strings.ToLower(strings.TrimSpace(format))
+	}
+}
+
+func looksLikeAudioPath(raw string) bool {
+	if len(raw) == 0 || len(raw) > 512 || strings.ContainsAny(raw, "\r\n") {
+		return false
+	}
+	switch strings.ToLower(filepath.Ext(raw)) {
+	case ".mp3", ".wav", ".ogg", ".m4a", ".aac", ".flac", ".amr", ".opus", ".silk", ".wma":
+		return true
+	default:
+		return false
 	}
 }
 

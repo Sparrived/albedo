@@ -348,6 +348,77 @@ func TestParseSegmentsRecordFallsBackWhenFileUnreadable(t *testing.T) {
 	}
 }
 
+func TestParseSegmentsRecordFallsBackToBase64WhenFileUnreadable(t *testing.T) {
+	upgrader := websocket.Upgrader{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		for {
+			_, data, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			var req struct {
+				Echo string `json:"echo"`
+			}
+			_ = json.Unmarshal(data, &req)
+			resp, _ := json.Marshal(map[string]any{
+				"status": "ok", "retcode": 0, "echo": req.Echo,
+				"data": map[string]any{
+					"file":   "/nonexistent/napcat/temp/voice.mp3",
+					"base64": "SUQzZmFrZQ==", // "ID3fake"
+				},
+			})
+			_ = conn.WriteMessage(websocket.TextMessage, resp)
+		}
+	}))
+	defer srv.Close()
+
+	conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+	if err != nil {
+		t.Fatalf("dial fake napcat: %v", err)
+	}
+	defer conn.Close()
+
+	a := &Adapter{
+		cacheDir: t.TempDir(),
+		logger:   slog.Default(),
+		conn:     conn,
+		pending:  make(map[string]chan onebotResp),
+	}
+	go func() {
+		for {
+			_, data, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			var resp onebotResp
+			if json.Unmarshal(data, &resp) != nil || resp.Echo == "" {
+				continue
+			}
+			a.pendMu.Lock()
+			ch := a.pending[resp.Echo]
+			delete(a.pending, resp.Echo)
+			a.pendMu.Unlock()
+			if ch != nil {
+				ch <- resp
+			}
+		}
+	}()
+
+	text, media, _, _, _ := a.parseSegments(context.Background(), json.RawMessage(`[{"type":"record","data":{"file":"/napcat/temp/x.silk"}}]`), "", "1")
+	if text != "" || len(media) != 1 || media[0].Kind != "audio" {
+		t.Fatalf("expected audio attachment from base64 fallback, got text=%q media=%+v", text, media)
+	}
+	b, err := os.ReadFile(media[0].Path)
+	if err != nil || string(b) != "ID3fake" {
+		t.Fatalf("expected decoded mp3 bytes, got %q err=%v", b, err)
+	}
+}
+
 func TestParseSegmentsVideoNativeAndOversizeFallback(t *testing.T) {
 	small := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte("fake-mp4"))

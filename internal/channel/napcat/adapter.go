@@ -1353,17 +1353,40 @@ func (a *Adapter) fetchVoice(ctx context.Context, data map[string]any) string {
 		return ""
 	}
 	var out struct {
-		File string `json:"file"`
+		File   string `json:"file"`
+		Base64 string `json:"base64"`
+		URL    string `json:"url"`
 	}
-	if err := json.Unmarshal(resp.Data, &out); err != nil || out.File == "" {
+	if err := json.Unmarshal(resp.Data, &out); err != nil {
 		return ""
 	}
-	b, err := os.ReadFile(out.File)
-	if err != nil || len(b) == 0 {
-		a.logger.Warn("voice: converted file unreadable, mount NapCat's temp dir into albedo", "file", out.File, "err", err)
+	var b []byte
+	var readErr error
+	if out.File != "" {
+		b, readErr = os.ReadFile(out.File)
+	}
+	if len(b) == 0 && out.Base64 != "" {
+		if decoded, derr := base64.StdEncoding.DecodeString(strings.TrimSpace(out.Base64)); derr == nil && len(decoded) > 0 {
+			b = decoded
+			readErr = nil
+		}
+	}
+	if len(b) == 0 && (strings.HasPrefix(out.URL, "http://") || strings.HasPrefix(out.URL, "https://")) {
+		if dl := a.downloadMedia(ctx, out.URL, ".mp3", maxMediaDownloadBytes); dl != "" {
+			return dl
+		}
+	}
+	if len(b) == 0 {
+		if out.File != "" {
+			a.logger.Warn("voice: converted file unreadable, mount NapCat's temp dir into albedo", "file", out.File, "err", readErr)
+		}
 		return ""
 	}
-	sum := sha256.Sum256([]byte(out.File))
+	key := out.File
+	if key == "" {
+		key = file
+	}
+	sum := sha256.Sum256([]byte(key))
 	dst := filepath.Join(a.cacheDir, hex.EncodeToString(sum[:12])+".mp3")
 	if err := os.WriteFile(dst, b, 0o644); err != nil {
 		return ""
