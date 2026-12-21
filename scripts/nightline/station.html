@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<meta name="theme-color" content="#091832">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; font-src 'self'; style-src 'unsafe-inline'; script-src 'self'; connect-src 'self'">
+<title>月白夜行线 · 候车室</title>
+<style>
+@font-face{font-family:'Noto Serif SC';src:url(ASSET_ROOT/fonts/serif-400.woff2) format('woff2');font-weight:400;font-style:normal;font-display:swap}
+*{box-sizing:border-box}
+:root{--ink:#14284a;--gold:#f8d596;--edge:clamp(22px,8vw,170px);--serif:'Noto Serif SC','Songti SC',STSong,SimSun,serif}
+body{margin:0;color:#fff5db;font:16px/1.6 var(--serif);background:#091832;isolation:isolate}
+body:after{content:'';position:fixed;inset:0;background:#080f29;opacity:0;pointer-events:none;z-index:9}
+.village,.village:after{position:fixed;inset:0;z-index:-2;pointer-events:none}
+.village{background:url(ASSET_ROOT/img/village.webp) 90% 20%/cover no-repeat}
+.village:after{content:'';background:linear-gradient(90deg,#04102ad9,#07193377 42%,transparent 74%),linear-gradient(#030c243d,transparent 56%,#060e26ed)}
+main{min-height:100vh;min-height:100svh;display:flex;flex-direction:column;justify-content:center;align-items:flex-start;padding:max(24px,env(safe-area-inset-top)) var(--edge) max(84px,12svh)}
+header{width:min(510px,48vw);display:grid;justify-items:center;gap:6px;margin-bottom:clamp(14px,2.6svh,36px);text-shadow:0 2px 9px #03112d}
+h1{margin:0;position:relative;width:clamp(192px,36svh,400px);max-width:90%;aspect-ratio:1.254;background:url(ASSET_ROOT/img/logotype.webp) center/contain no-repeat;filter:drop-shadow(0 2px 9px #071631)}
+h1 span{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+header p{font-size:clamp(14px,1.15vw,19px);letter-spacing:.2em;margin:0}
+.pass{display:grid;grid-template-columns:1fr 74px;position:relative;width:min(510px,48vw);border-radius:12px;background:linear-gradient(116deg,#fff6da,#fae5bb);color:var(--ink);box-shadow:0 20px 50px #02091673,inset 0 0 0 5px #ffedcb,inset 0 0 0 6px #af804e88;isolation:isolate}
+.pass:before,.pass:after{content:'';position:absolute;right:65px;width:18px;height:9px;background:#152541;top:0;border-radius:0 0 12px 12px}
+.pass:after{top:auto;bottom:0;rotate:180deg}
+.stub{margin:12px 0;display:flex;flex-direction:column;align-items:center;justify-content:space-evenly;border-left:1px dashed #805b38a6;color:#80552e}
+.stub i{font:32px Georgia}.stub strong{writing-mode:vertical-rl;letter-spacing:.36em;font-size:17px;font-weight:500}
+.stub:after{content:'';height:66px;width:34px;background:repeating-linear-gradient(#4d4230 0 1px,transparent 1px 4px,#4d4230 4px 7px,transparent 7px 8px,#4d4230 8px 10px,transparent 10px 14px)}
+.ticket{padding:23px 25px 18px;min-width:0}
+.route{display:flex;align-items:center;justify-content:space-between;gap:12px;font-size:24px;letter-spacing:.12em;font-weight:600}
+.route i{height:1px;flex:1;background:#b69261;text-align:center;line-height:0;font:normal 15px/0 Georgia;color:#976330}.route i:before{content:'✦';padding:0 6px;background:#fdf0d0}
+.line{display:flex;align-items:baseline;justify-content:space-between;margin:15px 0 6px;font-size:14px}
+.line small{color:#835830;font:11px monospace;letter-spacing:.1em}
+input,button{font:inherit;min-width:0;width:100%;border-radius:5px}
+input{border:1px solid #ba9664;background:#fffaf0aa;color:var(--ink);padding:11px 12px;line-height:1.4;letter-spacing:.12em}
+input::placeholder{font:14px sans-serif;color:#776955;letter-spacing:.04em}
+input:focus-visible,button:focus-visible{outline:3px solid #367797;outline-offset:2px}
+button{cursor:pointer;border:1px solid #112748;background:linear-gradient(105deg,#112446,#244970);color:#ffebbb;box-shadow:inset 0 0 0 3px #1b3155,inset 0 0 0 4px #d1ac7666;letter-spacing:.24em;margin-top:12px;padding:11px 4px;font-weight:600}
+button:hover{background:#29527b}button:active{transform:translateY(1px)}button:disabled{cursor:wait;opacity:.72}
+[role=status]{font:13px/1.55 system-ui,sans-serif;min-height:1.55em;color:#785232;margin:9px 0 0;text-align:center}
+[role=status].error{color:#993120}input[aria-invalid=true]{border-color:#b13e22}
+.guide{width:min(510px,48vw);text-align:center;font:14px/1.8 system-ui,sans-serif;color:#f3f6ff;margin:18px 0 0;text-shadow:0 1px 5px #010916,0 0 10px #010916}
+.guide b{color:var(--gold);font-weight:500;white-space:nowrap}
+.track{position:fixed;bottom:6%;width:100%;border-top:2px solid #967248;border-bottom:6px solid #050d20;height:12px;background:repeating-linear-gradient(90deg,#0b1430 0 4px,transparent 4px 12px);z-index:-1;pointer-events:none}
+.express{position:absolute;bottom:100%;right:2%;width:min(48vw,920px);aspect-ratio:2172/298;background:url(ASSET_ROOT/img/express.webp) center/contain no-repeat;filter:drop-shadow(0 4px 9px #020819)}
+.express:after{content:'';position:absolute;right:2.4%;top:32%;width:3%;aspect-ratio:1;border-radius:100%;background:#ffedbd;box-shadow:0 0 15px 5px #ffce63,0 0 54px 16px #ffb83999;opacity:.5}
+@media(prefers-reduced-motion:no-preference){
+  .express{animation:arrive 2.8s cubic-bezier(.14,.65,.2,1) both}
+  .express:after{animation:glow 3s ease-in-out infinite alternate}
+  .stub{transition:transform .42s cubic-bezier(.23,1,.32,1),opacity .42s}
+  body.depart .express{animation:leave .65s ease-in forwards}
+  body.depart .stub{transform:translate(6px,4px) rotate(5deg);opacity:.72}
+  body.depart:after{animation:curtain .32s .33s ease-in forwards}
+}
+@keyframes arrive{from{transform:translateX(-92vw)}}@keyframes leave{to{transform:translateX(110%)}}@keyframes glow{to{opacity:.95}}@keyframes curtain{to{opacity:1}}
+@media(max-width:920px),(max-aspect-ratio:1/1){
+  main{padding: max(32px,6svh) 5vw max(106px,19vw);align-items:center}
+  .village{background-position:80% top}.village:after{background:linear-gradient(#07132d44,#05153755 30%,#040c22b5 75%,#05112bd9)}
+  header,.pass,.guide{width:min(470px,100%)}h1{width:min(54vw,31svh,280px)}
+  .pass{grid-template-columns:1fr 54px}.pass:before,.pass:after{right:45px}.ticket{padding:18px 17px 16px}.route{font-size:21px}
+  .stub strong{font-size:15px}.stub:after{width:25px}.guide{font-size:13px;margin-top:14px}.line small{font-size:10px}
+  .track{position:absolute;bottom:26px}.express{width:min(88vw,720px);right:6%}body{position:relative;overflow-x:clip}
+}
+@media(max-width:360px){.line small{display:none}.route{font-size:18px;gap:6px}input::placeholder{font-size:12px}.ticket{padding-inline:14px}.guide{font-size:12px}[role=status]{font-size:12px}}
+@media(max-height:680px) and (orientation:portrait){main{padding-top:14px;padding-bottom:78px}h1{width:25svh}header{margin-bottom:10px}.guide{margin-top:10px}.track{bottom:12px}}
+@media(max-height:530px) and (orientation:landscape){main{flex-direction:row;flex-wrap:wrap;gap:16px;align-content:center;padding:20px 2vw}.pass{width:54vw}header{width:36vw}h1{width:80%}.guide{width:100%;margin:0}.track{display:none}}
+</style>
+<body><main>
+<header><h1 class="logotype"><span>月白夜行线</span></h1><p>YEAR 群聊年度报告 · 候车室</p></header>
+<form class="pass" autocomplete="off">
+  <div class="ticket">
+    <div class="route">今夜<i></i>这一年</div>
+    <div class="line"><label for="ticket">私人车票</label><small>NO. YEAR</small></div>
+    <input id="ticket" type="password" placeholder="粘贴票码或完整车票链接" autocapitalize="off" spellcheck="false" autocomplete="one-time-code" aria-describedby="notice" enterkeyhint="go">
+    <button type="submit" disabled>验票，前往站台 →</button>
+    <p id="notice" role="status">车票永久有效，随时可以再上车。</p>
+    <noscript>请用支持 JavaScript 的浏览器打开。</noscript>
+  </div>
+  <div class="stub" aria-hidden="true"><i>☾</i><strong>月白夜行线</strong></div>
+</form>
+<p class="guide">还没有车票？在 QQ 私聊月白发送 <b>/年度报告</b></p>
+</main>
+<div class="village" aria-hidden="true"></div><div class="track" aria-hidden="true"><div class="express"></div></div>
+<script src="station.js"></script></body></html>

@@ -84,6 +84,9 @@ func bootBeing(ctx context.Context, cfgPath string, logger *slog.Logger) (*core.
 	tools.RegisterBuiltin(being)
 
 	mcpMgr := mcp.NewManager(logger)
+	if queries, ok := napcat.AnnualQueries(os.Getenv); ok && cfg.NapCat.Enabled {
+		cfg.MCP = append(cfg.MCP, queries)
+	}
 	if len(cfg.MCP) > 0 {
 		mcpMgr.ConnectAll(ctx, cfg.MCP, being)
 	}

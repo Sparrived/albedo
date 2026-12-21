@@ -53,6 +53,9 @@ type Adapter struct {
 	allowedGroups  map[string]bool
 	allowedPrivate map[string]bool
 	knownBots      map[string]bool
+	annual         annualConfig
+	annualBusy     sync.Map
+	annualCount    atomic.Int32
 
 	connMu  sync.Mutex
 	conn    *websocket.Conn
@@ -97,6 +100,10 @@ func NewAdapter(cfg config.NapCatConfig, being *core.Being, logger *slog.Logger)
 			kb[b] = true
 		}
 	}
+	annual, reason := annualConfigFromEnv(os.Getenv)
+	if reason != "" {
+		logger.Warn("annual entry disabled", "reason", reason)
+	}
 	a := &Adapter{
 		cfg:            cfg,
 		being:          being,
@@ -105,6 +112,7 @@ func NewAdapter(cfg config.NapCatConfig, being *core.Being, logger *slog.Logger)
 		allowedGroups:  ag,
 		allowedPrivate: ap,
 		knownBots:      kb,
+		annual:         annual,
 		pending:        make(map[string]chan onebotResp),
 	}
 	a.selfID.Store(strings.TrimSpace(cfg.SelfID))
@@ -153,6 +161,11 @@ func (a *Adapter) connectAndServe(ctx context.Context) error {
 	a.conn = conn
 	a.connMu.Unlock()
 	a.logger.Info("napcat ws connected", "url", a.cfg.WSURL)
+	if a.annual.enabled {
+		notifyCtx, stop := context.WithCancel(ctx)
+		defer stop()
+		go a.pollAnnual(notifyCtx)
+	}
 
 	defer func() {
 		a.connMu.Lock()
@@ -286,6 +299,27 @@ func (a *Adapter) handleMessageEvent(ctx context.Context, raw []byte) {
 		return
 	}
 
+	// 年度报告入口：命中严格指令即接管，不进入 Being 事件流；长耗时放独立协程，不阻塞读循环。
+	if a.annualMuted(ev.MessageType, uid, ev.RawMessage) {
+		return
+	}
+	if a.annualIntercept(ev.MessageType, idString(ev.GroupID), uid, ev.RawMessage) {
+		if _, busy := a.annualBusy.LoadOrStore(uid, true); busy {
+			return
+		}
+		if a.annualCount.Add(1) > 16 {
+			a.annualCount.Add(-1)
+			a.annualBusy.Delete(uid)
+			return
+		}
+		go func() {
+			defer a.annualBusy.Delete(uid)
+			defer a.annualCount.Add(-1)
+			a.handleAnnualCommand(ctx, ev.MessageType == "group", idString(ev.GroupID), uid)
+		}()
+		return
+	}
+
 	var chID string
 	addressed := false
 	switch ev.MessageType {
@@ -317,6 +351,9 @@ func (a *Adapter) handleMessageEvent(ctx context.Context, raw []byte) {
 	}
 
 	content, media, segAddressed, mentionedOther, replyID := a.parseSegments(ctx, ev.Message, ev.RawMessage, self)
+	if a.annualMuted(ev.MessageType, uid, content) {
+		return
+	}
 	if segAddressed || a.mentionsSelfName(content) || a.matchesCommandPrefix(content) {
 		addressed = true
 	}
@@ -335,6 +372,9 @@ func (a *Adapter) handleMessageEvent(ctx context.Context, raw []byte) {
 		return
 	}
 
+	// A user can quote or paste the bot's private ticket into an ordinary conversation.
+	content = stripAnnualTicket(content)
+	replySummary = stripAnnualTicket(replySummary)
 	msgID := idString(ev.MessageID)
 	a.being.Submit(core.Event{
 		ID:               fmt.Sprintf("qq:%s:%s", chID, msgID),

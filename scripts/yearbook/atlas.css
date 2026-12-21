@@ -1,0 +1,52 @@
+/* 年度数据星图：手绘星图、按月星座与可下载的纪念卡。 */
+body section.has-atlas{width:min(calc(100% - var(--edge) - 4vw),1300px)}
+.atlas{display:grid;grid-template-columns:minmax(0,1fr) minmax(240px,300px);gap:clamp(20px,3vw,56px);align-items:center;width:100%;margin-top:.4em}
+.atlas-map svg{display:block;width:100%;height:auto;max-height:78svh;overflow:visible}
+.atlas svg text{text-shadow:none}
+.atlas-grid circle,.atlas-grid path,.atlas-core circle{fill:none;stroke:var(--gold);stroke-opacity:.5;stroke-width:1.1}
+.atlas-grid .atlas-guide{stroke:#a9c8ff;stroke-opacity:.32;stroke-dasharray:2 9;stroke-linecap:round}
+.atlas-core circle{fill:#0a1436e6}
+.atlas-haze circle{fill:#cfe0ff}
+.atlas-wedge{fill:var(--gold);fill-opacity:.08;stroke:var(--gold);stroke-opacity:.5;stroke-width:1;transition:opacity .4s;pointer-events:none}
+.atlas:not(.picked) .atlas-wedge{opacity:0}
+.atlas-sector{fill:transparent;cursor:pointer;transition:fill .25s}
+.atlas-sector:hover{fill:#ffe0a512}
+.atlas-ray{stroke:var(--gold);stroke-width:1;stroke-dasharray:3 5;stroke-opacity:.75;pointer-events:none;transition:opacity .2s}
+.atlas-reticle{fill:none;stroke:#fff6dc;stroke-width:1.4;pointer-events:none;transition:opacity .2s}
+.atlas-star-hit{fill:transparent;cursor:pointer}
+.atlas-fig{fill:none;stroke:var(--gold);stroke-width:1.5;stroke-linecap:round;stroke-dasharray:1 2;transition:opacity .5s;pointer-events:none}
+.atlas-fig:not(.show){opacity:0}
+.atlas-m{transition:opacity .5s}
+.atlas-m.dim{opacity:.14}
+.atlas-star{fill:var(--tint);pointer-events:none}
+.atlas-glow{fill:url(#atlas-halo);pointer-events:none}
+.atlas-star,.atlas-glow,.atlas-spike{transform-box:fill-box;transform-origin:center}
+.atlas-spike{fill:#fff6dc;pointer-events:none}
+.atlas-year{font:italic 64px var(--num);fill:var(--gold);text-anchor:middle}
+.atlas-cap{font:20px var(--serif);fill:#c9d8f5;letter-spacing:.1em;text-anchor:middle}
+.atlas-side{display:flex;flex-direction:column;align-items:flex-start;gap:16px}
+.atlas-read{margin:0;min-height:5.6em;font-size:15px;line-height:1.9;color:#dbe7ff}
+.atlas-read b{font-size:1.5em}
+.atlas-picks{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;width:100%}
+.atlas-picks button{padding:.3em 0;font-size:12px;border-color:#ffffff40;background:#0c1a3b66}
+.atlas-hint{margin:0;font-size:12px;color:#b8c9e8}
+.atlas-card{margin:0;display:flex;flex-direction:column;align-items:flex-start;gap:12px}
+.atlas-card canvas{width:min(100%,176px);height:auto;border-radius:8px;box-shadow:0 16px 44px #020617aa,0 0 0 1px #ffe0a540;transform:rotate(1.5deg)}
+.atlas-card figcaption{font-size:12px;color:#b8c9e8}
+.atlas-card button:disabled{opacity:.45;cursor:progress}
+@keyframes atlas-draw{from{stroke-dashoffset:1}}
+@keyframes atlas-rise{from{opacity:0;transform:scale(.2)}}
+@keyframes atlas-twinkle{from{opacity:.4;transform:scale(.8)}}
+@media(prefers-reduced-motion:no-preference){
+  .active .atlas-fig.show{animation:atlas-draw 1.8s cubic-bezier(.6,0,.2,1) both;animation-delay:calc(var(--m)*.07s + .5s)}
+  .active .atlas-star,.active .atlas-glow{animation:atlas-rise .8s cubic-bezier(.2,.8,.3,1.3) both;animation-delay:calc(var(--i)*1.6ms + .25s)}
+  .active .atlas-spike{animation:atlas-twinkle 2.6s ease-in-out infinite alternate;animation-delay:calc(var(--i)*-97ms)}
+}
+@media(prefers-reduced-motion:reduce){.atlas *{transition:none}}
+@media(max-aspect-ratio:1/1){
+  body section.has-atlas{width:86vw;padding-top:85px}
+  .atlas{grid-template-columns:minmax(0,1fr);gap:24px}
+  .atlas-map svg{max-height:none}
+  .atlas-picks{grid-template-columns:repeat(5,1fr)}
+  .atlas-card canvas{width:min(58%,220px)}
+}

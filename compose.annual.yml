@@ -1,0 +1,40 @@
+# Standalone project. Do not give the existing bot or public web process the source mounts.
+x-annual: &annual
+  image: albedo-annual:local
+  network_mode: host
+  read_only: true
+  tmpfs:
+    - /tmp:size=64m,mode=1777
+  restart: unless-stopped
+  env_file: ["${NIGHTLINE_PRIVATE_DIR:?set external private directory}/service.env"]
+  security_opt: [no-new-privileges:true]
+
+services:
+  migrate:
+    <<: *annual
+    build:
+      context: .
+      dockerfile: Dockerfile.annual
+    command: [migrate]
+    profiles: [setup]
+    restart: 'no'
+  web:
+    <<: *annual
+    command: [web]
+  bot:
+    <<: *annual
+    command: [bot]
+    env_file:
+      - ${NIGHTLINE_PRIVATE_DIR}/service.env
+      - ${NIGHTLINE_PRIVATE_DIR}/bot.env
+  worker:
+    <<: *annual
+    command: [worker]
+    environment:
+      ALBEDO_ANNUAL_ARCHIVE: /source/archive
+      ALBEDO_ANNUAL_SQLITE: /source/state.db
+      ALBEDO_ANNUAL_CONFIG: /source/llm.yaml
+      ALBEDO_ANNUAL_BRIDGE: /usr/local/bin/annual-llm
+      ALBEDO_ANNUAL_SOUL: /source/SOUL.md
+    volumes:
+      - ${NIGHTLINE_PRIVATE_DIR}/source:/source:ro

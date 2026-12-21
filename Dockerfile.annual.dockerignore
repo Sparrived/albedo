@@ -1,0 +1,11 @@
+**
+!go.mod
+!go.sum
+!internal/**
+!cmd/annual-llm/**
+!scripts/annual.py
+!scripts/nightline/**
+!scripts/yearbook/**
+!site/public/assets/yuebai/stickers/**
+**/__pycache__
+**/.env
