@@ -1,0 +1,42 @@
+[
+  {"id": "D1", "type": "direct", "q": "上次说的那家火锅店叫什么名字？", "query": "火锅店", "answer": "山城辣妹", "answer_keys": ["山城辣妹"], "evidence": ["d1-a"], "distractors": []},
+  {"id": "D2", "type": "direct", "q": "我的体检报告是哪天拿到的？", "query": "体检报告", "answer": "11 月 5 日拿到的，尿酸偏高", "answer_keys": ["今天拿到了", "尿酸偏高"], "evidence": ["d2-a"], "distractors": ["s3-a"]},
+  {"id": "D3", "type": "direct", "q": "报销单交给谁了？", "query": "报销单", "answer": "交给财务小陈了，下周三打款", "answer_keys": ["下周三打款"], "evidence": ["d3-a"], "distractors": []},
+  {"id": "D4", "type": "direct", "q": "骑行群上次约的骑行路线是哪条？", "query": "骑行路线", "answer": "环湖绿道，全程三十公里", "answer_keys": ["环湖绿道"], "evidence": ["d4-a"], "distractors": []},
+  {"id": "D5", "type": "direct", "q": "房东的房租收据发了吗？", "query": "收据", "answer": "发了，11 月 12 日老陈拍了照片", "answer_keys": ["收据我拍给你了"], "evidence": ["d5-a"], "distractors": []},
+  {"id": "D6", "type": "direct", "q": "我那台旧笔记本最后卖了多少钱？", "query": "旧笔记本", "answer": "一千二", "answer_keys": ["一千二"], "evidence": ["d6-a"], "distractors": ["a7-setup"]},
+  {"id": "D7", "type": "direct", "q": "年会定的酒店是哪家？", "query": "年会", "answer": "江湾大酒店，十二月十八号", "answer_keys": ["江湾大酒店"], "evidence": ["d7-a"], "distractors": []},
+  {"id": "D8", "type": "direct", "q": "我借给阿杰的那把电钻是什么牌子的？", "query": "电钻", "answer": "博世", "answer_keys": ["博世"], "evidence": ["d8-a"], "distractors": []},
+
+  {"id": "A1", "type": "alias", "q": "老周上次放我鸽子的事，后来他怎么说的？", "query": "老周", "answer": "他说上周临时出差了，11 月 12 日把刹车片调好了", "answer_keys": ["临时出差"], "evidence": ["a1-out"], "distractors": [], "control_delete": ["a1-out"], "control_forbidden": ["x031"]},
+  {"id": "A2", "type": "alias", "q": "雀雀的猫粮买的是什么牌子的？", "query": "雀雀", "answer": "渴望", "answer_keys": ["渴望"], "evidence": ["a2-out"], "distractors": ["a2-near"], "control_delete": ["a2-out"], "control_forbidden": ["a2-near"]},
+  {"id": "A3", "type": "alias", "q": "陈叔说押金什么时候退给我？", "query": "陈叔", "answer": "下周一（11 月 16 日）微信转账", "answer_keys": ["下周一退你"], "evidence": ["a3-out"], "distractors": [], "control_delete": ["a3-out"], "control_forbidden": []},
+  {"id": "A4", "type": "alias", "q": "楼上那位半夜吵的事，物业怎么处理的？", "query": "楼上", "answer": "物业上门劝过，对方答应晚上十点后不再跳", "answer_keys": ["上门劝过", "十点后不再跳"], "evidence": ["a4-out"], "distractors": ["a4-near"], "control_delete": ["a4-out"], "control_forbidden": ["a4-near"]},
+  {"id": "A5", "type": "alias", "q": "老赵说的那个新接口联调，后来约在哪天？", "query": "联调", "answer": "周四下午两点（11 月 19 日）", "answer_keys": ["周四下午两点"], "evidence": ["a5-out"], "distractors": [], "control_delete": ["a5-out"], "control_forbidden": []},
+  {"id": "A6", "type": "alias", "q": "小陈说的那个发票抬头，后来改了吗？", "query": "发票抬头", "answer": "改好了，11 月 13 日重新提交", "answer_keys": ["抬头改好了"], "evidence": ["a6-out"], "distractors": [], "control_delete": ["a6-out"], "control_forbidden": []},
+  {"id": "A7", "type": "alias", "q": "王姐那台冰箱最后谁买走了？", "query": "冰箱", "answer": "三楼的租客", "answer_keys": ["三楼的租客"], "evidence": ["a7-out"], "distractors": [], "control_delete": ["a7-out"], "control_forbidden": []},
+  {"id": "A8", "type": "alias", "q": "月宝上次给我推荐的那本书叫什么？", "query": "月宝", "answer": "《置身事内》", "answer_keys": ["置身事内"], "evidence": ["a8-out"], "distractors": []},
+
+  {"id": "T1", "type": "crosstime", "q": "上次害我白等一下午的事，后来办成没？", "query": "白等", "answer": "办成了，11 月 8 日宽带销掉了", "answer_keys": ["白等了一下午", "销掉了"], "evidence": ["t1-setup", "t1-out"], "distractors": ["s4-a"], "control_delete": ["t1-out"], "control_forbidden": ["s4-a"]},
+  {"id": "T2", "type": "crosstime", "q": "上次说的那场电影，后来去看了吗？", "query": "电影", "answer": "看了，IMAX 厅", "answer_keys": ["沙丘3", "音效很顶"], "evidence": ["t2-setup", "t2-out"], "distractors": ["t2-near"], "control_delete": ["t2-out"], "control_forbidden": ["t2-near"]},
+  {"id": "T3", "type": "crosstime", "q": "我那件冲锋衣补了没？", "query": "冲锋衣", "answer": "补好了，11 月 17 日裁缝把拉链换好了", "answer_keys": ["拉链坏了", "换好了"], "evidence": ["t3-setup", "t3-out"], "distractors": [], "control_delete": ["t3-out"], "control_forbidden": []},
+  {"id": "T4", "type": "crosstime", "q": "车险的事最后买了吗？", "query": "车险", "answer": "买了人保，比平安便宜三百", "answer_keys": ["平安报价", "买了人保"], "evidence": ["t4-setup", "t4-out"], "distractors": ["t4-near"], "control_delete": ["t4-out"], "control_forbidden": ["t4-near"]},
+  {"id": "T5", "type": "crosstime", "q": "牙疼那事，最后拔了吗？", "query": "牙疼", "answer": "拔了，智齿，脸肿了两天", "answer_keys": ["口腔科", "智齿拔了"], "evidence": ["t5-setup", "t5-out"], "distractors": ["t5-near"], "control_delete": ["t5-out"], "control_forbidden": ["t5-near"]},
+  {"id": "T6", "type": "crosstime", "q": "每天五公里那个计划，后来坚持下来了吗？", "query": "五公里", "answer": "没有，打卡群没人说话，我也停了", "answer_keys": ["打卡群", "没人说话"], "evidence": ["t6-setup", "t6-out"], "distractors": ["t6-near"], "control_delete": ["t6-out"], "control_forbidden": ["t6-near"]},
+  {"id": "T7", "type": "crosstime", "q": "给妈妈买按摩仪的事，最后买了吗？", "query": "按摩仪", "answer": "买了倍轻松，寄到老家了", "answer_keys": ["看中倍轻松", "买了倍轻松"], "evidence": ["t7-setup", "t7-out"], "distractors": [], "control_delete": ["t7-out"], "control_forbidden": []},
+  {"id": "T8", "type": "crosstime", "q": "失眠那阵，后来怎么好的？", "query": "失眠", "answer": "改成晚上散步，睡眠正常了", "answer_keys": ["失眠", "睡眠正常"], "evidence": ["t8-setup", "t8-out"], "distractors": [], "control_delete": ["t8-out"], "control_forbidden": []},
+
+  {"id": "S1", "type": "samename", "q": "骑行群的小王上次说他要换什么车？", "query": "小王", "answer": "砾石车（看了捷安特的）", "answer_keys": ["砾石车"], "evidence": ["x085"], "distractors": ["s2-a", "x088", "x073"]},
+  {"id": "S2", "type": "samename", "q": "公司那边的小王说要换什么？", "query": "小王", "answer": "显示器", "answer_keys": ["显示器"], "evidence": ["s2-a"], "distractors": ["s1-a", "x085", "x087"]},
+  {"id": "S3", "type": "samename", "q": "房东的体检结果怎么样？", "query": "体检", "answer": "血压偏高", "answer_keys": ["血压偏高"], "evidence": ["s3-a"], "distractors": ["d2-a"]},
+  {"id": "S4", "type": "samename", "q": "王姐店里的宽带退了吗？", "query": "宽带", "answer": "还没，营业厅说下周来拆", "answer_keys": ["下周来拆"], "evidence": ["s4-a"], "distractors": ["t1-out", "t1-setup"]},
+  {"id": "S5", "type": "samename", "q": "楼上那户的路由器修好了吗？", "query": "路由器", "answer": "修好了，302 换了新路由器", "answer_keys": ["302 换了新路由器"], "evidence": ["s5-a"], "distractors": ["x050", "x020"]},
+  {"id": "S6", "type": "samename", "q": "骑行群的小王最早报的是哪场比赛？", "query": "小王", "answer": "环太湖赛", "answer_keys": ["环太湖赛"], "evidence": ["s6-a"], "distractors": ["s1-a", "s2-a"]},
+
+  {"id": "N1", "type": "noanswer", "q": "我上次说的那家理发店叫什么？", "query": "理发店", "answer": "未知", "answer_keys": [], "evidence": [], "distractors": []},
+  {"id": "N2", "type": "noanswer", "q": "我的护照什么时候到期？", "query": "护照", "answer": "未知", "answer_keys": [], "evidence": [], "distractors": []},
+  {"id": "N3", "type": "noanswer", "q": "上次借给老赵的充电器还了吗？", "query": "充电器", "answer": "未知", "answer_keys": [], "evidence": [], "distractors": ["n3-near"]},
+  {"id": "N4", "type": "noanswer", "q": "帮我装宽带那个师傅姓什么？", "query": "师傅", "answer": "未知", "answer_keys": [], "evidence": [], "distractors": ["x004", "x060", "x074", "x076", "x095"]},
+  {"id": "N5", "type": "noanswer", "q": "骑行群上次聚餐花了多少钱？", "query": "聚餐", "answer": "未知", "answer_keys": [], "evidence": [], "distractors": ["x081"]},
+  {"id": "N6", "type": "noanswer", "q": "我那台 NAS 最后装了什么系统？", "query": "NAS", "answer": "未知", "answer_keys": [], "evidence": [], "distractors": []}
+]

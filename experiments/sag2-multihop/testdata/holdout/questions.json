@@ -1,0 +1,16 @@
+[
+  {"id": "H1", "type": "direct", "q": "上次说的那家打印店叫什么？", "query": "打印店", "answer": "文印之家", "answer_keys": ["文印之家"], "evidence": ["h1-a"], "distractors": []},
+  {"id": "H2", "type": "direct", "q": "周报截止到哪天交？", "query": "周报", "answer": "周五下班前", "answer_keys": ["周五下班前"], "evidence": ["h2-a"], "distractors": []},
+  {"id": "H3", "type": "direct", "q": "会议室订的是哪间？", "query": "会议室", "answer": "A301", "answer_keys": ["A301"], "evidence": ["h3-a"], "distractors": []},
+
+  {"id": "H4", "type": "alias", "q": "赵哥说的那个培训，后来报上名了吗？", "query": "赵哥", "answer": "报上名了", "answer_keys": ["报上名"], "evidence": ["h4-out"], "distractors": [], "control_delete": ["h4-out"], "control_forbidden": []},
+  {"id": "H5", "type": "alias", "q": "凯哥借我的那本书还了吗？", "query": "凯哥", "answer": "还了，阿凯 12 月 10 日看完了", "answer_keys": ["看完了"], "evidence": ["h5-out"], "distractors": [], "control_delete": ["h5-out"], "control_forbidden": []},
+  {"id": "H6", "type": "alias", "q": "陈姐说的报销材料要补什么？", "query": "陈姐", "answer": "差一份出差审批单", "answer_keys": ["出差审批单"], "evidence": ["h6-a"], "distractors": []},
+
+  {"id": "H7", "type": "crosstime", "q": "车胎扎了那个事，后来补好了吗？", "query": "扎了", "answer": "补好了，花了三十块", "answer_keys": ["被扎了", "补胎"], "evidence": ["h7-setup", "h7-out"], "distractors": [], "control_delete": ["h7-out"], "control_forbidden": []},
+  {"id": "H8", "type": "crosstime", "q": "胃疼那几天，后来怎么好的？", "query": "胃疼", "answer": "吃了三天药就好了", "answer_keys": ["胃疼", "吃了三天药"], "evidence": ["h8-setup", "h8-out"], "distractors": [], "control_delete": ["h8-out"], "control_forbidden": []},
+
+  {"id": "H9", "type": "samename", "q": "羽毛球群的小李上次说他买了什么？", "query": "小李", "answer": "弓箭11", "answer_keys": ["弓箭11"], "evidence": ["h9-a"], "distractors": ["h9-near"]},
+
+  {"id": "H10", "type": "noanswer", "q": "我的健身卡什么时候到期？", "query": "健身卡", "answer": "未知", "answer_keys": [], "evidence": [], "distractors": []}
+]
