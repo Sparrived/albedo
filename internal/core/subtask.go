@@ -21,6 +21,7 @@ type BackgroundTaskRequest struct {
 	TargetChannel   string
 	TriggerActor    string
 	TriggerActorID  string
+	TriggerActors   []string
 	TriggerIsMaster bool
 	DirectTrigger   bool
 	ToolGroups      []string // optional deferred MCP tool groups to pre-load on step 0
@@ -44,7 +45,10 @@ func (b *Being) RunBackgroundTask(req BackgroundTaskRequest) {
 	}
 	timeout := req.Timeout
 	if timeout <= 0 {
-		timeout = 6 * time.Minute
+		timeout = 10 * time.Minute
+	}
+	if timeout > 20*time.Minute {
+		timeout = 20 * time.Minute
 	}
 	targetCh := strings.TrimSpace(req.TargetChannel)
 	if targetCh == "" {
@@ -246,9 +250,9 @@ func (b *Being) RunBackgroundTask(req BackgroundTaskRequest) {
 		var audioPaths []string
 		for i, call := range res.ToolCalls {
 			result := results[i]
-			out := result.Output
-			if len(out) > 12000 {
-				out = out[:12000] + "\n...(工具输出已截断)"
+			out, truncated := TruncateUTF8Head(result.Output, 12000)
+			if truncated {
+				out += "\n...(工具输出已截断)"
 			}
 			messages = append(messages, llm.Message{
 				Role:       "tool",
@@ -291,8 +295,10 @@ func (b *Being) RunBackgroundTask(req BackgroundTaskRequest) {
 	} else if finalText == "" {
 		finalText = "后台任务已执行完毕，但未生成文字摘要。"
 	}
-	if len(finalText) > 8000 {
-		finalText = finalText[:8000] + "\n...(已截断)"
+	if truncated, ok := TruncateUTF8Head(finalText, 8000); ok {
+		finalText = truncated + "\n...(已截断)"
+	} else {
+		finalText = truncated
 	}
 
 	_ = b.Store.SaveJob(memory.BackgroundJob{
@@ -338,13 +344,19 @@ func (b *Being) RunBackgroundTask(req BackgroundTaskRequest) {
 		req.TriggerActor,
 	)
 	b.FinishBackgroundJob(req.TaskID)
+	var meta map[string]any
+	if len(req.TriggerActors) > 0 {
+		meta = map[string]any{"trigger_actors": append([]string(nil), req.TriggerActors...)}
+	}
 	b.Submit(Event{
-		ID:        "jobdone:" + req.TaskID,
-		Source:    "job",
-		Channel:   targetCh,
-		Actor:     Actor{ID: "system", Name: "spawn_task"},
-		Kind:      "job_done",
-		Content:   summary,
-		Timestamp: time.Now().UTC(),
+		ID:          "jobdone:" + req.TaskID,
+		Source:      "job",
+		Channel:     targetCh,
+		Actor:       Actor{ID: "system", Name: "spawn_task"},
+		Kind:        "job_done",
+		Content:     summary,
+		DirectReply: req.DirectTrigger,
+		Timestamp:   time.Now().UTC(),
+		Meta:        meta,
 	})
 }

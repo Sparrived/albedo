@@ -65,7 +65,7 @@ func (b *Being) tryAutoHandoff(ctx context.Context, ev Event, tc *TurnContext, m
 		goal = "继续完成当前 QQ 请求"
 	}
 	b.TrackBackgroundJob(ActiveBackgroundJob{ID: id, Kind: "spawn_task", Channel: tc.TriggerChannel, Summary: goal})
-	req := BackgroundTaskRequest{TaskID: id, Goal: truncate(goal, 300), TargetChannel: tc.TriggerChannel, TriggerActor: tc.TriggerActor, TriggerActorID: tc.TriggerActorID, TriggerIsMaster: tc.TriggerIsMaster, DirectTrigger: tc.DirectTrigger, ToolGroups: groups, Continuation: append([]llm.Message(nil), messages...)}
+	req := BackgroundTaskRequest{TaskID: id, Goal: truncate(goal, 300), TargetChannel: tc.TriggerChannel, TriggerActor: tc.TriggerActor, TriggerActorID: tc.TriggerActorID, TriggerActors: append([]string(nil), tc.TriggerActors...), TriggerIsMaster: tc.TriggerIsMaster, DirectTrigger: tc.DirectTrigger, ToolGroups: groups, Continuation: append([]llm.Message(nil), messages...)}
 	b.Logger.Info("foreground work moved to background", "task_id", id, "channel", tc.TriggerChannel)
 	go b.RunBackgroundTask(req)
 	b.handoffReceipt(ctx, tc, fmt.Sprintf("剩下的我转到后台接着做啦（%s），有结果会回到这里。", id))

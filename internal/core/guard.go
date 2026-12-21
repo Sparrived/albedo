@@ -114,7 +114,7 @@ func (g *Guard) partnerWindow() time.Duration {
 
 // NoteIncoming checks whether an addressed group message asks the agent to quiet down.
 func (g *Guard) NoteIncoming(ev Event) {
-	if !strings.Contains(ev.Channel, ":group:") || !ev.AddressedToSelf {
+	if ev.Kind != "message" || !strings.Contains(ev.Channel, ":group:") || !ev.AddressedToSelf {
 		return
 	}
 	lower := strings.ToLower(ev.Content)

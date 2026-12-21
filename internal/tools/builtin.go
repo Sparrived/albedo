@@ -292,8 +292,10 @@ func (t *bashTool) Execute(ctx context.Context, tc *core.TurnContext, raw json.R
 	defer cancel()
 
 	out, exitCode, err := runShellCommand(runCtx, tc.Being.Config.HomeDir, args.Command)
-	if len(out) > 12000 {
-		out = out[:12000] + "\n...(输出过长已截断)"
+	if truncated, ok := core.TruncateUTF8Head(out, 12000); ok {
+		out = truncated + "\n...(输出过长已截断)"
+	} else {
+		out = truncated
 	}
 	if err != nil {
 		return core.ToolResult{
@@ -359,6 +361,8 @@ func (t *backgroundExecTool) Execute(_ context.Context, tc *core.TurnContext, ra
 	being := tc.Being
 	homeDir := being.Config.HomeDir
 	cmdStr := args.Command
+	directTrigger := tc.DirectTrigger
+	triggerActors := append([]string(nil), tc.TriggerActors...)
 	being.TrackBackgroundJob(core.ActiveBackgroundJob{
 		ID:        jobID,
 		Kind:      "background_exec",
@@ -373,9 +377,7 @@ func (t *backgroundExecTool) Execute(_ context.Context, tc *core.TurnContext, ra
 		runCtx, cancel := context.WithTimeout(context.Background(), time.Duration(timeout)*time.Second)
 		defer cancel()
 		out, exitCode, err := runShellCommand(runCtx, homeDir, cmdStr)
-		if len(out) > 8000 {
-			out = out[len(out)-8000:]
-		}
+		out, _ = core.TruncateUTF8Tail(out, 8000)
 		status := "done"
 		if err != nil {
 			status = "failed"
@@ -391,14 +393,20 @@ func (t *backgroundExecTool) Execute(_ context.Context, tc *core.TurnContext, ra
 		})
 		summary := fmt.Sprintf("job_id=%s | status=%s | exit_code=%d\n命令：%s\n输出：\n%s", jobID, status, exitCode, cmdStr, out)
 		being.FinishBackgroundJob(jobID)
+		var meta map[string]any
+		if len(triggerActors) > 0 {
+			meta = map[string]any{"trigger_actors": triggerActors}
+		}
 		being.Submit(core.Event{
-			ID:        "jobdone:" + jobID,
-			Source:    "job",
-			Channel:   channelID,
-			Actor:     core.Actor{ID: "system", Name: "background_exec"},
-			Kind:      "job_done",
-			Content:   summary,
-			Timestamp: time.Now().UTC(),
+			ID:          "jobdone:" + jobID,
+			Source:      "job",
+			Channel:     channelID,
+			Actor:       core.Actor{ID: "system", Name: "background_exec"},
+			Kind:        "job_done",
+			Content:     summary,
+			DirectReply: directTrigger,
+			Timestamp:   time.Now().UTC(),
+			Meta:        meta,
 		})
 	}()
 
@@ -506,8 +514,9 @@ func (t *spawnTaskTool) Definition() llm.ToolDefinition {
 			Parameters: schema(map[string]any{
 				"goal":        map[string]any{"type": "string", "description": "明确的任务目标（要查什么、找什么、做到什么程度、结果存哪里）"},
 				"context":     map[string]any{"type": "string", "description": "可选：必要的对话背景、群友要求或本地参考文件路径"},
-				"tool_groups": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：需要预挂载给后台分身的扩展工具包（如 [\"browser\"]、[\"arxiv-research\"]、[\"phone\"]、[\"hermes\"]）"},
-				"max_steps":   map[string]any{"type": "integer", "description": "可选：后台分身最大工具步数（默认 18，最大 25）"},
+				"tool_groups":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：需要预挂载给后台分身的扩展工具包（如 [\"browser\"]、[\"arxiv-research\"]、[\"phone\"]、[\"hermes\"]）"},
+				"max_steps":       map[string]any{"type": "integer", "description": "可选：后台分身最大工具步数（默认 18，最大 25）"},
+				"timeout_seconds": map[string]any{"type": "integer", "description": "可选：后台任务超时秒数（默认 600，最大 1200，复杂动画/建模/长调研可适当调高）"},
 			}, "goal"),
 		},
 	}
@@ -515,10 +524,11 @@ func (t *spawnTaskTool) Definition() llm.ToolDefinition {
 
 func (t *spawnTaskTool) Execute(_ context.Context, tc *core.TurnContext, raw json.RawMessage) core.ToolResult {
 	var args struct {
-		Goal       string   `json:"goal"`
-		Context    string   `json:"context"`
-		ToolGroups []string `json:"tool_groups"`
-		MaxSteps   int      `json:"max_steps"`
+		Goal           string   `json:"goal"`
+		Context        string   `json:"context"`
+		ToolGroups     []string `json:"tool_groups"`
+		MaxSteps       int      `json:"max_steps"`
+		TimeoutSeconds int      `json:"timeout_seconds"`
 	}
 	if err := json.Unmarshal(raw, &args); err != nil || strings.TrimSpace(args.Goal) == "" {
 		return core.ToolResult{Output: "goal 不能为空", IsError: true}
@@ -531,6 +541,10 @@ func (t *spawnTaskTool) Execute(_ context.Context, tc *core.TurnContext, raw jso
 	if targetCh == "" {
 		targetCh = "internal"
 	}
+	var timeout time.Duration
+	if args.TimeoutSeconds > 0 {
+		timeout = time.Duration(args.TimeoutSeconds) * time.Second
+	}
 	req := core.BackgroundTaskRequest{
 		TaskID:          taskID,
 		Goal:            strings.TrimSpace(args.Goal),
@@ -538,10 +552,12 @@ func (t *spawnTaskTool) Execute(_ context.Context, tc *core.TurnContext, raw jso
 		TargetChannel:   targetCh,
 		TriggerActor:    tc.TriggerActor,
 		TriggerActorID:  tc.TriggerActorID,
+		TriggerActors:   append([]string(nil), tc.TriggerActors...),
 		TriggerIsMaster: tc.TriggerIsMaster,
 		DirectTrigger:   tc.DirectTrigger,
 		ToolGroups:      args.ToolGroups,
 		MaxSteps:        args.MaxSteps,
+		Timeout:         timeout,
 	}
 	tc.Being.TrackBackgroundJob(core.ActiveBackgroundJob{
 		ID:        taskID,

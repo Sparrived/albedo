@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math/rand"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Sparrived/albedo/internal/channel"
 	"github.com/Sparrived/albedo/internal/config"
@@ -483,6 +485,19 @@ func (b *Being) runWakeTicker(ctx context.Context) {
 			if ch == "" {
 				ch = "internal"
 			}
+			if _, direct, baseID, isJobRetry := parseJobDoneRetryID(w.ID); isJobRetry {
+				b.Submit(Event{
+					ID:          w.ID,
+					Source:      "job",
+					Channel:     ch,
+					Actor:       Actor{ID: "system", Name: inferJobRetryActorName(baseID)},
+					Kind:        "job_done",
+					Content:     w.Note,
+					DirectReply: direct,
+					Timestamp:   nowUTC,
+				})
+				continue
+			}
 			b.Submit(Event{
 				ID:        "wake:" + w.ID,
 				Source:    "wake",
@@ -665,7 +680,7 @@ func (b *Being) ProcessBatch(ctx context.Context, batch []Event) {
 		}
 	} else {
 		for _, ev := range batch {
-			if ev.AddressedToSelf || strings.Contains(ev.Channel, ":private:") || ev.Source == "cli" {
+			if ev.AddressedToSelf || ev.DirectReply || strings.Contains(ev.Channel, ":private:") || ev.Source == "cli" {
 				directTrigger = true
 				partnerTurn = true
 				break
@@ -684,9 +699,17 @@ func (b *Being) ProcessBatch(ctx context.Context, batch []Event) {
 		if !ev.Actor.IsMaster {
 			allMaster = false
 		}
-		if ev.Actor.ID != "" && !ev.Actor.IsBot && !seenActors[ev.Actor.ID] {
+		if ev.Actor.ID != "" && !ev.Actor.IsBot && ev.Actor.ID != "system" && ev.Actor.ID != "self" && !seenActors[ev.Actor.ID] {
 			seenActors[ev.Actor.ID] = true
 			humanActors = append(humanActors, ev.Actor.ID)
+		}
+		if ids, ok := ev.Meta["trigger_actors"].([]string); ok {
+			for _, id := range ids {
+				if id != "" && !seenActors[id] {
+					seenActors[id] = true
+					humanActors = append(humanActors, id)
+				}
+			}
 		}
 	}
 
@@ -781,6 +804,8 @@ func (b *Being) ProcessBatch(ctx context.Context, batch []Event) {
 			}
 			if primary.Kind == "wake_due" && tc.SentCount == 0 && !containsTool(calledTools, "schedule_wake") && !containsTool(calledTools, "ext:schedule_wake") {
 				b.maybeRetryFailedWake(primary, err)
+			} else if primary.Kind == "job_done" && tc.SentCount == 0 && !containsTool(calledTools, "schedule_wake") && !containsTool(calledTools, "ext:schedule_wake") {
+				b.maybeRetryFailedJobDone(ctx, primary, err)
 			}
 			return
 		}
@@ -833,9 +858,9 @@ func (b *Being) ProcessBatch(ctx context.Context, batch []Event) {
 			if result.IsError || !result.EndTurn {
 				allEndTurn = false
 			}
-			out := result.Output
-			if len(out) > 16000 {
-				out = out[:16000] + "\n...(工具输出已截断)"
+			out, truncated := TruncateUTF8Head(result.Output, 16000)
+			if truncated {
+				out += "\n...(工具输出已截断)"
 			}
 			messages = append(messages, llm.Message{
 				Role:       "tool",
@@ -1143,14 +1168,23 @@ func (b *Being) buildTurnMessages(
 	}
 	if wakes, err := b.Store.ListPendingWakes(); err == nil && len(wakes) > 0 {
 		var wb strings.Builder
-		wb.WriteString("[待唤醒备忘]\n")
-		for i, w := range wakes {
-			if i >= 6 {
+		shown := 0
+		for _, w := range wakes {
+			if strings.HasPrefix(w.ID, "jobretry:") {
+				continue
+			}
+			if shown == 0 {
+				wb.WriteString("[待唤醒备忘]\n")
+			}
+			if shown >= 6 {
 				break
 			}
 			wb.WriteString(fmt.Sprintf("- [%s] %s：%s\n", w.ID, w.DueAt.In(now.Location()).Format("01-02 15:04"), w.Note))
+			shown++
 		}
-		dynSections = append(dynSections, strings.TrimSpace(wb.String()))
+		if shown > 0 {
+			dynSections = append(dynSections, strings.TrimSpace(wb.String()))
+		}
 	}
 	if includeWorkContext {
 		if unread, err := b.Store.CountUnreadFeed(); err == nil && unread > 0 {
@@ -1408,7 +1442,120 @@ func (b *Being) pruneMediaCaches() {
 	}
 }
 
-const maxWakeRetries = 3
+const (
+	maxWakeRetries    = 3
+	maxJobDoneRetries = 3
+)
+
+func parseJobDoneRetryID(eventID string) (attempt int, direct bool, baseID string, isRetry bool) {
+	id := strings.TrimSpace(eventID)
+	if strings.HasPrefix(id, "jobretry:") {
+		rest := strings.TrimPrefix(id, "jobretry:")
+		parts := strings.SplitN(rest, ":", 3)
+		if len(parts) == 3 {
+			var n int
+			if _, err := fmt.Sscanf(parts[1], "%d", &n); err == nil && n > 0 && parts[2] != "" {
+				return n, parts[0] == "direct", parts[2], true
+			}
+		}
+	}
+	base := strings.TrimPrefix(id, "jobdone:")
+	if base == "" {
+		base = fmt.Sprintf("job-%d", time.Now().UnixNano())
+	}
+	return 0, false, base, false
+}
+
+func inferJobRetryActorName(baseID string) string {
+	switch {
+	case strings.HasPrefix(baseID, "imgjob-"):
+		return "generate_image"
+	case strings.HasPrefix(baseID, "job-"):
+		return "background_exec"
+	default:
+		return "spawn_task"
+	}
+}
+
+func isRetryableJobDoneError(ctx context.Context, err error) bool {
+	if err == nil || ctx.Err() != nil {
+		return false
+	}
+	var le *llm.Error
+	if errors.As(err, &le) {
+		return le.Retryable || le.StatusCode == 0 || le.StatusCode == 408 || le.StatusCode == 429 || le.StatusCode >= 500
+	}
+	return true
+}
+
+func jobDoneRetryDelay(attempt int, cause error) time.Duration {
+	var le *llm.Error
+	isRateLimit := errors.As(cause, &le) && (le.StatusCode == 429 || le.Code == "RATE_LIMITED")
+	if isRateLimit {
+		switch attempt {
+		case 1:
+			return 60 * time.Second
+		case 2:
+			return 180 * time.Second
+		default:
+			return 300 * time.Second
+		}
+	}
+	switch attempt {
+	case 1:
+		return 15 * time.Second
+	case 2:
+		return 60 * time.Second
+	default:
+		return 180 * time.Second
+	}
+}
+
+func (b *Being) maybeRetryFailedJobDone(ctx context.Context, ev Event, cause error) {
+	if b.Store == nil || !isRetryableJobDoneError(ctx, cause) {
+		return
+	}
+	attempt, prevDirect, baseID, isRetry := parseJobDoneRetryID(ev.ID)
+	direct := ev.DirectReply || (isRetry && prevDirect)
+	if attempt >= maxJobDoneRetries {
+		b.Logger.Warn("job_done retry limit reached, giving up", "id", ev.ID, "channel", ev.Channel, "attempts", attempt, "err", cause)
+		return
+	}
+	nextAttempt := attempt + 1
+	delay := jobDoneRetryDelay(nextAttempt, cause)
+	now := time.Now().UTC()
+	dueAt := now.Add(delay)
+	mode := "bg"
+	if direct {
+		mode = "direct"
+	}
+	retryID := fmt.Sprintf("jobretry:%s:%d:%s", mode, nextAttempt, baseID)
+	ch := ev.Channel
+	if ch == "" {
+		ch = "internal"
+	}
+	if err := b.Store.ScheduleWake(memory.Wake{
+		ID:        retryID,
+		DueAt:     dueAt,
+		Channel:   ch,
+		Note:      ev.Content,
+		CreatedAt: now,
+	}); err != nil {
+		b.Logger.Warn("failed to schedule job_done retry", "id", retryID, "err", err)
+		return
+	}
+	b.NotifyWake()
+	b.Logger.Warn(
+		"job_done delivery failed, scheduled bounded retry",
+		"retry_id", retryID,
+		"channel", ch,
+		"direct", direct,
+		"attempt", nextAttempt,
+		"max_retries", maxJobDoneRetries,
+		"due_at", dueAt.Format(time.RFC3339),
+		"err", cause,
+	)
+}
 
 func parseWakeRetryID(eventID string) (attempt int, baseID string) {
 	id := strings.TrimPrefix(strings.TrimSpace(eventID), "wake:")
@@ -1481,6 +1628,38 @@ func containsTool(tools []string, name string) bool {
 		}
 	}
 	return false
+}
+
+// TruncateUTF8Head truncates s to at most maxBytes on a valid UTF-8 rune boundary,
+// sanitizing any invalid UTF-8 sequences so persisted tool/job outputs never corrupt SQLite/JSON.
+func TruncateUTF8Head(s string, maxBytes int) (string, bool) {
+	if !utf8.ValidString(s) {
+		s = strings.ToValidUTF8(s, "")
+	}
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s, false
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut], true
+}
+
+// TruncateUTF8Tail keeps at most the last maxBytes of s starting on a valid UTF-8 rune boundary,
+// sanitizing any invalid UTF-8 sequences.
+func TruncateUTF8Tail(s string, maxBytes int) (string, bool) {
+	if !utf8.ValidString(s) {
+		s = strings.ToValidUTF8(s, "")
+	}
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s, false
+	}
+	start := len(s) - maxBytes
+	for start < len(s) && !utf8.RuneStart(s[start]) {
+		start++
+	}
+	return s[start:], true
 }
 
 func truncate(s string, maxRunes int) string {

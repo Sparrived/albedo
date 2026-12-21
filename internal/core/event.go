@@ -33,6 +33,7 @@ type Event struct {
 	ReplyImages      []string // transient cached paths of quoted images (never persisted)
 	AddressedToSelf  bool // true when explicitly @mentioned, private chat, or poked
 	AddressedToOther bool // true when explicitly @mentioning someone else (and not self)
+	DirectReply      bool // true when a background job_done or delivery retry is authorized to reply directly to Channel
 	Timestamp        time.Time
 	Meta             map[string]any
 }

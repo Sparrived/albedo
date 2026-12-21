@@ -395,7 +395,7 @@ func (t *generateImageTool) Execute(ctx context.Context, tc *core.TurnContext, r
 		if targetCh == "" {
 			targetCh = "internal"
 		}
-		directTrigger := tc.DirectTrigger
+		directTrigger := tc.DirectTrigger && targetCh == tc.TriggerChannel
 		triggerActor := tc.TriggerActor
 		botOnlyTurn := tc.BotOnlyTurn
 		addressedTurn := tc.AddressedTurn
@@ -425,16 +425,22 @@ func (t *generateImageTool) Execute(ctx context.Context, tc *core.TurnContext, r
 			runCtx, cancel := context.WithTimeout(context.Background(), asyncTimeout)
 			defer cancel()
 			outPath, note, err := runGenerateAndSave(runCtx, being, task, promptText, sizeStr, qualityStr, refs, matchedChars)
+			var meta map[string]any
+			if len(triggerActors) > 0 {
+				meta = map[string]any{"trigger_actors": triggerActors}
+			}
 			if err != nil {
 				being.FinishBackgroundJob(jobID)
 				being.Submit(core.Event{
-					ID:        "jobdone:" + jobID,
-					Source:    "job",
-					Channel:   targetCh,
-					Actor:     core.Actor{ID: "system", Name: "generate_image"},
-					Kind:      "job_done",
-					Content:   fmt.Sprintf("后台生图失败：%v\n原提示词：%s\n请顺口告诉 %s 这次画图失败了或换个思路重试。", err, promptText, triggerActor),
-					Timestamp: time.Now().UTC(),
+					ID:          "jobdone:" + jobID,
+					Source:      "job",
+					Channel:     targetCh,
+					Actor:       core.Actor{ID: "system", Name: "generate_image"},
+					Kind:        "job_done",
+					Content:     fmt.Sprintf("后台生图失败：%v\n原提示词：%s\n请顺口告诉 %s 这次画图失败了或换个思路重试。", err, promptText, triggerActor),
+					DirectReply: directTrigger,
+					Timestamp:   time.Now().UTC(),
+					Meta:        meta,
 				})
 				return
 			}
@@ -446,13 +452,15 @@ func (t *generateImageTool) Execute(ctx context.Context, tc *core.TurnContext, r
 			}
 			being.FinishBackgroundJob(jobID)
 			being.Submit(core.Event{
-				ID:        "jobdone:" + jobID,
-				Source:    "job",
-				Channel:   targetCh,
-				Actor:     core.Actor{ID: "system", Name: "generate_image"},
-				Kind:      "job_done",
-				Content:   fmt.Sprintf("后台画好图啦！%s\n请用 send_message(channel=%q, images=[%q], text=...) 发到频道里给 %s 看！", note, targetCh, outPath, triggerActor),
-				Timestamp: time.Now().UTC(),
+				ID:          "jobdone:" + jobID,
+				Source:      "job",
+				Channel:     targetCh,
+				Actor:       core.Actor{ID: "system", Name: "generate_image"},
+				Kind:        "job_done",
+				Content:     fmt.Sprintf("后台画好图啦！%s\n请用 send_message(channel=%q, images=[%q], text=...) 发到频道里给 %s 看！", note, targetCh, outPath, triggerActor),
+				DirectReply: directTrigger,
+				Timestamp:   time.Now().UTC(),
+				Meta:        meta,
 			})
 		}()
 
