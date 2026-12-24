@@ -765,7 +765,7 @@ func (s *pgStore) LatestChannelUserMessageTime(channel string) (time.Time, int64
 }
 
 func (s *pgStore) EventWindowAroundSeq(centerSeq int64, radius int) ([]HistoryEntry, error) {
-	if centerSeq <= 0 {
+	if centerSeq == 0 {
 		return nil, nil
 	}
 	if radius <= 0 {

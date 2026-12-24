@@ -614,7 +614,7 @@ func (s *sqliteStore) LatestChannelUserMessageTime(channel string) (time.Time, i
 }
 
 func (s *sqliteStore) EventWindowAroundSeq(centerSeq int64, radius int) ([]HistoryEntry, error) {
-	if centerSeq <= 0 {
+	if centerSeq == 0 {
 		return nil, nil
 	}
 	if radius <= 0 {
