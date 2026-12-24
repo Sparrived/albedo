@@ -76,10 +76,10 @@ func TestAnnualIntercept(t *testing.T) {
 		{"group", "123", "456", " /年度报告 ", true},
 		{"group", "123", "456", "年度报告", false},
 		{"group", "456", "456", "/年度报告", false},
-		{"group", "123", "999", "/年度报告", false},
+		{"group", "123", "999", "/年度报告", true},
 		{"private", "", "456", "/年度报告", true},
 		{"private", "", "456", "在吗", false},
-		{"private", "", "999", "/年度报告", false},
+		{"private", "", "999", "/年度报告", true},
 	}
 	for _, tc := range cases {
 		got := a.annualIntercept(tc.msgType, tc.group, tc.user, tc.text)

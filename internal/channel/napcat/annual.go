@@ -131,7 +131,7 @@ func (a *Adapter) annualMuted(messageType, userID, raw string) bool {
 	case "/预约夜行线", "/月白夜行线", "/我的车票":
 		return true
 	case "/年度报告":
-		return strings.TrimSpace(raw) != "/年度报告" || a.knownBots[userID] ||
+		return strings.TrimSpace(raw) != "/年度报告" ||
 			(!a.annual.public && (messageType != "private" || userID != strings.TrimSpace(a.cfg.MasterID)))
 	}
 	return false
