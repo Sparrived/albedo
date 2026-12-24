@@ -8,11 +8,28 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/Sparrived/albedo/internal/config"
 	"github.com/Sparrived/albedo/internal/llm"
 )
+
+func extractJSON(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if strings.HasPrefix(s, "```") {
+		if nl := strings.IndexByte(s, '\n'); nl >= 0 {
+			s = strings.TrimSpace(s[nl+1:])
+		}
+		if end := strings.LastIndex(s, "```"); end >= 0 {
+			s = strings.TrimSpace(s[:end])
+		}
+	}
+	if len(s) == 0 || len(s) > 65536 || !json.Valid([]byte(s)) {
+		return "", false
+	}
+	return s, true
+}
 
 func main() {
 	path := flag.String("config", "", "Albedo configuration")
@@ -31,18 +48,40 @@ func main() {
 		os.Exit(2)
 	}
 	c := cfg.LLM
-	client := llm.NewClient(c.BaseURL, c.APIKey, c.Workspace, time.Duration(c.ChunkTimeoutSeconds*float64(time.Second)), 0, 0)
+	client := llm.NewClient(c.BaseURL, c.APIKey, c.Workspace, time.Duration(c.ChunkTimeoutSeconds*float64(time.Second)), 0, 2)
 	client.HTTPClient.Transport.(*http.Transport).Proxy = nil
 	client.HTTPClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrNotSupported }
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
-	defer cancel()
-	result, err := client.Chat(ctx, llm.ChatRequest{
-		Model: c.ChatTask, SystemPrompt: in.Prompt,
-		Messages: []llm.Message{{Role: "user", Content: string(in.Data)}},
-	})
-	// Never print provider errors, reasoning, tool calls or configuration.
-	if err != nil || len(result.ToolCalls) > 0 || len(result.Content) > 65536 || !json.Valid([]byte(result.Content)) {
-		os.Exit(1)
+	exitCode := 10
+	for attempt := 0; attempt < 2; attempt++ {
+		if attempt > 0 {
+			time.Sleep(time.Second)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 140*time.Second)
+		result, err := client.Chat(ctx, llm.ChatRequest{
+			Model: c.ChatTask, SystemPrompt: in.Prompt,
+			Messages: []llm.Message{{Role: "user", Content: string(in.Data)}},
+		})
+		cancel()
+		// Never print provider errors, reasoning, tool calls or configuration.
+		if err != nil {
+			exitCode = 10
+			continue
+		}
+		if len(result.ToolCalls) > 0 {
+			exitCode = 11
+			continue
+		}
+		if len(result.Content) > 65536 {
+			exitCode = 12
+			continue
+		}
+		cleaned, ok := extractJSON(result.Content)
+		if !ok {
+			exitCode = 13
+			continue
+		}
+		io.WriteString(os.Stdout, cleaned)
+		return
 	}
-	io.WriteString(os.Stdout, result.Content)
+	os.Exit(exitCode)
 }

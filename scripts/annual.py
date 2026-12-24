@@ -495,12 +495,15 @@ def reviewed(call, book, index, voice=None):
             selected[key] = dict(time=m.at.isoformat(), text=m.text)
     material = dict(evidence=selected, facts=book['facts'])
     plan = write(PROMPT, dict(threads=threads, **material))
-    broadcast = plan.pop('broadcast', {}) if voice and isinstance(plan, dict) else {}
-    if not isinstance(broadcast, dict) or broadcast.keys()-{'total','night'}:
-        raise ValueError('无效广播字段')
-    for value in broadcast.values():
-        if not isinstance(value,str) or not re.fullmatch(r'[^<>\d\x00-\x1f\ud800-\udfff]{1,30}',value):
-            raise ValueError('无效广播内容')
+    raw_bc = plan.pop('broadcast', {}) if voice and isinstance(plan, dict) else {}
+    broadcast = {}
+    if isinstance(raw_bc, dict):
+        for k in ('total', 'night'):
+            v = raw_bc.get(k)
+            if isinstance(v, str):
+                v = v.strip()
+                if re.fullmatch(r'[^<>\d\x00-\x1f\ud800-\udfff]{1,30}', v):
+                    broadcast[k] = v
     if not isinstance(plan, dict) or plan.keys() != {'title','chapters'} or not isinstance(plan['chapters'], list):
         raise ValueError('无效章节')
     if [c['ids'] for c in plan['chapters']] != [t['ids'] for t in threads]:
@@ -536,7 +539,7 @@ def reviewed(call, book, index, voice=None):
 def albedo_call(binary, config, prompt, data):
     request = json.dumps(dict(prompt=prompt, data=data), ensure_ascii=False).encode()
     result = subprocess.run([str(binary.resolve()), '-config', str(config)], input=request,
-                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=100, check=True)
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=160, check=True)
     return json.loads(result.stdout)
 
 
@@ -582,7 +585,10 @@ def verify(plan, index):
         if not isinstance(ch, dict) or ch.keys() - {'after'} != {'heading','body','ids'}:
             raise ValueError('章节字段不符')
         if 'after' in ch:
-            prose(ch['after'])
+            if ch['after'] is None or (isinstance(ch['after'], str) and not ch['after'].strip()):
+                ch.pop('after', None)
+            else:
+                prose(ch['after'])
         ids = ch['ids']
         for key in checked_ids(ids, index, used):
             used.add(key)
@@ -733,7 +739,15 @@ def render(rows, audit, year, until, *, planner=None, model_call=None, bookmarks
         except Exception as exc:
             if online:
                 # The cause may quote private candidates; keep it out of the message and the traceback.
-                raise ValueError(f'在线年报未通过核对：{type(exc).__name__}') from None
+                known = {'无故事线', '无效线索', '无效章节', '证据已改变', '审稿未通过', '稿件复制了口吻参考',
+                         '策划字段不符', '缺少章节或信件', '章节字段不符', '旁白格式异常', '缺少证据', '未知或重复证据'}
+                if isinstance(exc, subprocess.CalledProcessError):
+                    reason = f'CalledProcessError({exc.returncode})'
+                elif isinstance(exc, ValueError) and str(exc) in known:
+                    reason = str(exc)
+                else:
+                    reason = type(exc).__name__
+                raise ValueError(f'在线年报未通过核对：{reason}') from None
             if not isinstance(exc, (ValueError, TypeError, KeyError, IndexError, OSError, RecursionError,
                                     subprocess.SubprocessError, http.client.HTTPException)):
                 raise

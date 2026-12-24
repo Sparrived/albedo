@@ -333,7 +333,8 @@ def process_one(cfg, archive, db, bridge=None, config=None):
         rows, audit = annual.collect(archive, db, store.group, job['user_id'], store.year, store.cutoff)
         html = generate(cfg, job['user_id'], rows, audit, model if job['edition']=='ai' else None)
     except Exception as exc:
-        log.warning('生成未通过（%.1fs）：%s', time.monotonic() - t0, type(exc).__name__)
+        reason = str(exc) if isinstance(exc, ValueError) and str(exc).startswith('在线年报未通过核对：') else type(exc).__name__
+        log.warning('生成未通过（%.1fs）：%s', time.monotonic() - t0, reason)
         html = None
     else:
         log.info('生成完成（%.1fs，%d 条消息）', time.monotonic() - t0, len(rows))
