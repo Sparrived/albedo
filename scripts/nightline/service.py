@@ -327,11 +327,20 @@ def process_one(cfg, archive, db, bridge=None, config=None):
         return annual.albedo_call(bridge, config, prompt, data)
 
     t0 = time.monotonic()
+    retryable = {'审稿未通过', '修订稿证据已改变', '证据已改变', '无效章节', '无故事线', '无效线索', '缺少证据'}
     try:
         if job['attempts'] > 3:
             raise RuntimeError('任务租约多次超期')
         rows, audit = annual.collect(archive, db, store.group, job['user_id'], store.year, store.cutoff)
-        html = generate(cfg, job['user_id'], rows, audit, model if job['edition']=='ai' else None)
+        ai_model = model if job['edition']=='ai' else None
+        try:
+            html = generate(cfg, job['user_id'], rows, audit, ai_model)
+        except ValueError as exc:
+            tag = str(exc).removeprefix('在线年报未通过核对：')
+            if not (ai_model and tag in retryable and store.active(job)):
+                raise
+            log.info('首轮未通过（%s），自动重抽一次（已用 %.1fs）', tag, time.monotonic() - t0)
+            html = generate(cfg, job['user_id'], rows, audit, ai_model)
     except Exception as exc:
         reason = str(exc) if isinstance(exc, ValueError) and str(exc).startswith('在线年报未通过核对：') else type(exc).__name__
         log.warning('生成未通过（%.1fs）：%s', time.monotonic() - t0, reason)
