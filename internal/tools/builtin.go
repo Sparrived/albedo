@@ -209,6 +209,8 @@ func (t *sendMessageTool) Execute(ctx context.Context, tc *core.TurnContext, raw
 			tc.TriggerActors,
 			now,
 		)
+	} else if strings.Contains(target, ":private:") && tc.BotOnlyTurn && target == tc.TriggerChannel {
+		tc.Being.Guard.MarkSpoke(target, true, true, true, nil, now)
 	}
 
 	// Record outgoing message in history (preserving image/file paths in MediaJSON so follow-up edits find them immediately).
@@ -233,7 +235,7 @@ func (t *sendMessageTool) Execute(ctx context.Context, tc *core.TurnContext, raw
 	if args.PokeUser != "" {
 		summary += fmt.Sprintf(" [戳了 %s]", args.PokeUser)
 	}
-	_ = tc.Being.Store.AppendEvent(memory.HistoryEntry{
+	if err := tc.Being.Store.AppendEvent(memory.HistoryEntry{
 		ID:        fmt.Sprintf("out-%d", time.Now().UnixNano()),
 		Source:    ch.Name(),
 		Channel:   target,
@@ -244,7 +246,9 @@ func (t *sendMessageTool) Execute(ctx context.Context, tc *core.TurnContext, raw
 		Content:   strings.TrimSpace(summary),
 		MediaJSON: memory.EncodeMedia(sentMedia),
 		Timestamp: now,
-	})
+	}); err != nil {
+		tc.Being.Logger.Warn("persist outgoing event failed", "channel", target, "err", err)
+	}
 
 	endTurn := !args.ContinueTurn
 	if msgID != "" {

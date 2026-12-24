@@ -145,7 +145,7 @@ func (b *Being) persistEvents(batch []Event) {
 		if ev.Kind == "message" || ev.Kind == "poke" {
 			role = "user"
 		}
-		_ = b.Store.AppendEvent(memory.HistoryEntry{
+		if err := b.Store.AppendEvent(memory.HistoryEntry{
 			ID:        ev.ID,
 			Source:    ev.Source,
 			Channel:   ev.Channel,
@@ -156,7 +156,9 @@ func (b *Being) persistEvents(batch []Event) {
 			Content:   ev.Content,
 			MediaJSON: memory.EncodeMedia(ev.Media),
 			Timestamp: ev.Timestamp,
-		})
+		}); err != nil {
+			b.Logger.Warn("persist incoming event failed", "id", ev.ID, "channel", ev.Channel, "err", err)
+		}
 		if role == "user" && ev.Kind == "message" && ev.Channel != "" && ev.Channel != "internal" {
 			observed[ev.Channel] = true
 		}

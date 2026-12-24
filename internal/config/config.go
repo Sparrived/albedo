@@ -26,6 +26,23 @@ type Config struct {
 	MCP      []MCPServer    `yaml:"mcp"`
 	Sensors  SensorsConfig  `yaml:"sensors"`
 	Meme     MemeConfig     `yaml:"meme"`
+	Storage  StorageConfig  `yaml:"storage"`
+}
+
+// StorageConfig controls passive memory & runtime state persistence (events, wakes, jobs, feeds, kv, meme, sticker captions).
+// Active/curated Markdown memories (SOUL.md, MEMORY.md, memory/*, skills/*) always remain local files.
+type StorageConfig struct {
+	Backend     string                `yaml:"backend"`      // "sqlite" (default) | "dual" | "postgres"
+	ReadBackend string                `yaml:"read_backend"` // in "dual" mode: "sqlite" (default) | "postgres"
+	Postgres    PostgresStorageConfig `yaml:"postgres"`
+}
+
+// PostgresStorageConfig configures the PostgreSQL connection pool.
+type PostgresStorageConfig struct {
+	DSN               string `yaml:"dsn"`
+	MaxConns          int32  `yaml:"max_conns"`
+	ConnectTimeoutSec int    `yaml:"connect_timeout_seconds"`
+	QueryTimeoutSec   int    `yaml:"query_timeout_seconds"`
 }
 
 // LLMConfig holds AMKR connection settings.
@@ -254,6 +271,14 @@ func Default() *Config {
 			JargonMaxInject:      6,
 			MaxInjectChars:       450,
 		},
+		Storage: StorageConfig{
+			Backend: "sqlite",
+			Postgres: PostgresStorageConfig{
+				MaxConns:          6,
+				ConnectTimeoutSec: 5,
+				QueryTimeoutSec:   5,
+			},
+		},
 	}
 }
 
@@ -309,6 +334,46 @@ func (c *Config) Validate() error {
 	}
 	if c.Meme.MaxInjectChars <= 0 {
 		c.Meme.MaxInjectChars = 450
+	}
+	c.Storage.Backend = strings.ToLower(strings.TrimSpace(c.Storage.Backend))
+	if c.Storage.Backend == "" {
+		c.Storage.Backend = "sqlite"
+	}
+	switch c.Storage.Backend {
+	case "sqlite", "dual", "postgres":
+	default:
+		return fmt.Errorf("config: invalid storage.backend %q (must be sqlite, dual, or postgres)", c.Storage.Backend)
+	}
+	c.Storage.ReadBackend = strings.ToLower(strings.TrimSpace(c.Storage.ReadBackend))
+	if c.Storage.ReadBackend == "" {
+		if c.Storage.Backend == "postgres" {
+			c.Storage.ReadBackend = "postgres"
+		} else {
+			c.Storage.ReadBackend = "sqlite"
+		}
+	}
+	switch c.Storage.ReadBackend {
+	case "sqlite", "postgres":
+	default:
+		return fmt.Errorf("config: invalid storage.read_backend %q (must be sqlite or postgres)", c.Storage.ReadBackend)
+	}
+	if c.Storage.Backend == "sqlite" && c.Storage.ReadBackend != "sqlite" {
+		return fmt.Errorf("config: storage.read_backend=%q requires storage.backend dual or postgres", c.Storage.ReadBackend)
+	}
+	if c.Storage.Backend == "postgres" && c.Storage.ReadBackend != "postgres" {
+		return fmt.Errorf("config: storage.read_backend=%q is incompatible with storage.backend=postgres", c.Storage.ReadBackend)
+	}
+	if (c.Storage.Backend == "dual" || c.Storage.Backend == "postgres") && strings.TrimSpace(c.Storage.Postgres.DSN) == "" {
+		return fmt.Errorf("config: storage.postgres.dsn is required when storage.backend is %q", c.Storage.Backend)
+	}
+	if c.Storage.Postgres.MaxConns <= 0 {
+		c.Storage.Postgres.MaxConns = 6
+	}
+	if c.Storage.Postgres.ConnectTimeoutSec <= 0 {
+		c.Storage.Postgres.ConnectTimeoutSec = 5
+	}
+	if c.Storage.Postgres.QueryTimeoutSec <= 0 {
+		c.Storage.Postgres.QueryTimeoutSec = 5
 	}
 	return nil
 }

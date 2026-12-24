@@ -116,7 +116,7 @@ func NewBeing(
 		logger = slog.Default()
 	}
 	var memeEngine *meme.Engine
-	if store != nil && store.DB() != nil {
+	if store != nil && (store.DB() != nil || store.PGPool() != nil) {
 		var merr error
 		memeEngine, merr = meme.NewEngine(cfg, provider, store, logger)
 		if merr != nil {
@@ -128,7 +128,7 @@ func NewBeing(
 		LLM:       provider,
 		Workspace: ws,
 		Store:     store,
-		Stickers:  memory.NewStickerCaptionCache(cfg.DataDir),
+		Stickers:  memory.NewStickerCaptionCacheWithStore(cfg.DataDir, store),
 		Meme:      memeEngine,
 		Guard: NewGuard(GuardOptions{
 			ActiveWindow:          time.Duration(cfg.Loop.ActiveWindowSeconds) * time.Second,

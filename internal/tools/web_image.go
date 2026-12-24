@@ -562,7 +562,7 @@ func deliverGeneratedImage(
 		being.Guard.MarkSpoke(target, botOnlyTurn, addressedTurn, partnerTurn, triggerActors, now)
 	}
 	summary := strings.TrimSpace(caption) + " [发了 1 张图]"
-	_ = being.Store.AppendEvent(memory.HistoryEntry{
+	if err := being.Store.AppendEvent(memory.HistoryEntry{
 		ID:        fmt.Sprintf("out-%d", time.Now().UnixNano()),
 		Source:    ch.Name(),
 		Channel:   target,
@@ -573,7 +573,9 @@ func deliverGeneratedImage(
 		Content:   strings.TrimSpace(summary),
 		MediaJSON: memory.EncodeMedia([]core.MediaAttachment{{Kind: "image", Path: outPath}}),
 		Timestamp: now,
-	})
+	}); err != nil {
+		being.Logger.Warn("persist generated image event failed", "channel", target, "err", err)
+	}
 	return nil
 }
 

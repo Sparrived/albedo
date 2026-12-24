@@ -34,18 +34,18 @@ type Engine struct {
 	wg  sync.WaitGroup
 }
 
-// NewEngine initializes the jargon Engine sharing hist's SQLite state.db.
+// NewEngine initializes the jargon Engine sharing hist's configured storage backend(s).
 func NewEngine(cfg *config.Config, provider llm.Provider, hist *memory.Store, logger *slog.Logger) (*Engine, error) {
 	if cfg == nil {
 		cfg = config.Default()
 	}
-	if hist == nil || hist.DB() == nil {
+	if hist == nil || (hist.DB() == nil && hist.PGPool() == nil) {
 		return nil, fmt.Errorf("meme engine requires initialized memory store")
 	}
 	if logger == nil {
 		logger = slog.Default()
 	}
-	st, err := NewStore(hist.DB())
+	st, err := NewStoreFromMemory(hist, logger)
 	if err != nil {
 		return nil, err
 	}

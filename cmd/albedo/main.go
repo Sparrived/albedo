@@ -46,6 +46,18 @@ func printUsage() {
 	fmt.Fprintf(os.Stderr, "Albedo — minimal event-driven autonomous companion runtime\n\nUsage:\n  albedo run  -config data/yuebai/config.yaml   Start the being with configured channels, MCP, and sensors\n  albedo chat -config data/yuebai/config.yaml   Interactive local terminal chat (for testing without QQ)\n  albedo meme <subcommand> [flags]              Inspect/teach/disable learned jargons\n")
 }
 
+func openMemoryStore(cfg *config.Config, logger *slog.Logger) (*memory.Store, error) {
+	return memory.OpenStoreWithOptions(cfg.DataDir, memory.StoreOptions{
+		Backend:           cfg.Storage.Backend,
+		ReadBackend:       cfg.Storage.ReadBackend,
+		PostgresDSN:       cfg.Storage.Postgres.DSN,
+		MaxConns:          cfg.Storage.Postgres.MaxConns,
+		ConnectTimeoutSec: cfg.Storage.Postgres.ConnectTimeoutSec,
+		QueryTimeoutSec:   cfg.Storage.Postgres.QueryTimeoutSec,
+		Logger:            logger,
+	})
+}
+
 func bootBeing(ctx context.Context, cfgPath string, logger *slog.Logger) (*core.Being, *mcp.Manager, func(), error) {
 	cfg, err := config.Load(cfgPath)
 	if err != nil {
@@ -55,10 +67,11 @@ func bootBeing(ctx context.Context, cfgPath string, logger *slog.Logger) (*core.
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	store, err := memory.OpenStore(cfg.DataDir)
+	store, err := openMemoryStore(cfg, logger)
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	logger.Info("memory store initialized", "backend", store.Backend(), "read_backend", store.ReadBackend())
 	client := llm.NewClient(
 		cfg.LLM.BaseURL,
 		cfg.LLM.APIKey,
@@ -216,7 +229,7 @@ func memeCmd(args []string) {
 		fmt.Fprintf(os.Stderr, "load config failed: %v\n", err)
 		os.Exit(1)
 	}
-	store, err := memory.OpenStore(cfg.DataDir)
+	store, err := openMemoryStore(cfg, nil)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "open store failed: %v\n", err)
 		os.Exit(1)

@@ -11,33 +11,58 @@ import (
 	"sync"
 )
 
-// StickerCaptionCache persists SHA-256 content hash -> Chinese caption mappings in
-// <dataDir>/sticker_captions.json (format-compatible with SiriusPulse's cache).
+// StickerCaptionCache persists SHA-256 content hash -> Chinese caption mappings.
+// In sqlite mode it stores them in <dataDir>/sticker_captions.json; in dual mode it
+// mirrors to both PostgreSQL and JSON; in postgres mode it persists directly to PostgreSQL
+// while keeping an in-memory map for zero-DB-hit reads.
 type StickerCaptionCache struct {
-	path string
-	mu   sync.RWMutex
-	data map[string]string
+	path      string
+	store     *Store
+	writeJSON bool
+	mu        sync.RWMutex
+	data      map[string]string
 }
 
-// NewStickerCaptionCache loads an existing sticker_captions.json if present.
+// NewStickerCaptionCache loads an existing sticker_captions.json if present (legacy SQLite/file-only constructor).
 func NewStickerCaptionCache(dataDir string) *StickerCaptionCache {
+	return NewStickerCaptionCacheWithStore(dataDir, nil)
+}
+
+// NewStickerCaptionCacheWithStore loads sticker captions from JSON and/or the PostgreSQL Store.
+func NewStickerCaptionCacheWithStore(dataDir string, store *Store) *StickerCaptionCache {
+	mode := "sqlite"
+	if store != nil {
+		mode = store.Backend()
+	}
 	c := &StickerCaptionCache{
-		path: filepath.Join(dataDir, "sticker_captions.json"),
-		data: make(map[string]string),
+		path:      filepath.Join(dataDir, "sticker_captions.json"),
+		store:     store,
+		writeJSON: mode != "postgres",
+		data:      make(map[string]string),
 	}
-	raw, err := os.ReadFile(c.path)
-	if err != nil {
-		return c
+	// Load local JSON first (as baseline in sqlite/dual, or fallback if PG is empty on first boot).
+	if mode != "postgres" {
+		if raw, err := os.ReadFile(c.path); err == nil {
+			var parsed map[string]string
+			if err := json.Unmarshal(raw, &parsed); err == nil {
+				for k, v := range parsed {
+					k = strings.TrimSpace(k)
+					v = strings.TrimSpace(v)
+					if k != "" && v != "" {
+						c.data[k] = v
+					}
+				}
+			}
+		}
 	}
-	var parsed map[string]string
-	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return c
-	}
-	for k, v := range parsed {
-		k = strings.TrimSpace(k)
-		v = strings.TrimSpace(v)
-		if k != "" && v != "" {
-			c.data[k] = v
+	// Merge DB-stored captions when PG is enabled (PG wins on conflict in postgres/dual read_backend=postgres).
+	if store != nil && store.PGPool() != nil {
+		if rows, err := store.LoadStickerCaptions(); err == nil {
+			for k, v := range rows {
+				if mode == "postgres" || store.ReadBackend() == "postgres" || c.data[k] == "" {
+					c.data[k] = v
+				}
+			}
 		}
 	}
 	return c
@@ -53,7 +78,7 @@ func (c *StickerCaptionCache) Get(hash string) string {
 	return c.data[hash]
 }
 
-// Set stores a caption for hash and atomically flushes sticker_captions.json.
+// Set stores a caption for hash and persists it to PG and/or sticker_captions.json.
 func (c *StickerCaptionCache) Set(hash, caption string) {
 	if c == nil {
 		return
@@ -65,9 +90,17 @@ func (c *StickerCaptionCache) Set(hash, caption string) {
 	}
 	c.mu.Lock()
 	c.data[hash] = caption
-	payload, err := json.Marshal(c.data)
+	var payload []byte
+	var err error
+	if c.writeJSON && c.path != "" {
+		payload, err = json.Marshal(c.data)
+	}
 	c.mu.Unlock()
-	if err != nil || c.path == "" {
+
+	if c.store != nil && c.store.PGPool() != nil {
+		_ = c.store.UpsertStickerCaption(hash, caption)
+	}
+	if !c.writeJSON || err != nil || c.path == "" {
 		return
 	}
 	_ = os.MkdirAll(filepath.Dir(c.path), 0o755)
