@@ -58,6 +58,7 @@ TOKEN = os.environ.get("ALBEDO_CIV_MCP_TOKEN", "").strip()
 DATA_DIR = Path(os.environ.get("CIV_DATA_DIR", "/data/civ"))
 HOME_DIR = Path(os.environ.get("CIV_HOME_DIR", "/data/home"))
 STATE_DB = Path(os.environ.get("CIV_STATE_DB", "/data/yuebai/state.db"))
+STATE_DSN = os.environ.get("CIV_STATE_DSN", "").strip()
 GACHA_DB = Path(os.environ.get("CIV_GACHA_DB", "/data/gacha/gacha.db"))
 SOUL_PATH = Path(os.environ.get("CIV_SOUL_PATH", "/data/yuebai/SOUL.md"))
 
@@ -233,6 +234,7 @@ class CivService:
         home_dir: Path,
         *,
         state_db: Path | None = None,
+        state_dsn: str = "",
         gacha_db: Path | None = None,
         amkr: CivAMKRClient | None = None,
         webhook_url: str = "",
@@ -243,7 +245,12 @@ class CivService:
         self.mural_dir = self.data_dir / "murals"
         self.mural_dir.mkdir(parents=True, exist_ok=True)
         self.store = CivStore(self.data_dir / "civ.db")
-        self.engine = CivEngine(self.store, state_db_path=state_db, gacha_db_path=gacha_db)
+        self.engine = CivEngine(
+            self.store,
+            state_db_path=state_db,
+            state_dsn=state_dsn,
+            gacha_db_path=gacha_db,
+        )
         self.amkr = amkr or CivAMKRClient(
             base_url=AMKR_BASE_URL,
             api_key=AMKR_API_KEY,
@@ -540,6 +547,7 @@ def get_service() -> CivService:
             DATA_DIR,
             HOME_DIR,
             state_db=STATE_DB,
+            state_dsn=STATE_DSN,
             gacha_db=GACHA_DB,
             webhook_url=WEBHOOK_URL,
             webhook_secret=WEBHOOK_SECRET,

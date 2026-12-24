@@ -248,6 +248,18 @@ sensors:
   tavily_api_key: "${ALBEDO_TAVILY_API_KEY}"
   search_endpoint: ""
   polls: []
+
+# 可选：被动记忆（events / meme_* / wakes / jobs / feed_items / kv / sticker_captions）存储后端
+# 主动记忆（SOUL.md / MEMORY.md / memory/* / skills/*）始终保留本地 Markdown。
+# 渐进迁移顺序：sqlite -> dual(read_backend: sqlite) -> dual(read_backend: postgres) -> postgres
+storage:
+  backend: "sqlite"            # sqlite（默认）| dual | postgres
+  read_backend: "sqlite"       # dual 模式生效：sqlite | postgres
+  postgres:
+    dsn: "${ALBEDO_PG_DSN}"    # 通过独立 pg.env（0600）注入，勿写入共享 .env
+    max_conns: 6
+    connect_timeout_seconds: 5
+    query_timeout_seconds: 5
 ```
 
 ### AMKR 任务绑定建议

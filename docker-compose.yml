@@ -44,6 +44,8 @@ services:
     network_mode: host
     env_file:
       - .env
+      # 切 PG 只读后取消注释（chmod 600，仅含 albedo_ro 只读 DSN）：
+      # - pg-ro.env
     environment:
       - GACHA_MCP_HOST=127.0.0.1
       - GACHA_MCP_PORT=8935
@@ -68,6 +70,8 @@ services:
     network_mode: host
     env_file:
       - .env
+      # 切 PG 只读后取消注释（chmod 600，仅含 albedo_ro 只读 DSN）：
+      # - pg-ro.env
     environment:
       - CIV_MCP_HOST=127.0.0.1
       - CIV_MCP_PORT=8937
@@ -114,6 +118,8 @@ services:
       - pet-mcp
     env_file:
       - .env
+      # 启用 PG 被动记忆（dual / postgres）后取消注释（chmod 600，仅含 albedo_app DSN）：
+      # - pg.env
     volumes:
       - ./data:/app/data
       # 可选：直接挂载旧月白的持久化 home，免拷贝

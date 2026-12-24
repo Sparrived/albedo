@@ -6,6 +6,7 @@ Reads Albedo's SQLite `events` table in read-only mode, strictly scoped to a sin
 
 from __future__ import annotations
 
+import logging
 import math
 import re
 import sqlite3
@@ -13,6 +14,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+
+log = logging.getLogger("gacha-mcp.members")
 
 from .rules import LOCAL_TIMEZONE
 
@@ -102,9 +105,11 @@ class BondCandidate:
     snippets: list[str]
 
 
-def _parse_time(value: str) -> datetime | None:
+def _parse_time(value: str | datetime | None) -> datetime | None:
     if not value:
         return None
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
     text = str(value).strip()
     if text.endswith("Z"):
         text = text[:-1] + "+00:00"
@@ -113,6 +118,13 @@ def _parse_time(value: str) -> datetime | None:
     except (TypeError, ValueError):
         return None
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def _ts_to_iso(value: str | datetime | None) -> str:
+    if isinstance(value, datetime):
+        dt = value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    return str(value or "")
 
 
 def _score(value: float) -> int:
@@ -154,33 +166,76 @@ def _open_state_ro(state_db: Path | None) -> sqlite3.Connection | None:
         return None
 
 
+def _query_state(
+    state_db: Path | None,
+    state_dsn: str,
+    sqlite_sql: str,
+    sqlite_params: tuple[Any, ...],
+    pg_sql: str,
+    pg_params: tuple[Any, ...],
+) -> list[tuple[Any, ...]] | None:
+    dsn = (state_dsn or "").strip()
+    if dsn:
+        try:
+            import psycopg
+
+            with psycopg.connect(
+                dsn,
+                connect_timeout=3,
+                options="-c statement_timeout=5000 -c default_transaction_read_only=on",
+            ) as conn:
+                with conn.cursor() as cur:
+                    cur.execute(pg_sql, pg_params)
+                    return list(cur.fetchall())
+        except Exception as exc:
+            log.warning("gacha PG state query failed, trying SQLite fallback: %s", exc)
+    conn = _open_state_ro(state_db)
+    if conn is None:
+        return None
+    try:
+        return list(conn.execute(sqlite_sql, sqlite_params).fetchall())
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
+
+
 def _channel_for(group_id: str) -> str:
     gid = str(group_id or "").strip()
     return gid if gid.startswith("qq:group:") else f"qq:group:{gid}"
 
 
-def gather_members(state_db: Path | None, group_id: str, *, min_messages: int) -> list[Member]:
-    """Return active human/peer members in one group from Albedo's state.db."""
+def gather_members(
+    state_db: Path | None,
+    group_id: str,
+    *,
+    min_messages: int,
+    state_dsn: str = "",
+) -> list[Member]:
+    """Return active human/peer members in one group from Albedo's events store (PG or state.db)."""
     if not group_id or group_id.startswith("private"):
         return []
-    conn = _open_state_ro(state_db)
-    if conn is None:
-        return []
     channel = _channel_for(group_id)
-    try:
-        rows = conn.execute(
-            """
-            SELECT actor_id, actor_name, role, content, ts
-            FROM events
-            WHERE channel = ? AND kind IN ('message', 'poke')
-            ORDER BY seq ASC
-            """,
-            (channel,),
-        ).fetchall()
-    except sqlite3.Error:
+    rows = _query_state(
+        state_db,
+        state_dsn,
+        """
+        SELECT actor_id, actor_name, role, content, ts
+        FROM events
+        WHERE channel = ? AND kind IN ('message', 'poke')
+        ORDER BY seq ASC
+        """,
+        (channel,),
+        """
+        SELECT actor_id, actor_name, role, content, ts
+        FROM events
+        WHERE channel = %s AND kind IN ('message', 'poke')
+        ORDER BY seq ASC
+        """,
+        (channel,),
+    )
+    if rows is None:
         return []
-    finally:
-        conn.close()
 
     # Track per-actor stats + simple engagement (did assistant reply within next 2 events)
     counts: dict[str, int] = {}
@@ -202,8 +257,8 @@ def gather_members(state_db: Path | None, group_id: str, *, min_messages: int) -
         if actor_name:
             names[uid] = str(actor_name).strip()
         if uid not in first_ts and ts:
-            first_ts[uid] = str(ts)
-        dt = _parse_time(str(ts or ""))
+            first_ts[uid] = _ts_to_iso(ts)
+        dt = _parse_time(ts)
         if dt is not None and dt.astimezone(LOCAL_TIMEZONE).hour < 5:
             night_counts[uid] = night_counts.get(uid, 0) + 1
         txt = str(content or "")
@@ -244,31 +299,38 @@ def gather_members(state_db: Path | None, group_id: str, *, min_messages: int) -
     return members
 
 
-def recent_lines(state_db: Path | None, group_id: str, member: Member) -> None:
+def recent_lines(
+    state_db: Path | None,
+    group_id: str,
+    member: Member,
+    *,
+    state_dsn: str = "",
+) -> None:
     """Populate member.lines with up to 30 recent non-command public messages in this group."""
-    conn = _open_state_ro(state_db)
-    if conn is None:
-        return
     channel = _channel_for(group_id)
     bare = bare_qq_uid(member.user_id)
-    candidates = {member.user_id}
-    if bare:
-        candidates.add(bare)
+    candidates = sorted({member.user_id} | ({bare} if bare else set()))
     placeholders = ",".join("?" for _ in candidates)
-    try:
-        rows = conn.execute(
-            f"""
-            SELECT content FROM events
-            WHERE channel = ? AND role = 'user' AND actor_id IN ({placeholders})
-            ORDER BY seq DESC
-            LIMIT 120
-            """,
-            (channel, *candidates),
-        ).fetchall()
-    except sqlite3.Error:
+    rows = _query_state(
+        state_db,
+        state_dsn,
+        f"""
+        SELECT content FROM events
+        WHERE channel = ? AND role = 'user' AND actor_id IN ({placeholders})
+        ORDER BY seq DESC
+        LIMIT 120
+        """,
+        (channel, *candidates),
+        """
+        SELECT content FROM events
+        WHERE channel = %s AND role = 'user' AND actor_id = ANY(%s)
+        ORDER BY seq DESC
+        LIMIT 120
+        """,
+        (channel, candidates),
+    )
+    if rows is None:
         return
-    finally:
-        conn.close()
 
     picked: list[str] = []
     for (content,) in reversed(rows):
@@ -289,28 +351,32 @@ def find_moment(
     now: datetime,
     *,
     opted_out: set[str] | None = None,
+    state_dsn: str = "",
 ) -> Moment | None:
     """Find the liveliest 10-minute chat burst in the past 24 hours."""
-    conn = _open_state_ro(state_db)
-    if conn is None:
-        return None
     channel = _channel_for(group_id)
     cutoff = (now - timedelta(seconds=_MOMENT_LOOKBACK_SECONDS)).astimezone(timezone.utc)
     cutoff_iso = cutoff.isoformat().replace("+00:00", "Z")
-    try:
-        rows = conn.execute(
-            """
-            SELECT actor_id, actor_name, content, ts
-            FROM events
-            WHERE channel = ? AND role = 'user' AND kind = 'message' AND ts >= ?
-            ORDER BY seq ASC
-            """,
-            (channel, cutoff_iso),
-        ).fetchall()
-    except sqlite3.Error:
+    rows = _query_state(
+        state_db,
+        state_dsn,
+        """
+        SELECT actor_id, actor_name, content, ts
+        FROM events
+        WHERE channel = ? AND role = 'user' AND kind = 'message' AND ts >= ?
+        ORDER BY seq ASC
+        """,
+        (channel, cutoff_iso),
+        """
+        SELECT actor_id, actor_name, content, ts
+        FROM events
+        WHERE channel = %s AND role = 'user' AND kind = 'message' AND ts >= %s
+        ORDER BY seq ASC
+        """,
+        (channel, cutoff),
+    )
+    if rows is None:
         return None
-    finally:
-        conn.close()
 
     excluded = opted_out or set()
     recent: list[Said] = []
@@ -321,7 +387,7 @@ def find_moment(
         uid = canonical_user_id(raw_id)
         if uid in excluded:
             continue
-        dt = _parse_time(str(ts or ""))
+        dt = _parse_time(ts)
         if dt is None or (now - dt).total_seconds() > _MOMENT_LOOKBACK_SECONDS:
             continue
         text = " ".join(str(content or "").split())
@@ -379,27 +445,32 @@ def find_bonds(
     eligible_ids: set[str] | None = None,
     opted_out: set[str] | None = None,
     limit: int = 6,
+    state_dsn: str = "",
 ) -> list[BondCandidate]:
     """Detect top recurring back-and-forth partner pairs in one group over the past 30 days."""
-    conn = _open_state_ro(state_db)
-    if conn is None:
-        return []
     channel = _channel_for(group_id)
-    cutoff = (now - timedelta(days=30)).astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
-    try:
-        rows = conn.execute(
-            """
-            SELECT actor_id, actor_name, content, ts
-            FROM events
-            WHERE channel = ? AND role = 'user' AND kind = 'message' AND ts >= ?
-            ORDER BY seq ASC
-            """,
-            (channel, cutoff),
-        ).fetchall()
-    except sqlite3.Error:
+    cutoff_dt = (now - timedelta(days=30)).astimezone(timezone.utc)
+    cutoff = cutoff_dt.isoformat().replace("+00:00", "Z")
+    rows = _query_state(
+        state_db,
+        state_dsn,
+        """
+        SELECT actor_id, actor_name, content, ts
+        FROM events
+        WHERE channel = ? AND role = 'user' AND kind = 'message' AND ts >= ?
+        ORDER BY seq ASC
+        """,
+        (channel, cutoff),
+        """
+        SELECT actor_id, actor_name, content, ts
+        FROM events
+        WHERE channel = %s AND role = 'user' AND kind = 'message' AND ts >= %s
+        ORDER BY seq ASC
+        """,
+        (channel, cutoff_dt),
+    )
+    if rows is None:
         return []
-    finally:
-        conn.close()
 
     excluded = opted_out or set()
     names: dict[str, str] = {}
@@ -419,7 +490,7 @@ def find_bonds(
             continue
         if eligible_ids is not None and uid not in eligible_ids:
             continue
-        dt = _parse_time(str(ts or ""))
+        dt = _parse_time(ts)
         if dt is None:
             continue
         name = str(actor_name or raw_id).strip()
@@ -472,6 +543,8 @@ def resolve_person(
     state_db: Path | None,
     group_id: str,
     query: str,
+    *,
+    state_dsn: str = "",
 ) -> tuple[str, str] | None:
     """Resolve a target group member by @QQ, QQ ID, nickname, or card name -> (user_id, display_name)."""
     raw = str(query or "").strip()
@@ -480,7 +553,7 @@ def resolve_person(
     cleaned = raw.lstrip("@").strip()
     lower = cleaned.lower()
 
-    # Build candidate map (user_id -> display_name) from gacha cards, players, and state.db
+    # Build candidate map (user_id -> display_name) from gacha cards, players, and events store
     people: dict[str, str] = {}
     try:
         for card in store.cards(group_id):
@@ -495,25 +568,30 @@ def resolve_person(
     except Exception:
         pass
 
-    conn = _open_state_ro(state_db)
-    if conn is not None:
-        try:
-            for actor_id, actor_name in conn.execute(
-                """
-                SELECT actor_id, actor_name FROM events
-                WHERE channel = ? AND role = 'user' AND actor_id != ''
-                GROUP BY actor_id
-                ORDER BY MAX(seq) DESC
-                """,
-                (_channel_for(group_id),),
-            ):
-                cid = canonical_user_id(str(actor_id))
-                if cid and actor_name:
-                    people[cid] = str(actor_name).strip()
-        except sqlite3.Error:
-            pass
-        finally:
-            conn.close()
+    channel = _channel_for(group_id)
+    rows = _query_state(
+        state_db,
+        state_dsn,
+        """
+        SELECT actor_id, actor_name FROM events
+        WHERE channel = ? AND role = 'user' AND actor_id != ''
+        GROUP BY actor_id
+        ORDER BY MAX(seq) DESC
+        """,
+        (channel,),
+        """
+        SELECT DISTINCT ON (actor_id) actor_id, actor_name
+        FROM events
+        WHERE channel = %s AND role = 'user' AND actor_id != ''
+        ORDER BY actor_id, seq DESC
+        """,
+        (channel,),
+    )
+    if rows is not None:
+        for actor_id, actor_name in rows:
+            cid = canonical_user_id(str(actor_id))
+            if cid and actor_name:
+                people[cid] = str(actor_name).strip()
 
     # 1. Exact QQ number or qq_ ID match
     digit_match = _DIGITS_RE.search(cleaned)

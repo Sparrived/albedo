@@ -101,6 +101,7 @@ TOKEN = os.environ.get("ALBEDO_GACHA_MCP_TOKEN", "").strip()
 DATA_DIR = Path(os.environ.get("GACHA_DATA_DIR", "/data/gacha"))
 HOME_DIR = Path(os.environ.get("GACHA_HOME_DIR", "/data/home"))
 STATE_DB = Path(os.environ.get("GACHA_STATE_DB", "/data/yuebai/state.db"))
+STATE_DSN = os.environ.get("GACHA_STATE_DSN", "").strip()
 SOUL_PATH = Path(os.environ.get("GACHA_SOUL_PATH", "/data/yuebai/SOUL.md"))
 PORTRAITS_DIR = Path(os.environ.get("GACHA_PORTRAITS_DIR", "/data/assets/portraits"))
 PERSONA_NAME = os.environ.get("GACHA_PERSONA_NAME", "月白").strip() or "月白"
@@ -185,6 +186,7 @@ class GachaService:
         data_dir: Path = DATA_DIR,
         home_dir: Path = HOME_DIR,
         state_db: Path = STATE_DB,
+        state_dsn: str = STATE_DSN,
         soul_path: Path = SOUL_PATH,
         portraits_dir: Path = PORTRAITS_DIR,
         persona_name: str = PERSONA_NAME,
@@ -196,6 +198,7 @@ class GachaService:
         self.data_dir = Path(data_dir)
         self.home_dir = Path(home_dir)
         self.state_db = Path(state_db)
+        self.state_dsn = (state_dsn or "").strip()
         self.portraits_dir = Path(portraits_dir)
         self.persona_name = persona_name
         self.store = GachaStore(self.data_dir / "gacha.db")
@@ -425,7 +428,9 @@ class GachaService:
         if len(eligible) < 2:
             return existing
         opted = self.store.opted_out(group_id)
-        candidates = find_bonds(self.state_db, group_id, _now(), eligible_ids=eligible, opted_out=opted, limit=6)
+        candidates = find_bonds(
+            self.state_db, group_id, _now(), eligible_ids=eligible, opted_out=opted, limit=6, state_dsn=self.state_dsn
+        )
         if not candidates:
             return existing
         existing_map = {(b.user_a, b.user_b): b for b in existing}
@@ -759,7 +764,7 @@ class GachaService:
     def _act_gift(self, group_id: str, owner_id: str, speaker: str, target_q: str, card_q: str) -> dict[str, Any]:
         if not target_q.strip() or not card_q.strip():
             return _ok("参数不足，请提醒用法：/送卡 <群友名字或@> <卡编号>")
-        target = resolve_person(self.store, self.state_db, group_id, target_q)
+        target = resolve_person(self.store, self.state_db, group_id, target_q, state_dsn=self.state_dsn)
         if target is None:
             return _ok(f"没找到叫「{target_q}」的群友。")
         if target[0] == owner_id:
@@ -798,7 +803,7 @@ class GachaService:
     ) -> dict[str, Any]:
         if not all((target_q.strip(), give_q.strip(), want_q.strip())):
             return _ok("参数不足，请提醒用法：/交换 <群友> <我的编号> <对方的编号>")
-        target = resolve_person(self.store, self.state_db, group_id, target_q)
+        target = resolve_person(self.store, self.state_db, group_id, target_q, state_dsn=self.state_dsn)
         if target is None:
             return _ok(f"没找到叫「{target_q}」的群友。")
         if target[0] == owner_id:
@@ -1025,7 +1030,7 @@ class GachaService:
                         target_card = c
                         break
                 if target_card is None:
-                    person = resolve_person(self.store, self.state_db, group_id, card_q)
+                    person = resolve_person(self.store, self.state_db, group_id, card_q, state_dsn=self.state_dsn)
                     if person:
                         target_card = self.store.card_of(group_id, person[0])
         else:
@@ -1044,7 +1049,7 @@ class GachaService:
         if not self.amkr.configured:
             return _ok("当前未配置 AMKR 写卡模型，暂时无法重铸新文案。")
 
-        everyone = gather_members(self.state_db, group_id, min_messages=1)
+        everyone = gather_members(self.state_db, group_id, min_messages=1, state_dsn=self.state_dsn)
         member = next((m for m in everyone if m.user_id == target_card.subject_id), None)
         if member is None:
             member = Member(
@@ -1056,7 +1061,7 @@ class GachaService:
                 first_at=target_card.minted_at,
             )
             everyone = everyone + [member]
-        recent_lines(self.state_db, group_id, member)
+        recent_lines(self.state_db, group_id, member, state_dsn=self.state_dsn)
         stats = compute_stats(member, everyone, now)
         sys_p, usr_p = build_prompt(member, stats, previous_title=target_card.title)
         parsed = parse_card_text(await self.amkr.chat(sys_p, usr_p))
@@ -1127,7 +1132,7 @@ class GachaService:
     async def _mint_some(self, group_id: str, *, limit: int) -> int:
         if not self.amkr.configured:
             return 0
-        everyone = gather_members(self.state_db, group_id, min_messages=MIN_MESSAGES)
+        everyone = gather_members(self.state_db, group_id, min_messages=MIN_MESSAGES, state_dsn=self.state_dsn)
         if not everyone:
             return 0
         existing = self.store.subjects_with_cards(group_id)
@@ -1139,7 +1144,7 @@ class GachaService:
         for member in candidates:
             if minted >= limit or not self._take_quota("cards", CARDS_PER_DAY):
                 break
-            recent_lines(self.state_db, group_id, member)
+            recent_lines(self.state_db, group_id, member, state_dsn=self.state_dsn)
             stats = compute_stats(member, everyone, now)
             sys_p, usr_p = build_prompt(member, stats)
             raw = await self.amkr.chat(sys_p, usr_p)
@@ -1169,7 +1174,7 @@ class GachaService:
         last_mood = _parse_iso(self.store.last_minted(group_id, KIND_MOOD) or "")
         if last_mood and (now - last_mood) < timedelta(hours=20):
             return
-        everyone = gather_members(self.state_db, group_id, min_messages=MIN_MESSAGES)
+        everyone = gather_members(self.state_db, group_id, min_messages=MIN_MESSAGES, state_dsn=self.state_dsn)
         opted_out = self.store.opted_out(group_id)
         eligible: list[tuple[Member, Card]] = []
         for m in everyone:
@@ -1189,7 +1194,7 @@ class GachaService:
         if not eligible or not self._take_quota("cards", CARDS_PER_DAY):
             return
         member, base = self.rng.choice(eligible)
-        recent_lines(self.state_db, group_id, member)
+        recent_lines(self.state_db, group_id, member, state_dsn=self.state_dsn)
         stats = compute_stats(member, everyone, now)
         sys_p, usr_p = build_prompt(member, stats, previous_title=base.title)
         parsed = parse_card_text(await self.amkr.chat(sys_p, usr_p))
@@ -1217,7 +1222,7 @@ class GachaService:
         if last_moment and (now - last_moment) < _MOMENT_COOLDOWN:
             return
         opted_out = self.store.opted_out(group_id)
-        moment = find_moment(self.state_db, group_id, now, opted_out=opted_out)
+        moment = find_moment(self.state_db, group_id, now, opted_out=opted_out, state_dsn=self.state_dsn)
         if moment is None or not self._take_quota("cards", CARDS_PER_DAY):
             return
         sys_p, usr_p = build_moment_prompt(moment)

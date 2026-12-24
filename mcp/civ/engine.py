@@ -298,10 +298,12 @@ class CivEngine:
         store: CivStore,
         *,
         state_db_path: Path | None = None,
+        state_dsn: str = "",
         gacha_db_path: Path | None = None,
     ) -> None:
         self.store = store
         self.state_db_path = state_db_path
+        self.state_dsn = (state_dsn or "").strip()
         self.gacha_db_path = gacha_db_path
 
     def _ap_cap(self, civ: CivState) -> int:
@@ -313,7 +315,7 @@ class CivEngine:
         return BASE_AP_CAP + bonus
 
     def _eco(self, group_id: str, now: datetime) -> EcoSnapshot:
-        return inspect_group_ecology(self.state_db_path, group_id, now=now)
+        return inspect_group_ecology(self.state_db_path, group_id, state_dsn=self.state_dsn, now=now)
 
     def _enqueue_mural(self, civ: CivState, title: str, detail: str, now: datetime) -> dict[str, Any]:
         murals = list(civ.extra.get("murals") or [])

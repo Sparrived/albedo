@@ -7,12 +7,14 @@ buffs, cultural waves, and dynamic storytelling hooks (never penalizing quiet gr
 
 from __future__ import annotations
 
+import logging
 import sqlite3
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+log = logging.getLogger("civ-mcp.eco")
 SHANGHAI_TZ = timezone(timedelta(hours=8))
 
 
@@ -72,8 +74,10 @@ def _open_ro(db_path: Path) -> sqlite3.Connection | None:
         return None
 
 
-def _parse_ts(raw: str) -> datetime | None:
-    s = (raw or "").strip()
+def _parse_ts(raw: str | datetime | None) -> datetime | None:
+    if isinstance(raw, datetime):
+        return (raw if raw.tzinfo else raw.replace(tzinfo=timezone.utc)).astimezone(timezone.utc)
+    s = (str(raw) if raw is not None else "").strip()
     if not s:
         return None
     try:
@@ -82,103 +86,177 @@ def _parse_ts(raw: str) -> datetime | None:
         return None
 
 
-def inspect_group_ecology(
+def _fetch_ecology_rows_pg(
+    state_dsn: str,
+    channel_candidates: tuple[str, str],
+    cutoff_24h: datetime,
+) -> tuple[bool, list[dict[str, Any]], list[dict[str, Any]]] | None:
+    try:
+        import psycopg
+        from psycopg.rows import dict_row
+
+        with psycopg.connect(
+            state_dsn,
+            row_factory=dict_row,
+            connect_timeout=3,
+            options="-c statement_timeout=5000 -c default_transaction_read_only=on",
+        ) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT actor_id, actor_name, content, ts
+                    FROM events
+                    WHERE channel IN (%s, %s)
+                      AND role = 'user'
+                      AND kind = 'message'
+                      AND ts >= %s
+                    ORDER BY seq DESC
+                    LIMIT 300
+                    """,
+                    (channel_candidates[0], channel_candidates[1], cutoff_24h),
+                )
+                event_rows = list(cur.fetchall())
+                meme_rows: list[dict[str, Any]] = []
+                try:
+                    cur.execute(
+                        """
+                        SELECT term, meaning, vibe, seen_count, status, last_seen_at
+                        FROM meme_jargons
+                        WHERE status IN ('confirmed', 'active', 'candidate')
+                        ORDER BY seen_count DESC, updated_at DESC
+                        LIMIT 5
+                        """
+                    )
+                    meme_rows = list(cur.fetchall())
+                except Exception:
+                    meme_rows = []
+                return True, event_rows, meme_rows
+    except Exception as exc:
+        log.warning("civ PG ecology query failed, trying SQLite fallback: %s", exc)
+        return None
+
+
+def _fetch_ecology_rows_sqlite(
     state_db_path: Path | None,
-    group_id: str,
-    *,
-    now: datetime | None = None,
-) -> EcoSnapshot:
-    """Safely inspect the last 24h of group chat activity & meme_jargons from state.db."""
-    snap = EcoSnapshot()
+    channel_candidates: tuple[str, str],
+    cutoff_iso: str,
+) -> tuple[bool, list[dict[str, Any]], list[dict[str, Any]]] | None:
     if not state_db_path:
-        return snap
+        return None
     conn = _open_ro(state_db_path)
     if conn is None:
-        return snap
-
-    ts_now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
-    cutoff_24h = ts_now - timedelta(hours=24)
-    cutoff_iso = cutoff_24h.isoformat().replace("+00:00", "Z")
-    channel_candidates = (f"qq:group:{group_id}", group_id)
-
+        return None
     try:
         tables = {
             str(r[0])
             for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
         }
-        snap.available = "events" in tables
-
+        available = "events" in tables
+        event_rows: list[dict[str, Any]] = []
+        meme_rows: list[dict[str, Any]] = []
         if "events" in tables:
-            rows = conn.execute(
-                """
-                SELECT actor_id, actor_name, content, ts
-                FROM events
-                WHERE channel IN (?, ?)
-                  AND role = 'user'
-                  AND kind = 'message'
-                  AND ts >= ?
-                ORDER BY seq DESC
-                LIMIT 300
-                """,
-                (channel_candidates[0], channel_candidates[1], cutoff_iso),
-            ).fetchall()
-
-            speaker_counts: dict[str, int] = {}
-            night_counts: dict[str, int] = {}
-            snippets: list[str] = []
-
-            for r in rows:
-                content = str(r["content"] or "").strip()
-                # Skip slash commands from inflating chat snippets/metrics
-                if not content or content.startswith("/"):
-                    continue
-                name = str(r["actor_name"] or r["actor_id"] or "群友").strip()
-                snap.msg_count_24h += 1
-                speaker_counts[name] = speaker_counts.get(name, 0) + 1
-
-                dt = _parse_ts(str(r["ts"] or ""))
-                if dt is not None:
-                    local_h = dt.astimezone(SHANGHAI_TZ).hour
-                    if 0 <= local_h < 5:
-                        snap.night_owl_msgs += 1
-                        night_counts[name] = night_counts.get(name, 0) + 1
-
-                if len(snippets) < 12 and 6 <= len(content) <= 80:
-                    snippets.append(f"{name}：{content}")
-
-            snap.active_speakers = len(speaker_counts)
-            if speaker_counts:
-                snap.top_speaker = max(speaker_counts.items(), key=lambda kv: kv[1])[0]
-            if night_counts:
-                snap.night_owl_name = max(night_counts.items(), key=lambda kv: kv[1])[0]
-            snap.recent_snippets = list(reversed(snippets))
-
+            event_rows = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT actor_id, actor_name, content, ts
+                    FROM events
+                    WHERE channel IN (?, ?)
+                      AND role = 'user'
+                      AND kind = 'message'
+                      AND ts >= ?
+                    ORDER BY seq DESC
+                    LIMIT 300
+                    """,
+                    (channel_candidates[0], channel_candidates[1], cutoff_iso),
+                ).fetchall()
+            ]
         if "meme_jargons" in tables:
-            mrows = conn.execute(
-                """
-                SELECT term, meaning, vibe, seen_count, status, last_seen_at
-                FROM meme_jargons
-                WHERE status IN ('confirmed', 'active', 'candidate')
-                ORDER BY seen_count DESC, updated_at DESC
-                LIMIT 5
-                """
-            ).fetchall()
-            for m in mrows:
-                term = str(m["term"] or "").strip()
-                if not term:
-                    continue
-                snap.top_memes.append(
-                    {
-                        "term": term,
-                        "meaning": str(m["meaning"] or "").strip(),
-                        "vibe": str(m["vibe"] or "").strip(),
-                        "seen_count": int(m["seen_count"] or 1),
-                    }
-                )
+            meme_rows = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT term, meaning, vibe, seen_count, status, last_seen_at
+                    FROM meme_jargons
+                    WHERE status IN ('confirmed', 'active', 'candidate')
+                    ORDER BY seen_count DESC, updated_at DESC
+                    LIMIT 5
+                    """
+                ).fetchall()
+            ]
+        return available, event_rows, meme_rows
     except Exception:
-        pass
+        return None
     finally:
         conn.close()
+
+
+def inspect_group_ecology(
+    state_db_path: Path | None,
+    group_id: str,
+    *,
+    state_dsn: str = "",
+    now: datetime | None = None,
+) -> EcoSnapshot:
+    """Safely inspect the last 24h of group chat activity & meme_jargons from PG or state.db."""
+    snap = EcoSnapshot()
+    ts_now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    cutoff_24h = ts_now - timedelta(hours=24)
+    cutoff_iso = cutoff_24h.isoformat().replace("+00:00", "Z")
+    channel_candidates = (f"qq:group:{group_id}", group_id)
+
+    fetched = None
+    if (state_dsn or "").strip():
+        fetched = _fetch_ecology_rows_pg(state_dsn.strip(), channel_candidates, cutoff_24h)
+    if fetched is None:
+        fetched = _fetch_ecology_rows_sqlite(state_db_path, channel_candidates, cutoff_iso)
+    if fetched is None:
+        return snap
+
+    available, rows, mrows = fetched
+    snap.available = available
+
+    speaker_counts: dict[str, int] = {}
+    night_counts: dict[str, int] = {}
+    snippets: list[str] = []
+
+    for r in rows:
+        content = str(r.get("content") or "").strip()
+        if not content or content.startswith("/"):
+            continue
+        name = str(r.get("actor_name") or r.get("actor_id") or "群友").strip()
+        snap.msg_count_24h += 1
+        speaker_counts[name] = speaker_counts.get(name, 0) + 1
+
+        dt = _parse_ts(r.get("ts"))
+        if dt is not None:
+            local_h = dt.astimezone(SHANGHAI_TZ).hour
+            if 0 <= local_h < 5:
+                snap.night_owl_msgs += 1
+                night_counts[name] = night_counts.get(name, 0) + 1
+
+        if len(snippets) < 12 and 6 <= len(content) <= 80:
+            snippets.append(f"{name}：{content}")
+
+    snap.active_speakers = len(speaker_counts)
+    if speaker_counts:
+        snap.top_speaker = max(speaker_counts.items(), key=lambda kv: kv[1])[0]
+    if night_counts:
+        snap.night_owl_name = max(night_counts.items(), key=lambda kv: kv[1])[0]
+    snap.recent_snippets = list(reversed(snippets))
+
+    for m in mrows:
+        term = str(m.get("term") or "").strip()
+        if not term:
+            continue
+        snap.top_memes.append(
+            {
+                "term": term,
+                "meaning": str(m.get("meaning") or "").strip(),
+                "vibe": str(m.get("vibe") or "").strip(),
+                "seen_count": int(m.get("seen_count") or 1),
+            }
+        )
 
     # Translate real chat ecology into strictly positive buffs
     if snap.msg_count_24h >= 20 and snap.active_speakers >= 2:
