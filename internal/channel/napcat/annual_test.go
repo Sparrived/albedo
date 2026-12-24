@@ -98,7 +98,7 @@ type annualCall struct {
 }
 
 type fakeSent struct {
-	action, target, text string
+	action, target, group, text string
 }
 
 type annualEnv struct {
@@ -183,11 +183,12 @@ func newAnnualEnv(t *testing.T, member bool, handler http.HandlerFunc) *annualEn
 				}
 			case "send_private_msg", "send_group_msg":
 				target := idString(req.Params["user_id"])
+				group := idString(req.Params["group_id"])
 				if req.Action == "send_group_msg" {
-					target = idString(req.Params["group_id"])
+					target = group
 				}
 				env.mu.Lock()
-				env.sent = append(env.sent, fakeSent{req.Action, target, firstSegmentText(req.Params["message"])})
+				env.sent = append(env.sent, fakeSent{req.Action, target, group, firstSegmentText(req.Params["message"])})
 				env.mu.Unlock()
 			}
 			out, _ := json.Marshal(resp)
@@ -270,7 +271,7 @@ func TestAnnualCommandEndToEnd(t *testing.T) {
 		}
 		a.handleMessageEvent(context.Background(), privateEvent("456", "/年度报告"))
 		sent, calls := env.waitFor(t, 1, 1)
-		if len(sent) != 1 || len(calls) != 1 || sent[0] != (fakeSent{"send_private_msg", "456", secret}) {
+		if len(sent) != 1 || len(calls) != 1 || sent[0] != (fakeSent{"send_private_msg", "456", "123", secret}) {
 			t.Fatal("内测发放范围不正确")
 		}
 	})
@@ -284,7 +285,7 @@ func TestAnnualCommandEndToEnd(t *testing.T) {
 			calls[0].body["group"] != "123" || calls[0].body["user"] != "456" || calls[0].body["action"] != "claim" {
 			t.Fatalf("请求不符合约定: %+v", calls[0])
 		}
-		if sent[0] != (fakeSent{"send_private_msg", "456", secret}) || sent[1] != (fakeSent{"send_group_msg", "123", annualGroupOK}) {
+		if sent[0] != (fakeSent{"send_private_msg", "456", "123", secret}) || sent[1] != (fakeSent{"send_group_msg", "123", "123", annualGroupOK}) {
 			t.Fatalf("发送顺序或内容不对: %+v", sent)
 		}
 		if strings.Contains(env.logs.String(), secret) {
@@ -307,7 +308,7 @@ func TestAnnualCommandEndToEnd(t *testing.T) {
 		env := newAnnualEnv(t, true, annualJSON(200, okBody))
 		env.adapter.handleMessageEvent(context.Background(), privateEvent("456", "/年度报告"))
 		sent, calls := env.waitFor(t, 1, 1)
-		if calls[0].body["action"] != "claim" || sent[0] != (fakeSent{"send_private_msg", "456", secret}) {
+		if calls[0].body["action"] != "claim" || sent[0] != (fakeSent{"send_private_msg", "456", "123", secret}) {
 			t.Fatalf("私聊预约异常: sent=%+v calls=%+v", sent, calls)
 		}
 	})
@@ -316,7 +317,7 @@ func TestAnnualCommandEndToEnd(t *testing.T) {
 		env := newAnnualEnv(t, false, annualJSON(200, okBody))
 		env.adapter.handleMessageEvent(context.Background(), privateEvent("456", "/年度报告"))
 		sent, calls := env.waitFor(t, 1, 0)
-		if len(calls) != 0 || sent[0] != (fakeSent{"send_private_msg", "456", annualNotMember}) {
+		if len(calls) != 0 || sent[0] != (fakeSent{"send_private_msg", "456", "123", annualNotMember}) {
 			t.Fatalf("非群成员应被拒绝: sent=%+v calls=%+v", sent, calls)
 		}
 	})
@@ -329,7 +330,7 @@ func TestAnnualCommandEndToEnd(t *testing.T) {
 			t.Fatal(err)
 		}
 		sent, calls := env.snapshot()
-		if len(sent) != 1 || sent[0] != (fakeSent{"send_private_msg", "456", secret}) || calls[0].path != "/internal/notification" || calls[0].body["preview"] != "456" {
+		if len(sent) != 1 || sent[0] != (fakeSent{"send_private_msg", "456", "123", secret}) || calls[0].path != "/internal/notification" || calls[0].body["preview"] != "456" {
 			t.Fatal("私发路径异常")
 		}
 		env.adapter.cfg.MasterID = "789"
@@ -345,7 +346,7 @@ func TestAnnualCommandEndToEnd(t *testing.T) {
 		env := newAnnualEnv(t, true, annualJSON(500, okBody))
 		env.adapter.handleMessageEvent(context.Background(), groupEvent("123", "456", "/年度报告"))
 		sent, _ := env.waitFor(t, 1, 1)
-		if len(sent) != 1 || sent[0] != (fakeSent{"send_group_msg", "123", annualFailed}) {
+		if len(sent) != 1 || sent[0] != (fakeSent{"send_group_msg", "123", "123", annualFailed}) {
 			t.Fatalf("失败时应只回固定文案: %+v", sent)
 		}
 		if strings.Contains(env.logs.String(), secret) {
@@ -363,7 +364,7 @@ func TestAnnualCommandEndToEnd(t *testing.T) {
 		})
 		env.adapter.handleMessageEvent(context.Background(), groupEvent("123", "456", "/年度报告"))
 		sent, _ := env.waitFor(t, 1, 1)
-		if hit || sent[0] != (fakeSent{"send_group_msg", "123", annualFailed}) {
+		if hit || sent[0] != (fakeSent{"send_group_msg", "123", "123", annualFailed}) {
 			t.Fatalf("不应跟随重定向: hit=%v sent=%+v", hit, sent)
 		}
 	})

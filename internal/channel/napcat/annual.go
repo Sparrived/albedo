@@ -256,17 +256,24 @@ func (a *Adapter) deliverAnnual(ctx context.Context) error {
 }
 
 // sendAnnualText 直接走 OneBot 发送固定文案或私聊内容，不经过 Being。
+// 私聊附带活动群 group_id：好友仍走普通私聊，非好友由 NapCat 自动建立群临时会话送达。
 func (a *Adapter) sendAnnualText(ctx context.Context, isGroup bool, groupID, userID, text string) error {
 	reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	action, target, id := "send_private_msg", "user_id", userID
-	if isGroup {
-		action, target, id = "send_group_msg", "group_id", groupID
-	}
-	resp, err := a.callAPI(reqCtx, action, map[string]any{
-		target:    toIntOrString(id),
+	params := map[string]any{
 		"message": []map[string]any{{"type": "text", "data": map[string]any{"text": text}}},
-	})
+	}
+	action := "send_private_msg"
+	if isGroup {
+		action = "send_group_msg"
+		params["group_id"] = toIntOrString(groupID)
+	} else {
+		params["user_id"] = toIntOrString(userID)
+		if a.annual.group != "" {
+			params["group_id"] = toIntOrString(a.annual.group)
+		}
+	}
+	resp, err := a.callAPI(reqCtx, action, params)
 	if err != nil || resp.Status != "ok" || resp.RetCode != 0 {
 		return fmt.Errorf("annual delivery failed")
 	}
