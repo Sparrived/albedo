@@ -4,6 +4,7 @@ import base64
 import hashlib
 import http.client
 import json
+import os
 import re
 import sqlite3
 import subprocess
@@ -57,8 +58,13 @@ def collect_members(archive, db, group, users, year, until):
             seen.add(key)
         rows.append(Message(at, text, ref))
 
+    needle = next(iter(members)).encode('ascii') if len(members) == 1 else None
     with (archive / f'{group}.jsonl').open('rb') as f:
         for i, line in enumerate(f, 1):
+            if needle is not None and needle not in line:
+                stripped = line.strip()
+                if len(stripped) > 2 and stripped[0] == 123 and stripped[-1] == 125 and b'"group_id"' in stripped:
+                    continue
             try:
                 x = json.loads(line)
                 if not isinstance(x, dict):
@@ -75,7 +81,8 @@ def collect_members(archive, db, group, users, year, until):
             except (KeyError, ValueError, TypeError):
                 invalid += 1
 
-    with closing(sqlite3.connect(db.resolve().as_uri() + '?mode=ro', uri=True)) as conn:
+    sq_mode = 'mode=ro&immutable=1' if not os.access(db.parent, os.W_OK) else 'mode=ro'
+    with closing(sqlite3.connect(db.resolve().as_uri() + '?' + sq_mode, uri=True)) as conn:
         slots = ','.join('?' for _ in members)
         for user, seq, ts, text in conn.execute(f'''SELECT actor_id,seq,ts,content FROM events
                 WHERE channel=? AND actor_id IN ({slots}) AND role='user' AND kind='message'
@@ -584,9 +591,14 @@ def verify(plan, index):
 
 
 def catchphrases(rows):
-    words = {'？','！','哈哈','哈哈哈','确实','不是哥们','我服了','我没招了','我绷不住了','笑死','好耶','晚安','早安','没绷住','何意味'}
-    counts = Counter(m.text for m in rows if m.text in words)
-    lines = [(word, n) for word, n in counts.most_common(5) if n >= 10]
+    words = {
+        '？', '！', '哈哈', '哈哈哈', '哈哈哈哈', '确实', '不是哥们', '我服了',
+        '我没招了', '我绷不住了', '笑死', '好耶', '晚安', '早安', '没绷住', '何意味',
+        '666', '6', '我去', '我靠', '呃啊', '没事', '不对', '（）', '🤔', '草', '离谱', '牛', '好家伙', '行吧',
+    }
+    norm = {'?': '？', '!': '！'}
+    counts = Counter(norm.get(m.text, m.text) for m in rows if norm.get(m.text, m.text) in words)
+    lines = [(word, n) for word, n in counts.most_common(5) if n >= 5]
     if len(lines) < 3:
         return ''
     return ('<section><small>✦　只数单独发出的整句 · 常用短语选摘</small><h2>猜猜哪句出现得最多？</h2>'
@@ -617,6 +629,7 @@ def rhythm(rows, days, night_line='这一页就不催你睡啦。'):
 
 ART = Path(__file__).resolve().with_name('yearbook')
 FONT = ART / 'fonts/serif-400.woff2'
+STATION_FONT = ART / 'fonts/station-serif.woff2'
 MODULES = ('actor', 'atlas', 'sky', 'rail')
 STICKERS = ART.parents[1] / 'site/public/assets/yuebai/stickers'
 IMAGES = [(ART, 'conductor express logotype village winter sunrise lagoon medallion astrolabe koi crystal yuebai-face'),
@@ -658,6 +671,8 @@ def _shared():
              'book.css': ('@charset "utf-8";\n' + font_css).encode() + bundle('.css').encode()}
     if FONT.exists():
         files['fonts/serif-400.woff2'] = FONT.read_bytes()
+    if STATION_FONT.exists():
+        files['fonts/station-serif.woff2'] = STATION_FONT.read_bytes()
     rules = []
     for folder, names in IMAGES:
         for name in names.split():

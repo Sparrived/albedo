@@ -3,17 +3,18 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="referrer" content="no-referrer">
 <meta name="theme-color" content="#091832">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; font-src 'self'; style-src 'unsafe-inline'; script-src 'self'; connect-src 'self'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' data:; font-src 'self'; style-src 'unsafe-inline'; script-src 'self'; connect-src 'self'">
 <title>月白夜行线 · 候车室</title>
 <style>
-@font-face{font-family:'Noto Serif SC';src:url(ASSET_ROOT/fonts/serif-400.woff2) format('woff2');font-weight:400;font-style:normal;font-display:swap}
+@font-face{font-family:'Noto Serif SC';src:url(ASSET_ROOT/fonts/station-serif.woff2) format('woff2');font-weight:400;font-style:normal;font-display:swap}
 *{box-sizing:border-box}
 :root{--ink:#14284a;--gold:#f8d596;--edge:clamp(22px,8vw,170px);--serif:'Noto Serif SC','Songti SC',STSong,SimSun,serif}
 body{margin:0;color:#fff5db;font:16px/1.6 var(--serif);background:#091832;isolation:isolate}
 body:after{content:'';position:fixed;inset:0;background:#080f29;opacity:0;pointer-events:none;z-index:9}
-.village,.village:after{position:fixed;inset:0;z-index:-2;pointer-events:none}
-.village{background:url(ASSET_ROOT/img/village.webp) 90% 20%/cover no-repeat}
-.village:after{content:'';background:linear-gradient(90deg,#04102ad9,#07193377 42%,transparent 74%),linear-gradient(#030c243d,transparent 56%,#060e26ed)}
+.village{position:fixed;inset:0;z-index:-2;overflow:hidden;pointer-events:none;background:url(ASSET_ROOT/img/village.webp) 90% 20%/cover no-repeat}
+.village:before{content:'';position:absolute;inset:-20px;z-index:0;pointer-events:none;background:url(data:image/webp;base64,UklGRtQEAABXRUJQVlA4IMgEAAAwFQCdASpQACgAPqlEmEmmI6IhMRv8kMAVCWwAnTLVRFSE621zYqduP0HbdXzAedV6QP+V6SXUtbyt/f/OxrE3MKFAUsOruNesulfmo+TPUMMP0J/HacL0GwtMEn9bYLrG3rNGde9aZtUl5OYsLNJDy306OMXoyxQ032ipm1rr4jdc2y8qgGYU1mXpHp3YHesX/Z/6dWJhL+lR6Vwjim5xvqGznqgUwQVbPZo38Wj+9m5AAP76YhHD1MIuNDHGOznvpugA/yAilgsmQvn4MNbkAfzN+Zva9N9UCQNer6fn92patTWXy1em9+6QvpYRH0eMpCcyj7+q/T7xPujJbWxbHbqCrnevEuH2jLi2+3Xefj8OEbwVYbbs6u4cLuKykozSoqZyCQR6g7bkuTkai6N/grtacnAmbw/O/obvV9ox4AJLBvrco4KYNVzJfWsJ6CStHInES1cQakbO9uNJzvqY7LJbCPSn4zNLbR/BkU9PnX/YG0yvrb6xe73FvR02y64ckxQsOoTcksPqErtfAeZ6h5cTC234ptIORuyqAL2cEqt4qTnzswHXmQbzFrXuG3RqDkfx0yiSKI6YcHLWB7+c7toKM+7BPY9DR5q+SE6/cGz5+Ykrim0ScO+oor21kIfOLzC1ivhSIkMb9uRfWPHhjAqtjTJ6i7dNX5UFHBEBf4pO0k79bSmd8g7QSkIwaf0yCoT3dmgRUegx7qf9X9Gr+J0TuIPtBlGm818coiOmfC2YIA3hnVLV7O3SKD4nMX3iyplZ/rneMxfjE0rcLdTfjrT/XtDbLX+IDfRj3Fjf7PwVb9TJE7UwAzNzwBbgQsyONimzC+ffcfdks1+HElRPIbnk/s083DPD23iqVmTZUl2f48z5YXokWl8luulUD+aHXrUaX98Rk3cn6I4CBeJbDMdQ5ZCR43mVktgJCEARg+bsXxZq7TcRGSluGrp2M8D+xys6j7M82I3o+tCFodBbP8Tz+RkQp9lS+0gRzA5KYB6/3fb217DiSte444RdwGaFoDPiPI9GuHodjgFudL9dXzBGLyi9inZWKvF2N5J7g83qOr1TbzMUfUdSqVoSI62wIbmPxIEo/BCq2OggWCP3r0aMtzLMmLscEXaq/o0HGbHrdlq8LkPdJonWNN1zB/tQv+tMEThdhnFt/gYxzIw8tbex3XJH6y5aILZkgcNFBbD1SrXpsC5Z5IvL98wHIbgJdiPqsc9wvZFYGGameG+YQDef1Ww9PVL8YG3S98DXuSVtg5gt2Y7I3+60ntRroaRtSPpy7Shz+nqPfndBMmuhYWIBS+nUEKwk2T3pi68JZpEaJDCV42jdksby3U/g/8NN4I2zZ227Bdt53DEzxEuzdaZFDCi+7F3y3XUT0wpm4cG54UeaHHyxVl0Om49f+f7BRvlTvX7uUXu5e8zwcgNJq3UcZLHyxc3NUXV/LbOR1o7GhcrLQjwsLD3aOXmEGp88nS3nYGMfNAaNKf/aWZnyni+AB6TzHfAKcWcKPLMccPDS2JD7M8EvMgscMb8lamWFDhyVPK0s7jMi/c+eyz6HQtfgb4W5t5e7GdEadKLyUmDHtT79RYNFF619fAjBQhZHdtAk4Eng6irz/pGiuqHi288uqy9wAAA=) 90% 20%/cover no-repeat;filter:blur(14px);opacity:1}
+.village:after{content:'';position:absolute;inset:0;z-index:1;pointer-events:none;background:linear-gradient(90deg,#04102ad9,#07193377 42%,transparent 74%),linear-gradient(#030c243d,transparent 56%,#060e26ed)}
+html.art-village .village:before{opacity:0}
 main{min-height:100vh;min-height:100svh;display:flex;flex-direction:column;justify-content:center;align-items:flex-start;padding:max(24px,env(safe-area-inset-top)) var(--edge) max(84px,12svh)}
 header{width:min(510px,48vw);display:grid;justify-items:center;gap:6px;margin-bottom:clamp(14px,2.6svh,36px);text-shadow:0 2px 9px #03112d}
 h1{margin:0;position:relative;width:clamp(192px,36svh,400px);max-width:90%;aspect-ratio:1.254;background:url(ASSET_ROOT/img/logotype.webp) center/contain no-repeat;filter:drop-shadow(0 2px 9px #071631)}
@@ -44,6 +45,7 @@ button:hover{background:#29527b}button:active{transform:translateY(1px)}button:d
 .express{position:absolute;bottom:100%;right:2%;width:min(48vw,920px);aspect-ratio:2172/298;background:url(ASSET_ROOT/img/express.webp) center/contain no-repeat;filter:drop-shadow(0 4px 9px #020819)}
 .express:after{content:'';position:absolute;right:2.4%;top:32%;width:3%;aspect-ratio:1;border-radius:100%;background:#ffedbd;box-shadow:0 0 15px 5px #ffce63,0 0 54px 16px #ffb83999;opacity:.5}
 @media(prefers-reduced-motion:no-preference){
+  .village:before{transition:opacity .55s ease-out}
   .express{animation:arrive 2.8s cubic-bezier(.14,.65,.2,1) both}
   .express:after{animation:glow 3s ease-in-out infinite alternate}
   .stub{transition:transform .42s cubic-bezier(.23,1,.32,1),opacity .42s}
@@ -54,7 +56,7 @@ button:hover{background:#29527b}button:active{transform:translateY(1px)}button:d
 @keyframes arrive{from{transform:translateX(-92vw)}}@keyframes leave{to{transform:translateX(110%)}}@keyframes glow{to{opacity:.95}}@keyframes curtain{to{opacity:1}}
 @media(max-width:920px),(max-aspect-ratio:1/1){
   main{padding: max(32px,6svh) 5vw max(106px,19vw);align-items:center}
-  .village{background-position:80% top}.village:after{background:linear-gradient(#07132d44,#05153755 30%,#040c22b5 75%,#05112bd9)}
+  .village,.village:before{background-position:80% top}.village:after{background:linear-gradient(#07132d44,#05153755 30%,#040c22b5 75%,#05112bd9)}
   header,.pass,.guide{width:min(470px,100%)}h1{width:min(54vw,31svh,280px)}
   .pass{grid-template-columns:1fr 54px}.pass:before,.pass:after{right:45px}.ticket{padding:18px 17px 16px}.route{font-size:21px}
   .stub strong{font-size:15px}.stub:after{width:25px}.guide{font-size:13px;margin-top:14px}.line small{font-size:10px}

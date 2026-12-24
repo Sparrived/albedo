@@ -1,8 +1,10 @@
 """Run from scripts/: python -m nightline.service migrate|web|bot|worker."""
 import argparse
+import base64
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 import gzip
+import hashlib
 import hmac
 import logging
 import os
@@ -181,31 +183,57 @@ def make_app(cfg, *, internal=False):
 
         return app
 
+    def read_script(name):
+        code = Path(__file__).with_name(name).read_text(encoding='utf8').replace('\r\n', '\n')
+        if '</script' in code.lower():
+            raise ValueError(f'{name} contains </script')
+        digest = base64.b64encode(hashlib.sha256(code.encode('utf8')).digest()).decode('ascii')
+        raw = code.encode('utf8')
+        return code, f"'sha256-{digest}'", raw, gzip.compress(raw, mtime=0)
+
     prefix = f'/{s.year}/'
     assets = dict(annual.online_assets())
     asset_root = next(path.removesuffix('/book.js') for path in assets if path.endswith('/book.js'))
+    images_js, images_hash, images_raw, images_gz = read_script('images.js')
+    station_js, station_hash, station_raw, station_gz = read_script('station.js')
     landing = (Path(__file__).with_name('station.html').read_text(encoding='utf8')
                .replace('YEAR', str(s.year)).replace('ASSET_ROOT', asset_root))
+    cdn_font = f'{cfg.image_origin}{prefix}{asset_root}/fonts/serif-400.woff2' if cfg.image_origin else ''
+    cdn_station_font = f'{cfg.image_origin}{prefix}{asset_root}/fonts/station-serif.woff2' if cfg.image_origin else ''
     if cfg.image_origin:
-        cdn_font = f'{cfg.image_origin}{prefix}{asset_root}/fonts/serif-400.woff2'
         css_key = f'{asset_root}/book.css'
         assets[css_key] = assets[css_key].decode('utf-8').replace(
             "src:url(fonts/serif-400.woff2) format('woff2')",
             f"src:url({cdn_font}) format('woff2'),url(fonts/serif-400.woff2) format('woff2')", 1
         ).encode('utf-8')
         landing = landing.replace(
-            f"src:url({asset_root}/fonts/serif-400.woff2) format('woff2')",
-            f"src:url({cdn_font}) format('woff2'),url({asset_root}/fonts/serif-400.woff2) format('woff2')", 1
+            f"src:url({asset_root}/fonts/station-serif.woff2) format('woff2')",
+            f"src:url({cdn_station_font}) format('woff2'),url({asset_root}/fonts/station-serif.woff2) format('woff2')", 1
         )
     compressed = {k:gzip.compress(v, mtime=0) for k,v in assets.items() if k.endswith(('.js','.css'))}
+    link_headers = {'Link': f'<{cfg.image_origin}>; rel=preconnect; crossorigin'} if cfg.image_origin else {}
 
-    def image_route(html, names):
-        loader = (f'<script src="images.js" data-root="{prefix}{asset_root}/img/" '
-                  f'data-origin="{cfg.image_origin}" data-images="{names}"></script>')
-        if names == pictures:
-            loader = (f'<link rel="preload" as="style" href="{asset_root}/book.css">'
-                      f'<link rel="modulepreload" href="{asset_root}/book.js">'+loader)
-        out = (html.replace("img-src 'self'", "img-src 'self' blob:", 1)
+    def image_route(html, names, *, inline_station=False):
+        preconnect = f'<link rel="preconnect" href="{cfg.image_origin}" crossorigin>' if cfg.image_origin else ''
+        icon = '<link rel="icon" href="favicon.svg" type="image/svg+xml">'
+        if inline_station:
+            font_href = cdn_station_font or f'{asset_root}/fonts/station-serif.woff2'
+            font_preload = f'<link rel="preload" as="font" type="font/woff2" href="{font_href}" crossorigin>'
+            warm_attr = f' data-warm-font="{cdn_font}"' if cdn_font else ''
+            loader = (f'{icon}{preconnect}{font_preload}'
+                      f'<script data-root="{prefix}{asset_root}/img/" '
+                      f'data-origin="{cfg.image_origin}" data-images="{names}"{warm_attr}>{images_js}</script>')
+            out = (html.replace("script-src 'self'", f"script-src {images_hash} {station_hash}", 1)
+                   .replace('<script src="station.js"></script>', f'<script>{station_js}</script>', 1))
+        else:
+            font_href = cdn_font or f'{asset_root}/fonts/serif-400.woff2'
+            font_preload = f'<link rel="preload" as="font" type="font/woff2" href="{font_href}" crossorigin>'
+            loader = (f'{icon}{preconnect}{font_preload}<link rel="preload" as="style" href="{asset_root}/book.css">'
+                      f'<link rel="modulepreload" href="{asset_root}/book.js">'
+                      f'<script data-root="{prefix}{asset_root}/img/" '
+                      f'data-origin="{cfg.image_origin}" data-images="{names}">{images_js}</script>')
+            out = html.replace("script-src 'self'", f"script-src 'self' {images_hash}", 1)
+        out = (out.replace("img-src 'self'", "img-src 'self' blob:", 1)
                .replace("connect-src 'none'", "connect-src 'self'", 1)
                .replace("connect-src 'self'", f"connect-src 'self' {cfg.image_origin}".strip(), 1)
                .replace('<title>', loader+'<title>', 1))
@@ -217,19 +245,32 @@ def make_app(cfg, *, internal=False):
         return out
 
     pictures = ' '.join(Path(k).stem for k in assets if k.endswith('.webp') and not Path(k).stem.startswith('compact-'))
-    landing = image_route(landing, 'logotype village express')
+    landing = image_route(landing, 'logotype village express', inline_station=True)
+
+    FAVICON = b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="#08102b"/><path d="M19 6a10 10 0 1 0 7 17 8 8 0 1 1-7-17Z" fill="#ffe0a5"/></svg>'
+
+    @app.get(prefix+'favicon.svg')
+    def favicon():
+        return Response(FAVICON, mimetype='image/svg+xml', headers={'Cache-Control':'public, max-age=86400'})
+
+    def serve_js(raw, gz):
+        headers = {'Cache-Control':'public, max-age=3600', 'Vary':'Accept-Encoding'}
+        if request.accept_encodings['gzip'] > 0:
+            headers['Content-Encoding'] = 'gzip'
+            return Response(gz, mimetype='text/javascript', headers=headers)
+        return Response(raw, mimetype='text/javascript', headers=headers)
 
     @app.get(prefix+'images.js')
     def images_script():
-        return Response(Path(__file__).with_name('images.js').read_bytes(), mimetype='text/javascript')
+        return serve_js(images_raw, images_gz)
 
     @app.get(prefix)
     def station():
-        return landing
+        return Response(landing, mimetype='text/html', headers=link_headers)
 
     @app.get(prefix+'station.js')
     def station_script():
-        return Response(Path(__file__).with_name('station.js').read_bytes(), mimetype='text/javascript')
+        return serve_js(station_raw, station_gz)
 
     @app.get(prefix+'assets/<path:name>')
     def asset(name):
@@ -269,7 +310,7 @@ def make_app(cfg, *, internal=False):
         # Bind previously generated documents to the current build without rewriting any chat text.
         html = re.sub(r'(<(?:link rel="stylesheet" href|script type="module" src)=")assets/[a-f0-9]+/book\.',
                       rf'\g<1>{asset_root}/book.', html)
-        return image_route(html, pictures)
+        return Response(image_route(html, pictures), mimetype='text/html', headers=link_headers)
 
     return app
 
@@ -285,14 +326,17 @@ def process_one(cfg, archive, db, bridge=None, config=None):
             raise ValueError('AI 未启用或授权已失效')
         return annual.albedo_call(bridge, config, prompt, data)
 
+    t0 = time.monotonic()
     try:
         if job['attempts'] > 3:
             raise RuntimeError('任务租约多次超期')
         rows, audit = annual.collect(archive, db, store.group, job['user_id'], store.year, store.cutoff)
         html = generate(cfg, job['user_id'], rows, audit, model if job['edition']=='ai' else None)
     except Exception as exc:
-        log.warning('生成未通过：%s', type(exc).__name__)
+        log.warning('生成未通过（%.1fs）：%s', time.monotonic() - t0, type(exc).__name__)
         html = None
+    else:
+        log.info('生成完成（%.1fs，%d 条消息）', time.monotonic() - t0, len(rows))
     store.finish(job, html)
     return True
 
@@ -307,6 +351,7 @@ def generate(cfg, user, rows, audit, model):
 
 
 def main():
+    logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
     parser = argparse.ArgumentParser()
     parser.add_argument('mode', choices=('migrate','bot','web','worker'))
     mode = parser.parse_args().mode
@@ -318,6 +363,7 @@ def main():
         db = Path(os.environ['ALBEDO_ANNUAL_SQLITE'])
         bridge = Path(os.environ['ALBEDO_ANNUAL_BRIDGE']) if cfg.ai else None
         config = Path(os.environ['ALBEDO_ANNUAL_CONFIG']) if cfg.ai else None
+        log.info('worker 启动：persona=%s group=%s year=%s ai=%s', cfg.store.persona, cfg.store.group, cfg.store.year, cfg.ai)
         while True:
             try:
                 if process_one(cfg, archive, db, bridge, config):
@@ -328,7 +374,7 @@ def main():
     else:
         internal = mode == 'bot'
         serve(make_app(cfg, internal=internal), host='127.0.0.1', port=8941 if internal else 8942,
-              threads=4, max_request_body_size=2048, expose_tracebacks=False)
+              threads=8, max_request_body_size=2048, expose_tracebacks=False)
 
 
 if __name__ == '__main__':
