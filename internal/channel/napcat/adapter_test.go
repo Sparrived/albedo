@@ -10,12 +10,15 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/gorilla/websocket"
 
 	"github.com/Sparrived/albedo/internal/config"
+	"github.com/Sparrived/albedo/internal/core"
+	"github.com/Sparrived/albedo/internal/memory"
 )
 
 func TestSplitForDeliveryAndTypingDelay(t *testing.T) {
@@ -467,5 +470,280 @@ func TestParseSegmentsFileAudioAndVideo(t *testing.T) {
 	text, media, _, _, _ := a.parseSegments(context.Background(), raw, "", "1")
 	if text != "[文件: voice.m4a]" || len(media) != 0 {
 		t.Fatalf("expected file placeholder for undecodable audio, got text=%q media=%+v", text, media)
+	}
+}
+
+func newScriptedNapCat(t *testing.T, handler func(action string, params map[string]any) map[string]any) *Adapter {
+	t.Helper()
+	upgrader := websocket.Upgrader{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		for {
+			_, data, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			var req struct {
+				Action string         `json:"action"`
+				Params map[string]any `json:"params"`
+				Echo   string         `json:"echo"`
+			}
+			if json.Unmarshal(data, &req) != nil {
+				continue
+			}
+			resp := handler(req.Action, req.Params)
+			if resp == nil {
+				resp = map[string]any{"status": "ok", "retcode": 0, "data": map[string]any{}}
+			}
+			resp["echo"] = req.Echo
+			out, _ := json.Marshal(resp)
+			_ = conn.WriteMessage(websocket.TextMessage, out)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+	if err != nil {
+		t.Fatalf("dial scripted napcat: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+
+	a := &Adapter{
+		cacheDir: t.TempDir(),
+		logger:   slog.Default(),
+		conn:     conn,
+		pending:  make(map[string]chan onebotResp),
+	}
+	go func() {
+		for {
+			_, data, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			var resp onebotResp
+			if json.Unmarshal(data, &resp) != nil || resp.Echo == "" {
+				continue
+			}
+			a.pendMu.Lock()
+			ch := a.pending[resp.Echo]
+			delete(a.pending, resp.Echo)
+			a.pendMu.Unlock()
+			if ch != nil {
+				ch <- resp
+			}
+		}
+	}()
+	return a
+}
+
+func TestTempPrivateMessageResolvesRealSpeakerAndRespectsConfig(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.DataDir = dir
+	cfg.HomeDir = filepath.Join(dir, "home")
+	cfg.Loop.PrivateDebounceMs = 0
+	cfg.NapCat.SelfID = "3385516316"
+	cfg.NapCat.MasterID = "2388389247"
+	cfg.NapCat.AllowedGroups = []string{"1057020972"}
+	cfg.NapCat.AllowAllPrivate = true
+
+	store, err := memory.OpenStore(dir)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	ws, err := memory.NewWorkspace(cfg.DataDir, cfg.HomeDir)
+	if err != nil {
+		t.Fatalf("new workspace: %v", err)
+	}
+	being := core.NewBeing(cfg, nil, ws, store, slog.Default())
+
+	a := newScriptedNapCat(t, func(action string, params map[string]any) map[string]any {
+		switch action {
+		case "get_group_member_info":
+			if idString(params["group_id"]) == "1057020972" && idString(params["user_id"]) == "2364852749" {
+				return map[string]any{
+					"status":  "ok",
+					"retcode": 0,
+					"data": map[string]any{
+						"group_id": 1057020972,
+						"user_id":  2364852749,
+						"card":     "L.轩宝-遇健",
+						"nickname": "轩宝",
+					},
+				}
+			}
+		case "get_stranger_info":
+			if idString(params["user_id"]) == "777001" {
+				return map[string]any{
+					"status":  "ok",
+					"retcode": 0,
+					"data":    map[string]any{"user_id": 777001, "nickname": "路人甲"},
+				}
+			}
+		}
+		return map[string]any{"status": "failed", "retcode": 1200, "message": "not found"}
+	})
+	a.cfg = cfg.NapCat
+	a.being = being
+	a.allowedGroups = map[string]bool{"1057020972": true}
+	a.allowedPrivate = map[string]bool{"2388389247": true}
+	a.selfID.Store(cfg.NapCat.SelfID)
+
+	// 1. Real temp private message with NapCat's placeholder nickname="临时会话".
+	rawTemp := []byte(`{
+		"post_type":"message","message_type":"private","sub_type":"group","temp_source":0,
+		"group_id":1057020972,"user_id":2364852749,"self_id":3385516316,"message_id":901,
+		"sender":{"user_id":2364852749,"nickname":"临时会话","card":""},
+		"raw_message":"月白 抱歉哈，我先发初版",
+		"message":[{"type":"text","data":{"text":"月白 抱歉哈，我先发初版"}}]
+	}`)
+	a.handleMessageEvent(context.Background(), rawTemp)
+
+	if got := a.cachedUserGroup("2364852749"); got != "1057020972" {
+		t.Fatalf("expected temp group 1057020972 cached, got %q", got)
+	}
+	if got := a.cachedUserName("2364852749"); got != "L.轩宝-遇健" {
+		t.Fatalf("expected resolved group card L.轩宝-遇健, got %q", got)
+	}
+
+	// 2. NapCat fallback dummy group_id=284840486 must NOT be cached as a real group,
+	//    and speaker name should fall back cleanly to get_stranger_info.
+	rawFallback := []byte(`{
+		"post_type":"message","message_type":"private","sub_type":"group","temp_source":0,
+		"group_id":284840486,"user_id":777001,"self_id":3385516316,"message_id":902,
+		"sender":{"user_id":777001,"nickname":"临时会话","card":""},
+		"raw_message":"你好月白",
+		"message":[{"type":"text","data":{"text":"你好月白"}}]
+	}`)
+	a.handleMessageEvent(context.Background(), rawFallback)
+
+	if got := a.cachedUserGroup("777001"); got != "" {
+		t.Fatalf("NapCat placeholder group 284840486 must not be cached, got %q", got)
+	}
+	if got := a.cachedUserName("777001"); got != "路人甲" {
+		t.Fatalf("expected stranger nickname 路人甲, got %q", got)
+	}
+
+	// 3. When AllowAllPrivate is false, non-whitelisted strangers stay blocked.
+	a.cfg.AllowAllPrivate = false
+	rawBlocked := []byte(`{
+		"post_type":"message","message_type":"private","sub_type":"group","temp_source":0,
+		"group_id":1057020972,"user_id":888002,"self_id":3385516316,"message_id":903,
+		"sender":{"user_id":888002,"nickname":"陌生人"},
+		"raw_message":"能收到吗",
+		"message":[{"type":"text","data":{"text":"能收到吗"}}]
+	}`)
+	a.handleMessageEvent(context.Background(), rawBlocked)
+	if got := a.cachedUserGroup("888002"); got != "" {
+		t.Fatalf("blocked stranger must not populate temp group cache, got %q", got)
+	}
+}
+
+func TestSendPrivateRetriesWithVerifiedTempGroupAndNeverLeaksUnverified(t *testing.T) {
+	type callRec struct {
+		action  string
+		userID  string
+		groupID string
+	}
+	var mu sync.Mutex
+	var calls []callRec
+
+	a := newScriptedNapCat(t, func(action string, params map[string]any) map[string]any {
+		uid := idString(params["user_id"])
+		gid := idString(params["group_id"])
+		mu.Lock()
+		calls = append(calls, callRec{action: action, userID: uid, groupID: gid})
+		mu.Unlock()
+
+		switch action {
+		case "send_private_msg", "send_private_forward_msg":
+			if gid == "" {
+				return map[string]any{
+					"status":  "failed",
+					"retcode": 1200,
+					"message": `EventChecker Failed: {"result":16,"errMsg":"发送失败，请先添加对方为好友"}`,
+				}
+			}
+			return map[string]any{"status": "ok", "retcode": 0, "data": map[string]any{"message_id": 42}}
+		case "get_group_member_info":
+			if gid == "1057020972" && uid == "2364852749" {
+				return map[string]any{"status": "ok", "retcode": 0, "data": map[string]any{"group_id": 1057020972, "user_id": 2364852749}}
+			}
+			return map[string]any{"status": "failed", "retcode": 1200, "message": "not member"}
+		}
+		return map[string]any{"status": "ok", "retcode": 0}
+	})
+	a.cfg.AllowedGroups = []string{"1057020972"}
+	a.allowedGroups = map[string]bool{"1057020972": true}
+	a.being = &core.Being{Config: config.Default()}
+
+	// Verified group member: retries with verified group_id and succeeds.
+	mid, err := a.sendSegments(context.Background(), false, "2364852749", []map[string]any{{"type": "text", "data": map[string]any{"text": "收到啦"}}})
+	if err != nil || mid != "42" {
+		t.Fatalf("expected temp-session retry to succeed with msg_id=42, got mid=%q err=%v", mid, err)
+	}
+	if err := a.sendForwardText(context.Background(), false, "2364852749", "长正文"); err != nil {
+		t.Fatalf("expected forward temp-session retry to succeed, got %v", err)
+	}
+
+	// Non-member / hallucinated user_id: MUST NOT retry with group_id (avoids NapCat public-group fallback).
+	mu.Lock()
+	before := len(calls)
+	mu.Unlock()
+	if _, err := a.sendSegments(context.Background(), false, "999999999", []map[string]any{{"type": "text", "data": map[string]any{"text": "hi"}}}); err == nil {
+		t.Fatalf("expected error for non-member stranger")
+	}
+	mu.Lock()
+	afterCalls := append([]callRec(nil), calls[before:]...)
+	mu.Unlock()
+	for _, c := range afterCalls {
+		if c.action == "send_private_msg" && c.groupID != "" {
+			t.Fatalf("must never attach group_id for unverified user: %+v", afterCalls)
+		}
+	}
+}
+
+func TestReplyFromGetMsgTempPrivateIsolation(t *testing.T) {
+	a := &Adapter{cacheDir: t.TempDir()}
+	a.rememberUserName("2364852749", "L.轩宝-遇健")
+
+	// Temp private message carries message_type="private" AND non-zero source group_id.
+	tempPayload := json.RawMessage(`{
+		"message_type": "private",
+		"sub_type": "group",
+		"group_id": 1057020972,
+		"user_id": 2364852749,
+		"sender": {"user_id": 2364852749, "nickname": "临时会话"},
+		"message": [{"type": "text", "data": {"text": "这是初版作文"}}]
+	}`)
+
+	summary, _, self := a.replyFromGetMsg(context.Background(), tempPayload, "3385516316", "qq:private:2364852749")
+	if self || summary != "L.轩宝-遇健: 这是初版作文" {
+		t.Fatalf("temp private quote should resolve in its own DM, got summary=%q self=%v", summary, self)
+	}
+
+	// Same temp DM payload must NEVER leak into its source group channel.
+	if s, imgs, rep := a.replyFromGetMsg(context.Background(), tempPayload, "3385516316", "qq:group:1057020972"); s != "" || imgs != nil || rep {
+		t.Fatalf("temp private quote leaked into group: s=%q imgs=%v rep=%v", s, imgs, rep)
+	}
+
+	// Bot's own private reply to user 111 must not be quotable inside user 222's private chat.
+	botDM := json.RawMessage(`{
+		"message_type": "private",
+		"user_id": 3385516316,
+		"target_id": 111,
+		"sender": {"user_id": 3385516316, "nickname": "月白"},
+		"message": [{"type": "text", "data": {"text": "只给111看的话"}}]
+	}`)
+	if s, _, rep := a.replyFromGetMsg(context.Background(), botDM, "3385516316", "qq:private:111"); !rep || !strings.Contains(s, "只给111看的话") {
+		t.Fatalf("expected bot reply to be quotable in target user's DM, got s=%q rep=%v", s, rep)
+	}
+	if s, _, rep := a.replyFromGetMsg(context.Background(), botDM, "3385516316", "qq:private:222"); s != "" || rep {
+		t.Fatalf("bot DM to 111 leaked into 222's DM: s=%q rep=%v", s, rep)
 	}
 }

@@ -32,9 +32,11 @@ import (
 )
 
 const (
-	maxMediaDownloadBytes = 20 << 20
-	maxVideoDownloadBytes = 100 << 20
-	maxInlineMediaBytes   = 12 << 20 // base64 内联后约 16MB，贴近上游请求体上限
+	maxMediaDownloadBytes     = 20 << 20
+	maxVideoDownloadBytes     = 100 << 20
+	maxInlineMediaBytes       = 12 << 20 // base64 内联后约 16MB，贴近上游请求体上限
+	napcatTempFallbackGroupID = "284840486"
+	napcatTempPlaceholderName = "临时会话"
 )
 
 // 聊天里当文件发来的音视频按扩展名走原生多模态输入，其余仍当普通文件。
@@ -56,6 +58,10 @@ type Adapter struct {
 	annual         annualConfig
 	annualBusy     sync.Map
 	annualCount    atomic.Int32
+
+	tempMu     sync.RWMutex
+	tempGroups map[string]string // userID -> observed real groupID for temp session fallback
+	userNames  map[string]string // userID -> cached non-placeholder display name
 
 	connMu  sync.Mutex
 	conn    *websocket.Conn
@@ -264,11 +270,15 @@ func (a *Adapter) handleNoticeEvent(raw []byte) {
 		}
 		chID = "qq:private:" + senderID
 	}
+	name := a.cachedUserName(senderID)
+	if name == "" {
+		name = senderID
+	}
 	a.being.Submit(core.Event{
 		ID:              fmt.Sprintf("qq:poke:%s:%d", senderID, time.Now().UnixNano()),
 		Source:          "qq",
 		Channel:         chID,
-		Actor:           core.Actor{ID: senderID, Name: senderID, IsMaster: senderID == strings.TrimSpace(a.cfg.MasterID)},
+		Actor:           core.Actor{ID: senderID, Name: name, IsMaster: senderID == strings.TrimSpace(a.cfg.MasterID), IsBot: a.knownBots[senderID]},
 		Kind:            "poke",
 		Content:         "戳了你一下",
 		AddressedToSelf: true,
@@ -279,9 +289,11 @@ func (a *Adapter) handleNoticeEvent(raw []byte) {
 func (a *Adapter) handleMessageEvent(ctx context.Context, raw []byte) {
 	var ev struct {
 		MessageType string          `json:"message_type"`
+		SubType     string          `json:"sub_type"`
 		MessageID   any             `json:"message_id"`
 		UserID      any             `json:"user_id"`
 		GroupID     any             `json:"group_id"`
+		TempSource  any             `json:"temp_source"`
 		SelfID      any             `json:"self_id"`
 		RawMessage  string          `json:"raw_message"`
 		Message     json.RawMessage `json:"message"`
@@ -321,6 +333,7 @@ func (a *Adapter) handleMessageEvent(ctx context.Context, raw []byte) {
 	}
 
 	var chID string
+	var tempGID string
 	addressed := false
 	switch ev.MessageType {
 	case "group":
@@ -331,10 +344,20 @@ func (a *Adapter) handleMessageEvent(ctx context.Context, raw []byte) {
 		if len(a.allowedGroups) > 0 && !a.allowedGroups[gid] {
 			return
 		}
+		a.rememberUserGroup(uid, gid)
 		chID = "qq:group:" + gid
 	case "private":
 		if !a.cfg.AllowAllPrivate && !a.allowedPrivate[uid] {
+			if a.logger != nil {
+				a.logger.Debug("private message ignored by whitelist", "user_id", uid, "sub_type", ev.SubType)
+			}
 			return
+		}
+		if ev.SubType == "group" || ev.TempSource != nil {
+			if gid := idString(ev.GroupID); isRealTempGroupID(gid) {
+				tempGID = gid
+				a.rememberUserGroup(uid, gid)
+			}
 		}
 		chID = "qq:private:" + uid
 		addressed = true
@@ -346,8 +369,10 @@ func (a *Adapter) handleMessageEvent(ctx context.Context, raw []byte) {
 	if speaker == "" {
 		speaker = strings.TrimSpace(ev.Sender.Nickname)
 	}
-	if speaker == "" {
-		speaker = uid
+	if speaker == "" || speaker == napcatTempPlaceholderName {
+		speaker = a.resolveTempSpeakerName(ctx, uid, tempGID)
+	} else {
+		a.rememberUserName(uid, speaker)
 	}
 
 	content, media, segAddressed, mentionedOther, replyID := a.parseSegments(ctx, ev.Message, ev.RawMessage, self)
@@ -1074,11 +1099,13 @@ func (a *Adapter) fetchReplySummary(ctx context.Context, msgID, selfID, chID str
 // reply in a private chat) is dropped entirely so cross-group content never leaks.
 func (a *Adapter) replyFromGetMsg(ctx context.Context, data json.RawMessage, selfID, chID string) (string, []string, bool) {
 	var payload struct {
-		RawMessage string          `json:"raw_message"`
-		Message    json.RawMessage `json:"message"`
-		UserID     any             `json:"user_id"`
-		GroupID    any             `json:"group_id"`
-		Sender     struct {
+		MessageType string          `json:"message_type"`
+		RawMessage  string          `json:"raw_message"`
+		Message     json.RawMessage `json:"message"`
+		UserID      any             `json:"user_id"`
+		TargetID    any             `json:"target_id"`
+		GroupID     any             `json:"group_id"`
+		Sender      struct {
 			UserID   any    `json:"user_id"`
 			Nickname string `json:"nickname"`
 			Card     string `json:"card"`
@@ -1088,7 +1115,7 @@ func (a *Adapter) replyFromGetMsg(ctx context.Context, data json.RawMessage, sel
 		return "", nil, false
 	}
 	groupID := idString(payload.GroupID)
-	if !replyChannelMatches(chID, groupID) {
+	if !replyChannelMatches(chID, payload.MessageType, groupID) {
 		return "", nil, false
 	}
 	senderID := idString(payload.Sender.UserID)
@@ -1096,12 +1123,23 @@ func (a *Adapter) replyFromGetMsg(ctx context.Context, data json.RawMessage, sel
 		senderID = idString(payload.UserID)
 	}
 	repliedToSelf := selfID != "" && senderID == selfID
-	if strings.HasPrefix(chID, "qq:private:") && !repliedToSelf && chID != "qq:private:"+senderID {
-		return "", nil, false
+	if strings.HasPrefix(chID, "qq:private:") {
+		if repliedToSelf {
+			if targetID := idString(payload.TargetID); targetID != "" && targetID != "0" && chID != "qq:private:"+targetID {
+				return "", nil, false
+			}
+		} else if chID != "qq:private:"+senderID {
+			return "", nil, false
+		}
 	}
 	who := payload.Sender.Card
 	if who == "" {
 		who = payload.Sender.Nickname
+	}
+	if who == napcatTempPlaceholderName {
+		if cached := a.cachedUserName(senderID); cached != "" {
+			who = cached
+		}
 	}
 
 	text, images, ok := a.replySegments(ctx, payload.Message)
@@ -1115,13 +1153,26 @@ func (a *Adapter) replyFromGetMsg(ctx context.Context, data json.RawMessage, sel
 }
 
 // replyChannelMatches reports whether a quoted message belongs to the current channel.
-func replyChannelMatches(chID, groupID string) bool {
+// Temp private messages in NapCat carry message_type="private" alongside a non-zero
+// source group_id; checking message_type keeps them valid in private chats while
+// preventing them from ever leaking into the source group.
+func replyChannelMatches(chID, msgType, groupID string) bool {
 	isGroup, id, err := parseQQChannel(chID)
 	if err != nil || id == "" {
 		return false
 	}
+	msgType = strings.TrimSpace(strings.ToLower(msgType))
 	if !isGroup {
+		if msgType == "private" {
+			return true
+		}
+		if msgType == "group" {
+			return false
+		}
 		return groupID == "" || groupID == "0"
+	}
+	if msgType == "private" {
+		return false
 	}
 	return id == groupID
 }
@@ -1618,6 +1669,20 @@ func (a *Adapter) sendSegments(ctx context.Context, isGroup bool, targetID strin
 		}
 	}
 	resp, err := a.callAPI(ctx, action, params)
+	if err != nil && !isGroup && isTempSessionRequiredErr(err) {
+		if gid := a.resolveVerifiedTempGroup(ctx, targetID); gid != "" {
+			retryParams := map[string]any{
+				"user_id":  toIntOrString(targetID),
+				"group_id": toIntOrString(gid),
+				"message":  segs,
+			}
+			if rresp, rerr := a.callAPI(ctx, action, retryParams); rerr == nil {
+				resp, err = rresp, nil
+			} else {
+				err = rerr
+			}
+		}
+	}
 	if err != nil {
 		return "", err
 	}
@@ -1658,7 +1723,181 @@ func (a *Adapter) sendForwardText(ctx context.Context, isGroup bool, targetID, t
 		params = map[string]any{"group_id": toIntOrString(targetID), "messages": nodes}
 	}
 	_, err := a.callAPI(ctx, action, params)
+	if err != nil && !isGroup && isTempSessionRequiredErr(err) {
+		if gid := a.resolveVerifiedTempGroup(ctx, targetID); gid != "" {
+			retryParams := map[string]any{
+				"user_id":  toIntOrString(targetID),
+				"group_id": toIntOrString(gid),
+				"messages": nodes,
+			}
+			_, err = a.callAPI(ctx, action, retryParams)
+		}
+	}
 	return err
+}
+
+func isRealTempGroupID(gid string) bool {
+	gid = strings.TrimSpace(gid)
+	return gid != "" && gid != "0" && gid != napcatTempFallbackGroupID
+}
+
+func (a *Adapter) rememberUserGroup(uid, gid string) {
+	uid = strings.TrimSpace(uid)
+	if uid == "" || !isRealTempGroupID(gid) {
+		return
+	}
+	a.tempMu.Lock()
+	if a.tempGroups == nil {
+		a.tempGroups = make(map[string]string)
+	}
+	a.tempGroups[uid] = strings.TrimSpace(gid)
+	a.tempMu.Unlock()
+}
+
+func (a *Adapter) cachedUserGroup(uid string) string {
+	a.tempMu.RLock()
+	gid := a.tempGroups[strings.TrimSpace(uid)]
+	a.tempMu.RUnlock()
+	return gid
+}
+
+func (a *Adapter) rememberUserName(uid, name string) {
+	uid = strings.TrimSpace(uid)
+	name = strings.TrimSpace(name)
+	if uid == "" || name == "" || name == napcatTempPlaceholderName {
+		return
+	}
+	a.tempMu.Lock()
+	if a.userNames == nil {
+		a.userNames = make(map[string]string)
+	}
+	a.userNames[uid] = name
+	a.tempMu.Unlock()
+}
+
+func (a *Adapter) cachedUserName(uid string) string {
+	a.tempMu.RLock()
+	name := a.userNames[strings.TrimSpace(uid)]
+	a.tempMu.RUnlock()
+	return name
+}
+
+// resolveTempSpeakerName recovers a real display name when NapCat sends a group temp
+// message with an empty or placeholder ("临时会话") sender nickname.
+func (a *Adapter) resolveTempSpeakerName(ctx context.Context, uid, gid string) string {
+	if cached := a.cachedUserName(uid); cached != "" {
+		return cached
+	}
+	if isRealTempGroupID(gid) {
+		reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		resp, err := a.callAPI(reqCtx, "get_group_member_info", map[string]any{
+			"group_id": toIntOrString(gid),
+			"user_id":  toIntOrString(uid),
+		})
+		cancel()
+		if err == nil && len(resp.Data) > 0 {
+			var m struct {
+				Card     string `json:"card"`
+				Nickname string `json:"nickname"`
+			}
+			if json.Unmarshal(resp.Data, &m) == nil {
+				name := strings.TrimSpace(m.Card)
+				if name == "" {
+					name = strings.TrimSpace(m.Nickname)
+				}
+				if name != "" && name != napcatTempPlaceholderName {
+					a.rememberUserName(uid, name)
+					return name
+				}
+			}
+		}
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	resp, err := a.callAPI(reqCtx, "get_stranger_info", map[string]any{
+		"user_id": toIntOrString(uid),
+	})
+	cancel()
+	if err == nil && len(resp.Data) > 0 {
+		var u struct {
+			Nickname string `json:"nickname"`
+		}
+		if json.Unmarshal(resp.Data, &u) == nil {
+			if name := strings.TrimSpace(u.Nickname); name != "" && name != napcatTempPlaceholderName {
+				a.rememberUserName(uid, name)
+				return name
+			}
+		}
+	}
+	return uid
+}
+
+func (a *Adapter) isGroupMember(ctx context.Context, gid, uid string) bool {
+	if !isRealTempGroupID(gid) || strings.TrimSpace(uid) == "" {
+		return false
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	resp, err := a.callAPI(reqCtx, "get_group_member_info", map[string]any{
+		"group_id": toIntOrString(gid),
+		"user_id":  toIntOrString(uid),
+		"no_cache": true,
+	})
+	if err != nil || resp.Status != "ok" || resp.RetCode != 0 || len(resp.Data) == 0 {
+		return false
+	}
+	var member struct {
+		GroupID any `json:"group_id"`
+		UserID  any `json:"user_id"`
+	}
+	if json.Unmarshal(resp.Data, &member) != nil {
+		return false
+	}
+	return idString(member.UserID) == uid && idString(member.GroupID) == gid
+}
+
+// resolveVerifiedTempGroup finds a group that uid actually belongs to before attaching
+// group_id to send_private_msg. Verifying membership prevents NapCat's peer resolver
+// from falling back to a public group send when a user_id cannot be resolved.
+func (a *Adapter) resolveVerifiedTempGroup(ctx context.Context, uid string) string {
+	tried := make(map[string]bool)
+	if gid := a.cachedUserGroup(uid); isRealTempGroupID(gid) {
+		tried[gid] = true
+		if a.isGroupMember(ctx, gid, uid) {
+			return gid
+		}
+	}
+	for _, raw := range a.cfg.AllowedGroups {
+		gid := strings.TrimSpace(raw)
+		if !isRealTempGroupID(gid) || tried[gid] {
+			continue
+		}
+		tried[gid] = true
+		if a.isGroupMember(ctx, gid, uid) {
+			a.rememberUserGroup(uid, gid)
+			return gid
+		}
+	}
+	for gid := range a.allowedGroups {
+		if !isRealTempGroupID(gid) || tried[gid] {
+			continue
+		}
+		tried[gid] = true
+		if a.isGroupMember(ctx, gid, uid) {
+			a.rememberUserGroup(uid, gid)
+			return gid
+		}
+	}
+	return ""
+}
+
+func isTempSessionRequiredErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "添加对方为好友") ||
+		strings.Contains(msg, "非好友") ||
+		strings.Contains(msg, "临时会话")
 }
 
 func (a *Adapter) callAPI(ctx context.Context, action string, params map[string]any) (onebotResp, error) {

@@ -256,6 +256,43 @@ func (g *Guard) DecideGroupBatch(ch string, batch []Event, now time.Time) (decis
 	return DecisionStoreOnly, botOnly, false, false
 }
 
+// DecidePrivateBatch enforces bounded bot-to-bot banter on private channels so
+// enabling non-whitelisted/temp private messages never triggers infinite ping-pong
+// loops with another bot. Human private messages always wake immediately.
+func (g *Guard) DecidePrivateBatch(ch string, batch []Event, now time.Time) (decision GroupDecision, botOnly bool) {
+	if len(batch) == 0 {
+		return DecisionStoreOnly, false
+	}
+	hasHuman := false
+	for _, ev := range batch {
+		if !ev.Actor.IsBot {
+			hasHuman = true
+			break
+		}
+	}
+	if hasHuman {
+		return DecisionRunMain, false
+	}
+	if IsStickerOnlyBatch(batch) {
+		return DecisionStoreOnly, true
+	}
+
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	st := g.stateLocked(ch)
+	if !st.botCooldownUntil.IsZero() {
+		if now.Before(st.botCooldownUntil) {
+			return DecisionStoreOnly, true
+		}
+		st.botChain = 0
+		st.botCooldownUntil = time.Time{}
+	}
+	if st.botChain >= g.opts.MaxBotChain {
+		return DecisionStoreOnly, true
+	}
+	return DecisionRunMain, true
+}
+
 // IsStickerOnlyBatch reports whether every event in batch contains only sticker media
 // (no text, no normal photo, no file, no poke).
 func IsStickerOnlyBatch(batch []Event) bool {
@@ -281,6 +318,16 @@ func IsStickerOnlyBatch(batch []Event) bool {
 // so casual group chatter doesn't trigger endless replies to every line.
 func (g *Guard) MarkSpoke(ch string, botOnlyTurn bool, addressedTurn bool, partnerTurn bool, partnerIDs []string, now time.Time) {
 	if !strings.Contains(ch, ":group:") {
+		if !botOnlyTurn {
+			return
+		}
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		st := g.stateLocked(ch)
+		st.botChain++
+		if st.botChain >= g.opts.MaxBotChain {
+			st.botCooldownUntil = now.Add(g.opts.BotChainCooldown)
+		}
 		return
 	}
 	g.mu.Lock()

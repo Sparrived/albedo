@@ -659,6 +659,7 @@ func (b *Being) ProcessBatch(ctx context.Context, batch []Event) {
 	botOnlyTurn := false
 	partnerTurn := false
 	isGroupMsg := strings.Contains(primary.Channel, ":group:") && (primary.Kind == "message" || primary.Kind == "poke")
+	isPrivateMsg := strings.Contains(primary.Channel, ":private:") && (primary.Kind == "message" || primary.Kind == "poke")
 
 	if isGroupMsg {
 		decision, botOnly, inConv, fromPartner := b.Guard.DecideGroupBatch(primary.Channel, batch, now.UTC())
@@ -678,6 +679,14 @@ func (b *Being) ProcessBatch(ctx context.Context, batch []Event) {
 			partnerTurn = false
 		case DecisionRunMain:
 		}
+	} else if isPrivateMsg {
+		decision, botOnly := b.Guard.DecidePrivateBatch(primary.Channel, batch, now.UTC())
+		botOnlyTurn = botOnly
+		if decision == DecisionStoreOnly {
+			return
+		}
+		directTrigger = true
+		partnerTurn = true
 	} else {
 		for _, ev := range batch {
 			if ev.AddressedToSelf || ev.DirectReply || strings.Contains(ev.Channel, ":private:") || ev.Source == "cli" {

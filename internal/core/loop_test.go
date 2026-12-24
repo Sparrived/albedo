@@ -652,3 +652,79 @@ func TestActiveBackgroundJobsInjectedIntoNextTurn(t *testing.T) {
 		t.Fatalf("expected turn 4 after completion NOT to include finished job, got:\n%s", prov.prompts[3])
 	}
 }
+
+func TestPrivateBotChainGuardPreventsPingPong(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.DataDir = dir
+	cfg.HomeDir = filepath.Join(dir, "home")
+	cfg.Guard.MaxBotChain = 2
+	cfg.Guard.BotChainCooldownSeconds = 600
+
+	store, err := memory.OpenStore(dir)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer store.Close()
+	ws, err := memory.NewWorkspace(cfg.DataDir, cfg.HomeDir)
+	if err != nil {
+		t.Fatalf("new workspace: %v", err)
+	}
+
+	replyCall := func(id, text string) *llm.ChatResult {
+		args, _ := json.Marshal(map[string]any{"text": text})
+		return &llm.ChatResult{
+			ToolCalls: []llm.ToolCall{{ID: id, Name: "send_message", Arguments: string(args)}},
+		}
+	}
+	prov := &scriptProvider{
+		replies: []*llm.ChatResult{
+			replyCall("c1", "不客气喵"),
+			replyCall("c2", "车票收好呀"),
+			replyCall("c3", "不应触发的第三轮"),
+			replyCall("c4", "轩宝我收到啦"),
+		},
+	}
+	being := core.NewBeing(cfg, prov, ws, store, nil)
+	tools.RegisterBuiltin(being)
+	ch := &mockChannel{}
+	being.RegisterChannel(ch)
+
+	now := time.Now().UTC()
+	botActor := core.Actor{ID: "3580583831", Name: "BOT yuki", IsBot: true}
+	for i, text := range []string{"谢谢月白！", "那我看完来夸你", "真的超好看！"} {
+		being.ProcessBatch(context.Background(), []core.Event{{
+			ID: "bot-dm-" + string(rune('1'+i)), Source: "qq", Channel: "qq:private:3580583831",
+			Actor: botActor, Kind: "message", Content: text, AddressedToSelf: true, Timestamp: now,
+		}})
+	}
+	if prov.calls != 2 {
+		t.Fatalf("expected private bot ping-pong to stop after MaxBotChain=2 replies, got %d LLM calls", prov.calls)
+	}
+
+	// Human stranger DM on another private channel is unaffected and wakes normally.
+	being.ProcessBatch(context.Background(), []core.Event{{
+		ID: "human-dm-1", Source: "qq", Channel: "qq:private:2364852749",
+		Actor: core.Actor{ID: "2364852749", Name: "L.轩宝-遇健", IsMaster: false, IsBot: false},
+		Kind:  "message", Content: "初版发你啦", AddressedToSelf: true, Timestamp: now,
+	}})
+	if prov.calls != 3 {
+		t.Fatalf("expected human stranger DM to wake LLM, got %d total calls", prov.calls)
+	}
+
+	// Guard resets cleanly once BotChainCooldown elapses.
+	g := core.NewGuard(core.GuardOptions{MaxBotChain: 2, BotChainCooldown: 10 * time.Minute})
+	botEv := []core.Event{{Channel: "qq:private:3580583831", Actor: botActor, Kind: "message", Content: "hi"}}
+	t0 := time.Date(2026, 12, 24, 21, 0, 0, 0, time.UTC)
+	if dec, botOnly := g.DecidePrivateBatch("qq:private:3580583831", botEv, t0); dec != core.DecisionRunMain || !botOnly {
+		t.Fatalf("turn 1 should run, got dec=%v botOnly=%v", dec, botOnly)
+	}
+	g.MarkSpoke("qq:private:3580583831", true, true, true, nil, t0)
+	g.MarkSpoke("qq:private:3580583831", true, true, true, nil, t0.Add(time.Second))
+	if dec, _ := g.DecidePrivateBatch("qq:private:3580583831", botEv, t0.Add(2*time.Minute)); dec != core.DecisionStoreOnly {
+		t.Fatalf("expected cooldown to suppress bot DM, got %v", dec)
+	}
+	if dec, _ := g.DecidePrivateBatch("qq:private:3580583831", botEv, t0.Add(11*time.Minute)); dec != core.DecisionRunMain {
+		t.Fatalf("expected cooldown expiry to reset bot DM guard, got %v", dec)
+	}
+}
