@@ -30,26 +30,29 @@ func (t *webFetchTool) Definition() llm.ToolDefinition {
 		Type: "function",
 		Function: llm.ToolFunction{
 			Name:        "web_fetch",
-			Description: "抓取一个网页或 API 的文本内容（自动清理 HTML 脚本/标签，适合读文章、看文档、查 JSON 状态）。",
+			Description: "抓取一个网页或 API 的文本内容（自动去除脚本/导航/页脚等噪声，适合读文章、看文档、查 JSON）。长页面可传 query 仅提取包含目标关键词的相关段落，大幅节省上下文。",
 			Parameters: schema(map[string]any{
 				"url":       map[string]any{"type": "string", "description": "http:// 或 https:// 地址"},
-				"max_chars": map[string]any{"type": "integer", "description": "最大返回字符数（默认 12000）"},
+				"query":     map[string]any{"type": "string", "description": "可选：只提取包含这些关键词的段落及相邻上下文（支持用 | 传多个关键词，OR 匹配）"},
+				"max_chars": map[string]any{"type": "integer", "description": "最大返回字符数（默认 8000，后台任务默认 6000，最大 20000）"},
 			}, "url"),
 		},
 	}
 }
 
 var (
-	scriptStyleRe = regexp.MustCompile(`(?is)<(script|style|noscript)[^>]*>.*?</(script|style|noscript)>`)
+	scriptStyleRe = regexp.MustCompile(`(?is)<(script|style|noscript|svg)[^>]*>.*?</(script|style|noscript|svg)>`)
+	boilerplateRe = regexp.MustCompile(`(?is)<(nav|header|footer|aside)[^>]*>.*?</(nav|header|footer|aside)>`)
 	htmlTagRe     = regexp.MustCompile(`<[^>]+>`)
 	multiSpaceRe  = regexp.MustCompile(`[ \t]+`)
-	multiNewline = regexp.MustCompile(`\n{3,}`)
-	githubRepoRe = regexp.MustCompile(`^https?://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/?$`)
+	multiNewline  = regexp.MustCompile(`\n{3,}`)
+	githubRepoRe  = regexp.MustCompile(`^https?://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/?$`)
 )
 
-func (t *webFetchTool) Execute(ctx context.Context, _ *core.TurnContext, raw json.RawMessage) core.ToolResult {
+func (t *webFetchTool) Execute(ctx context.Context, tc *core.TurnContext, raw json.RawMessage) core.ToolResult {
 	var args struct {
 		URL      string `json:"url"`
+		Query    string `json:"query"`
 		MaxChars int    `json:"max_chars"`
 	}
 	if err := json.Unmarshal(raw, &args); err != nil {
@@ -59,15 +62,27 @@ func (t *webFetchTool) Execute(ctx context.Context, _ *core.TurnContext, raw jso
 	if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
 		return core.ToolResult{Output: "仅支持 http:// 或 https:// URL", IsError: true}
 	}
+	defaultLimit := 8000
+	if tc != nil && tc.Runner == "subtask" {
+		defaultLimit = 6000
+	}
 	limit := args.MaxChars
-	if limit <= 0 || limit > 24000 {
-		limit = 12000
+	if limit <= 0 {
+		limit = defaultLimit
+	}
+	if limit > 20000 {
+		limit = 20000
 	}
 
 	// Fast-path for GitHub repository root URLs: fetch compact API metadata + raw README concurrently
 	// instead of downloading and regex-stripping a heavy 500KB HTML page.
 	if m := githubRepoRe.FindStringSubmatch(u); len(m) == 3 {
 		if out, ok := fetchGitHubRepoFast(ctx, m[1], strings.TrimSuffix(m[2], ".git"), limit); ok {
+			if q := strings.TrimSpace(args.Query); q != "" {
+				if filtered := filterFetchedParagraphs(out, q); filtered != "" {
+					out = filtered
+				}
+			}
 			return core.ToolResult{Output: out}
 		}
 	}
@@ -78,7 +93,8 @@ func (t *webFetchTool) Execute(ctx context.Context, _ *core.TurnContext, raw jso
 	if err != nil {
 		return core.ToolResult{Output: err.Error(), IsError: true}
 	}
-	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; Albedo/1.0)")
+	req.Header.Set("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+	req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return core.ToolResult{Output: "请求失败: " + err.Error(), IsError: true}
@@ -89,19 +105,146 @@ func (t *webFetchTool) Execute(ctx context.Context, _ *core.TurnContext, raw jso
 	if err != nil {
 		return core.ToolResult{Output: err.Error(), IsError: true}
 	}
-	text := string(bodyBytes)
+	rawText := string(bodyBytes)
+	text := rawText
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))
-	if strings.Contains(ct, "text/html") || strings.Contains(strings.ToLower(text[:min(len(text), 200)]), "<html") {
-		text = scriptStyleRe.ReplaceAllString(text, " ")
-		text = htmlTagRe.ReplaceAllString(text, "\n")
-		text = multiSpaceRe.ReplaceAllString(text, " ")
-		text = multiNewline.ReplaceAllString(text, "\n\n")
-		text = strings.TrimSpace(text)
+	isHTML := strings.Contains(ct, "text/html") || strings.Contains(strings.ToLower(rawText[:min(len(rawText), 256)]), "<html")
+	if isHTML {
+		cleaned := scriptStyleRe.ReplaceAllString(rawText, " ")
+		trimmed := boilerplateRe.ReplaceAllString(cleaned, "\n")
+		// Keep boilerplate-stripped version only if it still leaves meaningful content.
+		plainTrimmed := cleanHTMLToText(trimmed)
+		if len([]rune(plainTrimmed)) >= 120 {
+			text = plainTrimmed
+		} else {
+			text = cleanHTMLToText(cleaned)
+		}
+	}
+
+	if q := strings.TrimSpace(args.Query); q != "" {
+		if filtered := filterFetchedParagraphs(text, q); filtered != "" {
+			text = filtered
+		} else {
+			text = fmt.Sprintf("（页面中未找到包含 %q 的段落；以下为开头预览）\n%s", q, text)
+		}
 	}
 	if r := []rune(text); len(r) > limit {
-		text = string(r[:limit]) + "\n...(内容过长已截断)"
+		text = string(r[:limit]) + "\n...(内容过长已截断；可用 query 参数按关键词精准提取)"
 	}
-	return core.ToolResult{Output: fmt.Sprintf("HTTP %d\n%s", resp.StatusCode, text)}
+	out := fmt.Sprintf("HTTP %d\n%s", resp.StatusCode, text)
+	if hint := browserFallbackHint(tc, resp.StatusCode, isHTML, len(bodyBytes), rawText, text); hint != "" {
+		out += "\n\n" + hint
+	}
+	return core.ToolResult{Output: out}
+}
+
+func cleanHTMLToText(s string) string {
+	s = htmlTagRe.ReplaceAllString(s, "\n")
+	s = multiSpaceRe.ReplaceAllString(s, " ")
+	s = multiNewline.ReplaceAllString(s, "\n\n")
+	return strings.TrimSpace(s)
+}
+
+func filterFetchedParagraphs(text, rawQuery string) string {
+	terms, explicitMulti := splitMemoryQueryTerms(rawQuery)
+	if !explicitMulti {
+		if fields := splitWhitespaceTerms(rawQuery); len(fields) > 1 {
+			// Match either the whole phrase or any token.
+			terms = append([]string{strings.TrimSpace(rawQuery)}, fields...)
+		}
+	}
+	lowerTerms := make([]string, 0, len(terms))
+	for _, t := range terms {
+		if lt := strings.ToLower(strings.TrimSpace(t)); lt != "" {
+			lowerTerms = append(lowerTerms, lt)
+		}
+	}
+	if len(lowerTerms) == 0 {
+		return ""
+	}
+	paras := strings.Split(text, "\n\n")
+	if len(paras) <= 1 {
+		paras = strings.Split(text, "\n")
+	}
+	include := make([]bool, len(paras))
+	hitCount := 0
+	for i, p := range paras {
+		lp := strings.ToLower(p)
+		for _, lt := range lowerTerms {
+			if strings.Contains(lp, lt) {
+				include[i] = true
+				if i > 0 {
+					include[i-1] = true
+				}
+				if i+1 < len(paras) {
+					include[i+1] = true
+				}
+				hitCount++
+				break
+			}
+		}
+	}
+	if hitCount == 0 {
+		return ""
+	}
+	var kept []string
+	prevIncluded := false
+	for i, p := range paras {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		if include[i] {
+			if len(kept) > 0 && !prevIncluded {
+				kept = append(kept, "---")
+			}
+			kept = append(kept, p)
+			prevIncluded = true
+		} else {
+			prevIncluded = false
+		}
+	}
+	return strings.Join(kept, "\n\n")
+}
+
+func browserFallbackHint(tc *core.TurnContext, statusCode int, isHTML bool, rawBytes int, rawText, plainText string) string {
+	if tc == nil || tc.Being == nil || tc.Being.Tools == nil {
+		return ""
+	}
+	if len(tc.Being.Tools.GroupToolNames("browser")) == 0 {
+		return ""
+	}
+	blocked := statusCode == http.StatusUnauthorized ||
+		statusCode == http.StatusForbidden ||
+		statusCode == http.StatusTooManyRequests ||
+		statusCode == http.StatusServiceUnavailable
+	if !blocked && isHTML {
+		sample := strings.ToLower(rawText[:min(len(rawText), 4096)])
+		for _, marker := range []string{
+			"just a moment",
+			"attention required",
+			"cf-browser-verification",
+			"cloudflare",
+			"enable javascript",
+			"please turn javascript on",
+			"access denied",
+		} {
+			if strings.Contains(sample, marker) {
+				blocked = true
+				break
+			}
+		}
+		if !blocked && rawBytes > 4096 && len([]rune(plainText)) < 120 {
+			blocked = true
+		}
+	}
+	if !blocked {
+		return ""
+	}
+	if tc.LoadedGroups != nil && tc.LoadedGroups["browser"] {
+		return "[浏览器兜底提示] 该页面疑似触发反爬/限流或依赖前端渲染，请勿反复用 bash/curl/urllib 硬爬，直接调用 mcp_browser_open 和 mcp_browser_snapshot 用浏览器打开读取。"
+	}
+	return "[浏览器兜底提示] 该页面疑似触发反爬/限流或依赖前端渲染，请勿反复用 bash/curl/urllib 硬爬，可先调用 load_tools(groups=[\"browser\"])，再通过 call_extension 调 mcp_browser_open / mcp_browser_snapshot 打开读取。"
 }
 
 func fetchGitHubRepoFast(ctx context.Context, owner, repo string, limit int) (string, bool) {
@@ -242,7 +385,22 @@ func (t *readImageTool) Execute(_ context.Context, tc *core.TurnContext, raw jso
 	if len(resolved) == 0 {
 		return core.ToolResult{Output: strings.Join(errs, "; "), IsError: true}
 	}
+	var gifNotes []string
+	for _, rp := range resolved {
+		meta := llm.InspectImageFile(rp)
+		if meta.MIME == "image/gif" {
+			summary := llm.FormatGIFSummary(meta.Frames, meta.DurationMs, meta.Width, meta.Height)
+			if meta.Animated {
+				gifNotes = append(gifNotes, fmt.Sprintf("%s 实际为 GIF 动图（%s）", filepath.Base(rp), summary))
+			} else {
+				gifNotes = append(gifNotes, fmt.Sprintf("%s 实际为单帧 GIF（%s）", filepath.Base(rp), summary))
+			}
+		}
+	}
 	out := "已加载图片到视觉通道: " + strings.Join(resolved, ", ")
+	if len(gifNotes) > 0 {
+		out += "\n（动图提示：" + strings.Join(gifNotes, "；") + "）"
+	}
 	if len(errs) > 0 {
 		out += "（部分跳过：" + strings.Join(errs, "; ") + "）"
 	}
@@ -270,9 +428,13 @@ func resolveReadableMediaPath(b *core.Being, raw string) (string, error) {
 		b.Config.HomeDir,
 		filepath.Join(b.Config.DataDir, "assets"),
 		filepath.Join(b.Config.DataDir, "media_cache"),
+		os.TempDir(),
 	}
 	ok := false
 	for _, root := range allowedRoots {
+		if strings.TrimSpace(root) == "" {
+			continue
+		}
 		absRoot, _ := filepath.Abs(root)
 		if absTarget == absRoot || strings.HasPrefix(absTarget, absRoot+string(filepath.Separator)) {
 			ok = true
@@ -280,7 +442,7 @@ func resolveReadableMediaPath(b *core.Being, raw string) (string, error) {
 		}
 	}
 	if !ok {
-		return "", fmt.Errorf("图片路径 %q 不在允许目录（$HOME / assets / media_cache）内", raw)
+		return "", fmt.Errorf("图片路径 %q 不在允许目录（$HOME / assets / media_cache / /tmp）内", raw)
 	}
 	if _, err := os.Stat(absTarget); err != nil {
 		return "", fmt.Errorf("图片不存在: %s", raw)
@@ -329,43 +491,49 @@ func (t *generateImageTool) Execute(ctx context.Context, tc *core.TurnContext, r
 		return core.ToolResult{Output: "prompt 不能为空", IsError: true}
 	}
 	seenRef := make(map[string]bool)
+	seenCanon := make(map[string]bool)
 	var refs []string
 	var matchedChars []string
+	var unmatchedChars []string
 	if len(args.Characters) > 0 && tc.Being.Workspace != nil {
-		catalog := tc.Being.Workspace.ListPortraits()
 		for _, ch := range args.Characters {
 			ch = strings.TrimSpace(ch)
 			if ch == "" {
 				continue
 			}
-			paths := catalog[ch]
-			if len(paths) == 0 {
-				for k, v := range catalog {
-					if strings.EqualFold(k, ch) {
-						paths = v
-						break
-					}
+			canon, paths, viaAlias, ok := tc.Being.Workspace.ResolvePortrait(ch)
+			if !ok || len(paths) == 0 {
+				unmatchedChars = append(unmatchedChars, ch)
+				continue
+			}
+			if !seenCanon[canon] {
+				seenCanon[canon] = true
+				if viaAlias {
+					matchedChars = append(matchedChars, fmt.Sprintf("%s->%s", ch, canon))
+				} else {
+					matchedChars = append(matchedChars, canon)
 				}
 			}
-			if len(paths) > 0 {
-				matchedChars = append(matchedChars, ch)
-				limit := len(paths)
-				if limit > 2 {
-					limit = 2
-				}
-				for _, p := range paths[:limit] {
-					if !seenRef[p] {
-						seenRef[p] = true
-						refs = append(refs, p)
-					}
+			limit := len(paths)
+			if limit > 2 {
+				limit = 2
+			}
+			for _, p := range paths[:limit] {
+				if !seenRef[p] {
+					seenRef[p] = true
+					refs = append(refs, p)
 				}
 			}
 		}
 	}
+	var gifRefNotes []string
 	for _, p := range args.ReferenceImages {
 		rp, err := resolveReadableMediaPath(tc.Being, p)
 		if err != nil {
 			return core.ToolResult{Output: err.Error(), IsError: true}
+		}
+		if meta := llm.InspectImageFile(rp); meta.MIME == "image/gif" && meta.Animated {
+			gifRefNotes = append(gifRefNotes, fmt.Sprintf("%s(%s)", filepath.Base(rp), llm.FormatGIFSummary(meta.Frames, meta.DurationMs, meta.Width, meta.Height)))
 		}
 		if !seenRef[rp] {
 			seenRef[rp] = true
@@ -552,6 +720,15 @@ func (t *generateImageTool) Execute(ctx context.Context, tc *core.TurnContext, r
 		}()
 
 		msg := fmt.Sprintf("已转入后台异步生图（%s），画图期间主聊天循环已释放，可以继续陪群里聊天。", jobID)
+		if len(matchedChars) > 0 {
+			msg += fmt.Sprintf("已挂载人物立绘：%s。", strings.Join(matchedChars, "、"))
+		}
+		if len(unmatchedChars) > 0 {
+			msg += fmt.Sprintf("未在立绘库匹配到：%s。", strings.Join(unmatchedChars, "、"))
+		}
+		if len(gifRefNotes) > 0 {
+			msg += fmt.Sprintf("注：参考图 %s 为 GIF 动图，本次生图已自动取首帧作静态参考；若需保留动画请再合成循环 GIF。", strings.Join(gifRefNotes, "、"))
+		}
 		if caption != "" && targetCh != "" && targetCh != "internal" {
 			msg += "画完后会自动配文直发，无需额外等待。"
 		} else {
@@ -566,6 +743,12 @@ func (t *generateImageTool) Execute(ctx context.Context, tc *core.TurnContext, r
 	outPath, note, err := runGenerateAndSave(ctx, tc.Being, tc.TraceID, tc.RootTraceID, tc.TriggerChannel, task, args.Prompt, strings.TrimSpace(args.Size), strings.TrimSpace(args.Quality), refs, matchedChars)
 	if err != nil {
 		return core.ToolResult{Output: "生图失败: " + err.Error(), IsError: true}
+	}
+	if len(unmatchedChars) > 0 {
+		note += fmt.Sprintf("（未在立绘库匹配到：%s）", strings.Join(unmatchedChars, "、"))
+	}
+	if len(gifRefNotes) > 0 {
+		note += fmt.Sprintf("（注：参考图 %s 为 GIF 动图，本次生图已自动取首帧作静态参考）", strings.Join(gifRefNotes, "、"))
 	}
 	if caption != "" && deliverTo != "" && deliverTo != "internal" {
 		if derr := deliverGeneratedImage(ctx, tc.Being, deliverTo, tc.DirectTrigger, tc.BotOnlyTurn, tc.AddressedTurn, tc.PartnerTurn, tc.TriggerActors, outPath, caption); derr == nil {
@@ -714,11 +897,12 @@ func (t *managePortraitsTool) Definition() llm.ToolDefinition {
 		Type: "function",
 		Function: llm.ToolFunction{
 			Name:        "manage_portraits",
-			Description: "查看或保存人物立绘参考图（存放在 assets/portraits/）。聊天里看到有人发了人物设图/三视图/立绘参考图，可直接顺手 register 存下来，画图时 generate_image 填 characters 就会自动带参考图保持长相一致。",
+			Description: "查看、登记人物立绘参考图或添加别名映射（存放在 assets/portraits/ 与 aliases.yaml）。generate_image 填 characters 时会自动按标准键和别名匹配对应参考图。",
 			Parameters: schema(map[string]any{
-				"action":    map[string]any{"type": "string", "enum": []string{"list", "register"}, "description": "list 查看已有立绘库；register 把一张本地图片登记为某人物的参考立绘"},
-				"character": map[string]any{"type": "string", "description": "register 时的人物名（如 月白、临雀、某群友昵称）"},
+				"action":    map[string]any{"type": "string", "enum": []string{"list", "register", "alias"}, "description": "list 查看立绘库与别名；register 登记本地图片为参考立绘；alias 为已有立绘键添加昵称/QQ号别名"},
+				"character": map[string]any{"type": "string", "description": "register 或 alias 时的标准人物键（如 月白、临雀、遇健_女版）"},
 				"path":      map[string]any{"type": "string", "description": "register 时的本地图片路径（支持 ~/ 或聊天缓存图片路径）"},
+				"alias":     map[string]any{"type": "string", "description": "alias 时要绑定的昵称/别名/QQ号（如 轩宝、狐狐）"},
 			}, "action"),
 		},
 	}
@@ -729,6 +913,7 @@ func (t *managePortraitsTool) Execute(_ context.Context, tc *core.TurnContext, r
 		Action    string `json:"action"`
 		Character string `json:"character"`
 		Path      string `json:"path"`
+		Alias     string `json:"alias"`
 	}
 	if err := json.Unmarshal(raw, &args); err != nil {
 		return core.ToolResult{Output: err.Error(), IsError: true}
@@ -739,9 +924,14 @@ func (t *managePortraitsTool) Execute(_ context.Context, tc *core.TurnContext, r
 		if len(catalog) == 0 {
 			return core.ToolResult{Output: "立绘参考库目前为空。"}
 		}
+		aliases := tc.Being.Workspace.PortraitAliases()
 		var lines []string
 		for k, paths := range catalog {
-			lines = append(lines, fmt.Sprintf("- %s（%d 张）：%s", k, len(paths), strings.Join(paths, ", ")))
+			aliasNote := ""
+			if als := aliases[k]; len(als) > 0 {
+				aliasNote = fmt.Sprintf(" [别名：%s]", strings.Join(als, "、"))
+			}
+			lines = append(lines, fmt.Sprintf("- %s%s（%d 张）：%s", k, aliasNote, len(paths), strings.Join(paths, ", ")))
 		}
 		return core.ToolResult{Output: strings.Join(lines, "\n")}
 	case "register":
@@ -754,7 +944,12 @@ func (t *managePortraitsTool) Execute(_ context.Context, tc *core.TurnContext, r
 			return core.ToolResult{Output: err.Error(), IsError: true}
 		}
 		return core.ToolResult{Output: fmt.Sprintf("已为「%s」登记参考立绘：%s", args.Character, dst)}
+	case "alias":
+		if err := tc.Being.Workspace.SavePortraitAlias(args.Alias, args.Character); err != nil {
+			return core.ToolResult{Output: err.Error(), IsError: true}
+		}
+		return core.ToolResult{Output: fmt.Sprintf("已将别名「%s」映射到立绘键「%s」", strings.TrimSpace(args.Alias), strings.TrimSpace(args.Character))}
 	default:
-		return core.ToolResult{Output: "action 须为 list 或 register", IsError: true}
+		return core.ToolResult{Output: "action 须为 list、register 或 alias", IsError: true}
 	}
 }

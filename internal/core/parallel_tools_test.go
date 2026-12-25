@@ -261,8 +261,8 @@ func TestProgressiveToolDisclosureLoadToolsAndSpawnTaskPreload(t *testing.T) {
 		t.Fatal("expected non-empty system prompt")
 	}
 
-	// 2. Background spawn_task with ToolGroups=["browser"] pre-discloses browser spec in step 0
-	// user prompt while keeping req.Tools immutable!
+	// 2. Background spawn_task with ToolGroups=["browser"] mounts browser natively into
+	// worker req.Tools (static across all steps of the subtask) without leaking unrequested groups.
 	if !being.AcquireBackgroundSlot() {
 		t.Fatal("expected free background slot")
 	}
@@ -277,14 +277,14 @@ func TestProgressiveToolDisclosureLoadToolsAndSpawnTaskPreload(t *testing.T) {
 	bgStep0Tools := prov.seenTools[0]
 	bgStep0Msgs := prov.seenMsgs[0]
 	prov.mu.Unlock()
-	if containsTool(bgStep0Tools, "mcp_browser_open") || containsTool(bgStep0Tools, "mcp_phone_tap") {
-		t.Fatalf("expected worker req.Tools to stay static without injecting deferred schemas, got %v", bgStep0Tools)
+	if !containsTool(bgStep0Tools, "mcp_browser_open") || containsTool(bgStep0Tools, "mcp_phone_tap") {
+		t.Fatalf("expected worker req.Tools to mount requested browser group only, got %v", bgStep0Tools)
 	}
 	if len(bgStep0Msgs) == 0 {
 		t.Fatal("expected worker step 0 user message")
 	}
 	bgUser, _ := bgStep0Msgs[0].Content.(string)
-	if !strings.Contains(bgUser, "mcp_browser_open") || strings.Contains(bgUser, "mcp_phone_tap") {
-		t.Fatalf("expected worker step 0 user prompt to pre-disclose browser only, got %q", bgUser)
+	if !strings.Contains(bgUser, "browser") || strings.Contains(bgUser, "mcp_phone_tap") {
+		t.Fatalf("expected worker step 0 user prompt to note pre-mounted browser group only, got %q", bgUser)
 	}
 }

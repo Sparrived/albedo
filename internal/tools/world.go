@@ -290,20 +290,34 @@ func (t *webSearchTool) Execute(ctx context.Context, tc *core.TurnContext, raw j
 		return "", h, err
 	}
 
-	formatResult := func(answer string, hits []searchHit) string {
+	maxOutBytes := 9000
+	if tc != nil && tc.Runner == "subtask" {
+		maxOutBytes = 7000
+	}
+
+	formatResult := func(answer string, hits []searchHit, seenURL map[string]bool) string {
 		var lines []string
-		if strings.TrimSpace(answer) != "" {
-			lines = append(lines, "【快速摘要】"+strings.TrimSpace(answer))
+		if ans := trimSearchSnippet(answer, 400); ans != "" {
+			lines = append(lines, "【快速摘要】"+ans)
 		}
-		for i, h := range hits {
-			entry := fmt.Sprintf("%d. %s\n   %s", i+1, h.Title, h.URL)
-			if h.Snippet != "" {
-				entry += "\n   " + h.Snippet
+		idx := 0
+		for _, h := range hits {
+			key := normalizeSearchURL(h.URL)
+			if seenURL != nil && key != "" && seenURL[key] {
+				continue
+			}
+			if seenURL != nil && key != "" {
+				seenURL[key] = true
+			}
+			idx++
+			entry := fmt.Sprintf("%d. %s\n   %s", idx, h.Title, h.URL)
+			if sn := trimSearchSnippet(h.Snippet, 320); sn != "" {
+				entry += "\n   " + sn
 			}
 			lines = append(lines, entry)
 		}
 		if len(lines) == 0 {
-			return "没有搜到直接匹配的结果，可以换个关键词试试。"
+			return "没有搜到直接匹配的新结果，可以换个关键词试试。"
 		}
 		return strings.Join(lines, "\n")
 	}
@@ -313,10 +327,19 @@ func (t *webSearchTool) Execute(ctx context.Context, tc *core.TurnContext, raw j
 		if err != nil {
 			return core.ToolResult{Output: "搜索失败: " + err.Error(), IsError: true}
 		}
-		return core.ToolResult{Output: formatResult(ans, hits)}
+		out := formatResult(ans, hits, nil)
+		if truncated, ok := core.TruncateUTF8Head(out, maxOutBytes); ok {
+			out = truncated + "\n...(搜索结果已截断)"
+		}
+		return core.ToolResult{Output: out}
 	}
 
-	sections := make([]string, len(qs))
+	type batchRes struct {
+		ans  string
+		hits []searchHit
+		err  error
+	}
+	results := make([]batchRes, len(qs))
 	var wg sync.WaitGroup
 	for i, q := range qs {
 		idx, query := i, q
@@ -324,15 +347,42 @@ func (t *webSearchTool) Execute(ctx context.Context, tc *core.TurnContext, raw j
 		go func() {
 			defer wg.Done()
 			ans, hits, err := runOne(query)
-			if err != nil {
-				sections[idx] = fmt.Sprintf("### 搜索：%s\n搜索失败: %v", query, err)
-				return
-			}
-			sections[idx] = fmt.Sprintf("### 搜索：%s\n%s", query, formatResult(ans, hits))
+			results[idx] = batchRes{ans: ans, hits: hits, err: err}
 		}()
 	}
 	wg.Wait()
-	return core.ToolResult{Output: strings.Join(sections, "\n\n")}
+
+	seenURL := make(map[string]bool)
+	sections := make([]string, len(qs))
+	for i, q := range qs {
+		r := results[i]
+		if r.err != nil {
+			sections[i] = fmt.Sprintf("### 搜索：%s\n搜索失败: %v", q, r.err)
+			continue
+		}
+		sections[i] = fmt.Sprintf("### 搜索：%s\n%s", q, formatResult(r.ans, r.hits, seenURL))
+	}
+	out := strings.Join(sections, "\n\n")
+	if truncated, ok := core.TruncateUTF8Head(out, maxOutBytes); ok {
+		out = truncated + "\n...(批量搜索结果已去重并截断)"
+	}
+	return core.ToolResult{Output: out}
+}
+
+func trimSearchSnippet(s string, maxRunes int) string {
+	s = strings.TrimSpace(multiSpaceRe.ReplaceAllString(s, " "))
+	if maxRunes > 0 {
+		if runes := []rune(s); len(runes) > maxRunes {
+			return string(runes[:maxRunes]) + "…"
+		}
+	}
+	return s
+}
+
+func normalizeSearchURL(raw string) string {
+	u := strings.TrimSpace(strings.ToLower(raw))
+	u = strings.TrimRight(u, "/")
+	return u
 }
 
 func searchTavilyWithAnswer(ctx context.Context, endpoint, apiKey, query string, limit int) (string, []searchHit, error) {
@@ -383,10 +433,7 @@ func searchTavilyWithAnswer(ctx context.Context, endpoint, apiKey, query string,
 		if len(hits) >= limit {
 			break
 		}
-		snippet := strings.TrimSpace(multiSpaceRe.ReplaceAllString(r.Content, " "))
-		if runes := []rune(snippet); len(runes) > 600 {
-			snippet = string(runes[:600]) + "…"
-		}
+		snippet := trimSearchSnippet(r.Content, 320)
 		hits = append(hits, searchHit{
 			Title:   strings.TrimSpace(r.Title),
 			URL:     strings.TrimSpace(r.URL),

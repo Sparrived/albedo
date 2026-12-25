@@ -3,7 +3,6 @@ package core
 import (
 	"context"
 	"fmt"
-	"sort"
 	"strings"
 	"time"
 
@@ -149,14 +148,16 @@ func (b *Being) RunBackgroundTask(req BackgroundTaskRequest) {
 	var sys strings.Builder
 	sys.WriteString(fmt.Sprintf("你是「%s」派出的后台任务分身，专门在后台安静完成耗时任务，不阻塞群聊。\n", b.Config.Name))
 	sys.WriteString(fmt.Sprintf("- 你的真实家目录 `$HOME`：%s。\n", b.Config.HomeDir))
+	sys.WriteString("- `bash` 已直连容器 `/app/.venv`（含 Pillow/requests/bs4/lxml/numpy/scipy/cv2/matplotlib/python-pptx/pypdf/openpyxl/cairosvg）及 curl/wget/ffmpeg/ImageMagick/jq/rg，无需先探测环境。\n")
 	if groups := b.Tools.DeferredGroups(); len(groups) > 0 {
-		sys.WriteString("- 可按需查阅的扩展工具包（需要但未预披露时先调 `load_tools(groups=[...])`，再通过 `call_extension(tool, arguments)` 执行）：")
+		sys.WriteString("- 可按需挂载的扩展工具包（已预挂载的包可直接调其工具；未预挂载时先调 `load_tools(groups=[...])`，再通过 `call_extension(tool, arguments)` 执行）：")
 		var parts []string
 		for _, g := range groups {
 			parts = append(parts, g.Name)
 		}
 		sys.WriteString(strings.Join(parts, "、") + "\n")
 	}
+	sys.WriteString("- 高效省步策略：多关键词调研优先用 `web_search(queries=[...])` 一次并发查；长网页优先用 `web_fetch(url, query=\"关键词1|关键词2\")` 精准摘段；若网页返回 403/429、反爬验证或前端 JS 渲染为空，**立刻切用 `browser` 工具**（`mcp_browser_open` + `mcp_browser_snapshot`，未预挂载时先 `load_tools(groups=[\"browser\"])` 再 `call_extension`），不要反复用 `bash`/`curl`/`urllib` 硬爬同一站点。\n")
 	sys.WriteString("- 专注高效完成给定目标，不要做多余的兜圈子；拿到关键结果、生成或下载好图片/文件后立即汇总。\n")
 	sys.WriteString("- 完成后直接输出清晰、精炼的最终结果摘要（务必写明保存到 `~/` 下的图片或文件完整路径，方便主意识直接发到群里）。\n")
 	sys.WriteString("- 你无法直接发消息，也无需寒暄；只交付准确事实和本地文件路径。")
@@ -169,16 +170,11 @@ func (b *Being) RunBackgroundTask(req BackgroundTaskRequest) {
 	if req.TriggerActor != "" {
 		userPrompt.WriteString(fmt.Sprintf("\n\n【发起人】%s（频道：%s）", req.TriggerActor, targetCh))
 	}
-	if portraits := b.Workspace.ListPortraits(); len(portraits) > 0 {
-		chars := make([]string, 0, len(portraits))
-		for k := range portraits {
-			chars = append(chars, k)
-		}
-		sort.Strings(chars)
-		userPrompt.WriteString("\n\n【已有立绘参考的人物】" + strings.Join(chars, "、"))
+	if idx := b.Workspace.FormatPortraitIndex(); idx != "" {
+		userPrompt.WriteString("\n\n【已有立绘参考的人物（支持别名自动映射）】" + idx)
 	}
-	if spec := b.Tools.FormatGroupsSpec(preloadedNames, excluded); spec != "" {
-		userPrompt.WriteString("\n\n【已预披露扩展工具（直接用 call_extension(tool, arguments) 调用）】\n" + spec)
+	if len(preloadedNames) > 0 {
+		userPrompt.WriteString("\n\n【已直接挂载扩展工具包】" + strings.Join(preloadedNames, "、") + "（对应工具已直接加入工具列表，可直接调用，无需通过 call_extension 间接转发）")
 	}
 
 	tc := &TurnContext{
@@ -228,8 +224,10 @@ func (b *Being) RunBackgroundTask(req BackgroundTaskRequest) {
 	}
 	b.captionMu.Unlock()
 
-	// Keep worker tool definitions 100% static across all steps so upstream KV cache stays warm.
-	rawDefs := b.Tools.DefinitionsFor(nil)
+	// Pre-mounted req.ToolGroups stay 100% static from step 0 through the final step of this
+	// subtask (preserving per-subtask KV cache) while making tools like mcp_browser_* native
+	// first-class tool definitions so the worker actually uses them directly.
+	rawDefs := b.Tools.DefinitionsFor(loadedGroups)
 	workerDefs := make([]llm.ToolDefinition, 0, len(rawDefs))
 	for _, d := range rawDefs {
 		if !excluded[d.Function.Name] {
@@ -358,7 +356,7 @@ func (b *Being) RunBackgroundTask(req BackgroundTaskRequest) {
 		var audioPaths []string
 		for i, call := range res.ToolCalls {
 			result := results[i]
-			out, truncated := TruncateUTF8Head(result.Output, 12000)
+			out, truncated := TruncateUTF8Head(result.Output, 8500)
 			if truncated {
 				out += "\n...(工具输出已截断)"
 			}

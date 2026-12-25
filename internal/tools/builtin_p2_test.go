@@ -1,8 +1,14 @@
 package tools_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"image"
+	"image/color"
+	"image/gif"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,6 +17,7 @@ import (
 	"github.com/Sparrived/albedo/internal/channel"
 	"github.com/Sparrived/albedo/internal/config"
 	"github.com/Sparrived/albedo/internal/core"
+	"github.com/Sparrived/albedo/internal/llm"
 	"github.com/Sparrived/albedo/internal/memory"
 	"github.com/Sparrived/albedo/internal/sensor"
 	"github.com/Sparrived/albedo/internal/tools"
@@ -176,5 +183,107 @@ func TestLoadToolsAndCallExtensionEnforcesExclusions(t *testing.T) {
 	blocked := being.Tools.Execute(context.Background(), tc, "call_extension", `{"tool":"send_message","arguments":{"text":"bypass"}}`)
 	if !strings.Contains(blocked.Output, "后台分身不能直接调用该工具") {
 		t.Fatalf("expected excluded tool to be blocked via call_extension, got %q", blocked.Output)
+	}
+}
+
+type dummyBrowserTool struct{}
+
+func (d *dummyBrowserTool) Definition() llm.ToolDefinition {
+	return llm.ToolDefinition{Type: "function", Function: llm.ToolFunction{Name: "mcp_browser_open"}}
+}
+func (d *dummyBrowserTool) Execute(_ context.Context, _ *core.TurnContext, _ json.RawMessage) core.ToolResult {
+	return core.ToolResult{Output: "ok"}
+}
+
+func TestMemoryReadMultiTermAndWebFetchQueryAndBrowserHint(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.DataDir = dir
+	cfg.HomeDir = filepath.Join(dir, "home")
+	ws, err := memory.NewWorkspace(cfg.DataDir, cfg.HomeDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := memory.OpenStore(cfg.DataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	being := core.NewBeing(cfg, nil, ws, store, nil)
+	tools.RegisterBuiltin(being)
+	being.Tools.RegisterDeferred("browser", "浏览器", &dummyBrowserTool{})
+
+	if err := ws.WriteNote("skills/portraits.md", "- Yuki: 银白长发\n- 柚子: 金橙卷发\n- 卡咔: 茶棕狐耳\n", false); err != nil {
+		t.Fatal(err)
+	}
+	tc := &core.TurnContext{
+		Being:          being,
+		TriggerChannel: "qq:group:100",
+		Runner:         "subtask",
+	}
+
+	// 1. memory_read supports "|" OR multi-term query and reports missing sub-terms.
+	mres := being.Tools.Execute(context.Background(), tc, "memory_read", `{"path":"skills/portraits.md","query":"Yuki|柚子|前前前世"}`)
+	if mres.IsError || !strings.Contains(mres.Output, "银白长发") || !strings.Contains(mres.Output, "金橙卷发") || !strings.Contains(mres.Output, "前前前世") {
+		t.Fatalf("unexpected multi-term memory_read output: %q", mres.Output)
+	}
+
+	// 2. web_fetch strips nav boilerplate and filters by query.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/guide":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte(`<html><body><nav>Home Store Community Support</nav><main><p>Intro paragraph about general gameplay mechanics and controls.</p><p>Coat Guy Void Ending requires feeding 7 corpses total to unlock the achievement.</p><p>Another unrelated section about audio settings and graphics options in the menu.</p></main><footer>Copyright 2026</footer></body></html>`))
+		case "/blocked":
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`<html><body>Just a moment... Cloudflare</body></html>`))
+		}
+	}))
+	defer srv.Close()
+
+	fArgs, _ := json.Marshal(map[string]any{"url": srv.URL + "/guide", "query": "Coat Guy|Void"})
+	fres := being.Tools.Execute(context.Background(), tc, "web_fetch", string(fArgs))
+	if fres.IsError || !strings.Contains(fres.Output, "7 corpses") || strings.Contains(fres.Output, "Copyright 2026") {
+		t.Fatalf("unexpected filtered web_fetch output: %q", fres.Output)
+	}
+
+	// 3. web_fetch on 403 emits actionable browser fallback hint (both before & after browser preload).
+	bArgs, _ := json.Marshal(map[string]any{"url": srv.URL + "/blocked"})
+	bres1 := being.Tools.Execute(context.Background(), tc, "web_fetch", string(bArgs))
+	if !strings.Contains(bres1.Output, `load_tools(groups=["browser"])`) {
+		t.Fatalf("expected load_tools browser hint when not preloaded, got: %q", bres1.Output)
+	}
+	tc.LoadedGroups = map[string]bool{"browser": true}
+	bres2 := being.Tools.Execute(context.Background(), tc, "web_fetch", string(bArgs))
+	if !strings.Contains(bres2.Output, "mcp_browser_open") || strings.Contains(bres2.Output, "load_tools") {
+		t.Fatalf("expected direct mcp_browser_open hint when browser preloaded, got: %q", bres2.Output)
+	}
+
+	// 4. read_image accepts temporary images created in os.TempDir().
+	tmpImg := filepath.Join(os.TempDir(), "albedo_test_read_tmp.png")
+	_ = os.WriteFile(tmpImg, []byte("\x89PNG\r\n\x1a\nfake"), 0o644)
+	defer os.Remove(tmpImg)
+	riArgs, _ := json.Marshal(map[string]any{"path": tmpImg})
+	riRes := being.Tools.Execute(context.Background(), tc, "read_image", string(riArgs))
+	if riRes.IsError || len(riRes.ImagePaths) != 1 {
+		t.Fatalf("expected read_image to allow temp dir image, got err=%v out=%q", riRes.IsError, riRes.Output)
+	}
+
+	// 5. read_image explicitly warns when reading an animated GIF (even if named .png).
+	pal := color.Palette{color.RGBA{255, 255, 255, 255}, color.RGBA{0, 200, 100, 255}}
+	gf1 := image.NewPaletted(image.Rect(0, 0, 20, 20), pal)
+	gf2 := image.NewPaletted(image.Rect(0, 0, 20, 20), pal)
+	var gifBuf bytes.Buffer
+	if err := gif.EncodeAll(&gifBuf, &gif.GIF{Image: []*image.Paletted{gf1, gf2}, Delay: []int{15, 15}}); err != nil {
+		t.Fatal(err)
+	}
+	tmpGIF := filepath.Join(os.TempDir(), "albedo_test_anim_disguised.png")
+	_ = os.WriteFile(tmpGIF, gifBuf.Bytes(), 0o644)
+	defer os.Remove(tmpGIF)
+	gifArgs, _ := json.Marshal(map[string]any{"path": tmpGIF})
+	gifRes := being.Tools.Execute(context.Background(), tc, "read_image", string(gifArgs))
+	if gifRes.IsError || !strings.Contains(gifRes.Output, "GIF 动图") || !strings.Contains(gifRes.Output, "2帧") {
+		t.Fatalf("expected animated GIF warning in read_image output, got err=%v out=%q", gifRes.IsError, gifRes.Output)
 	}
 }
