@@ -1,14 +1,44 @@
 FROM sirius-pulse:latest
 USER root
 ENV TZ=Asia/Shanghai
+ENV PATH="/app/.venv/bin:${PATH}"
 WORKDIR /app
 
-# Install ffmpeg (for watch_video frame/audio extraction) and latest yt-dlp
+# Enrich runtime CLI & Python tooling (ffmpeg, curl, ImageMagick, document/image/data libs)
+# and ensure login shells also keep /app/.venv/bin at the front of PATH.
 RUN sed -i 's|deb.debian.org|mirrors.tuna.tsinghua.edu.cn|g; s|security.debian.org|mirrors.tuna.tsinghua.edu.cn|g' /etc/apt/sources.list.d/debian.sources 2>/dev/null || true \
-    && apt-get update && apt-get install -y --no-install-recommends ffmpeg \
+    && apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        ffmpeg \
+        file \
+        imagemagick \
+        jq \
+        libcairo2 \
+        libgl1 \
+        libglib2.0-0 \
+        librsvg2-bin \
+        poppler-utils \
+        ripgrep \
+        unzip \
+        wget \
+        zip \
     && rm -rf /var/lib/apt/lists/* \
-    && uv pip install --python /app/.venv/bin/python3 --no-cache "yt-dlp>=2025.0.0" \
-    && ln -sf /app/.venv/bin/yt-dlp /usr/local/bin/yt-dlp
+    && uv pip install --python /app/.venv/bin/python3 --no-cache \
+        "yt-dlp>=2025.0.0" \
+        cairosvg \
+        imageio \
+        lxml \
+        matplotlib \
+        opencv-python-headless \
+        openpyxl \
+        pillow-heif \
+        python-docx \
+        python-pptx \
+        pyyaml \
+        scipy \
+    && ln -sf /app/.venv/bin/yt-dlp /usr/local/bin/yt-dlp \
+    && printf 'export PATH="/app/.venv/bin:$PATH"\n' > /etc/profile.d/albedo-venv.sh
 
 COPY bin/albedo-linux-amd64 /usr/local/bin/albedo
 RUN chmod +x /usr/local/bin/albedo
