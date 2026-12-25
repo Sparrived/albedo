@@ -152,3 +152,62 @@ func TestLastActivityTimeIgnoresBystanderGroupMessages(t *testing.T) {
 		t.Fatalf("expected wake activity %v, got %v", wakeTime, got)
 	}
 }
+
+func TestPortraitAliasesAndResolution(t *testing.T) {
+	dir := t.TempDir()
+	ws, err := NewWorkspace(dir, filepath.Join(dir, "home"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, char := range []string{"遇健_女版", "遇健", "卡咔", "Yuki", "临雀"} {
+		pdir := filepath.Join(dir, "assets", "portraits", char)
+		if err := os.MkdirAll(pdir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(pdir, "01.png"), []byte("\x89PNG\r\n\x1a\nfake"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	aliasYAML := `aliases:
+  遇健_女版: ["轩宝", "2364852749"]
+  卡咔: ["狐", "狐狐"]
+  Yuki: ["雪宝", "ki酱"]
+`
+	if err := os.WriteFile(filepath.Join(dir, "assets", "portraits", "aliases.yaml"), []byte(aliasYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		query    string
+		want     string
+		wantVia  bool
+	}{
+		{"轩宝", "遇健_女版", true},
+		{"2364852749", "遇健_女版", true},
+		{"遇健", "遇健", false},
+		{"遇健女版", "遇健_女版", true},
+		{"狐狐", "卡咔", true},
+		{"BOT yuki（池宇健开发）", "Yuki", true},
+		{"雪宝", "Yuki", true},
+	}
+	for _, tc := range cases {
+		canon, paths, via, ok := ws.ResolvePortrait(tc.query)
+		if !ok || canon != tc.want || via != tc.wantVia || len(paths) != 1 {
+			t.Fatalf("ResolvePortrait(%q) = (%q, %d paths, via=%v, ok=%v), want (%q, via=%v, ok=true)",
+				tc.query, canon, len(paths), via, ok, tc.want, tc.wantVia)
+		}
+	}
+
+	idx := ws.FormatPortraitIndex()
+	if !strings.Contains(idx, "遇健_女版(轩宝)") || !strings.Contains(idx, "卡咔(狐/狐狐)") || strings.Contains(idx, "2364852749") {
+		t.Fatalf("unexpected FormatPortraitIndex: %q", idx)
+	}
+
+	if err := ws.SavePortraitAlias("雀雀", "临雀"); err != nil {
+		t.Fatalf("SavePortraitAlias failed: %v", err)
+	}
+	canon, _, via, ok := ws.ResolvePortrait("雀雀")
+	if !ok || canon != "临雀" || !via {
+		t.Fatalf("expected saved alias 雀雀->临雀, got (%q, via=%v, ok=%v)", canon, via, ok)
+	}
+}

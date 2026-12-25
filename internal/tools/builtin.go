@@ -279,7 +279,7 @@ func (t *bashTool) Definition() llm.ToolDefinition {
 		Type: "function",
 		Function: llm.ToolFunction{
 			Name:        "bash",
-			Description: "在你的家目录（$HOME）下执行一条短耗时 shell 命令（用于跑 Python、画图、查文件、自动化脚本等）。耗时较长的任务请改用 background_exec。",
+			Description: "在你的家目录（$HOME）下执行一条短耗时 shell 命令（用于跑 Python、图像处理、文件解析、自动化脚本等）。Python 已默认直连预装 venv（含 Pillow、requests、bs4、lxml、numpy、scipy、cv2、matplotlib、python-pptx、pypdf、openpyxl、cairosvg 等），系统已装 curl、wget、ffmpeg、ImageMagick（convert/montage/identify）、jq、rg、git、gh，可直接调用无需探测环境。耗时较长的任务请改用 background_exec。",
 			Parameters: schema(map[string]any{
 				"command":         map[string]any{"type": "string", "description": "要执行的命令"},
 				"timeout_seconds": map[string]any{"type": "integer", "description": "可选超时秒数（默认 60，最大 180）"},
@@ -640,11 +640,12 @@ func runShellCommand(ctx context.Context, homeDir, command string) (string, int,
 	if runtime.GOOS == "windows" {
 		cmd = exec.CommandContext(ctx, "cmd", "/C", command)
 	} else {
-		cmd = exec.CommandContext(ctx, "bash", "-lc", command)
+		// Use non-login bash (-c) so Debian/Linux /etc/profile does not overwrite
+		// container PATH and strip /app/.venv/bin.
+		cmd = exec.CommandContext(ctx, "bash", "-c", command)
 	}
 	cmd.Dir = homeDir
-	env := os.Environ()
-	env = append(env, "HOME="+homeDir)
+	env := buildShellEnv(homeDir)
 	cmd.Env = env
 
 	var buf bytes.Buffer
@@ -661,6 +662,38 @@ func runShellCommand(ctx context.Context, homeDir, command string) (string, int,
 		}
 	}
 	return buf.String(), exitCode, err
+}
+
+func buildShellEnv(homeDir string) []string {
+	rawEnv := os.Environ()
+	env := make([]string, 0, len(rawEnv)+2)
+	pathVal := ""
+	for _, kv := range rawEnv {
+		if strings.HasPrefix(kv, "HOME=") {
+			continue
+		}
+		if strings.HasPrefix(kv, "PATH=") {
+			pathVal = strings.TrimPrefix(kv, "PATH=")
+			continue
+		}
+		env = append(env, kv)
+	}
+	if runtime.GOOS != "windows" {
+		if st, err := os.Stat("/app/.venv/bin"); err == nil && st.IsDir() {
+			if !strings.HasPrefix(pathVal, "/app/.venv/bin:") && pathVal != "/app/.venv/bin" {
+				if pathVal == "" {
+					pathVal = "/app/.venv/bin:/usr/local/bin:/usr/bin:/bin"
+				} else {
+					pathVal = "/app/.venv/bin:" + pathVal
+				}
+			}
+		}
+	}
+	if pathVal != "" {
+		env = append(env, "PATH="+pathVal)
+	}
+	env = append(env, "HOME="+homeDir)
+	return env
 }
 
 // ---------------------------------------------------------------------------
@@ -817,10 +850,10 @@ func (t *memoryReadTool) Definition() llm.ToolDefinition {
 		Type: "function",
 		Function: llm.ToolFunction{
 			Name:        "memory_read",
-			Description: "读取你自己的记忆或技能文档（路径须为 MEMORY.md、memory/* 或 skills/*）。读较长名册（如 acquaintances.md）时可传 query 只检索相关人或关键词，省上下文。",
+			Description: "读取你自己的记忆或技能文档（路径须为 MEMORY.md、memory/* 或 skills/*）。读较长名册（如 acquaintances.md）时可传 query 只检索相关人或关键词，支持用 | 或逗号一次查多个关键词（如 \"Yuki|柚子|临雀\"），省上下文。",
 			Parameters: schema(map[string]any{
 				"path":  map[string]any{"type": "string", "description": "如 MEMORY.md、memory/people/linque.md、memory/people/acquaintances.md、memory/ongoing.md、skills/xxx.md"},
-				"query": map[string]any{"type": "string", "description": "可选：只返回包含该关键词/人名/QQ号的行或段落（不区分大小写）"},
+				"query": map[string]any{"type": "string", "description": "可选：只返回包含该关键词/人名/QQ号的行；支持用 |、逗号或空格一次查多个关键词（OR 匹配，不区分大小写）"},
 			}, "path"),
 		},
 	}
@@ -838,20 +871,98 @@ func (t *memoryReadTool) Execute(_ context.Context, tc *core.TurnContext, raw js
 	if err != nil {
 		return core.ToolResult{Output: err.Error(), IsError: true}
 	}
-	q := strings.ToLower(strings.TrimSpace(args.Query))
-	if q == "" {
+	rawQ := strings.TrimSpace(args.Query)
+	if rawQ == "" {
 		return core.ToolResult{Output: content}
 	}
-	var matched []string
-	for _, line := range strings.Split(content, "\n") {
-		if strings.Contains(strings.ToLower(line), q) {
-			matched = append(matched, line)
+	lines := strings.Split(content, "\n")
+	terms, explicitMulti := splitMemoryQueryTerms(rawQ)
+	if !explicitMulti {
+		// Try exact single-phrase match first; if zero hits and query has multiple words,
+		// fall back to whitespace-separated OR terms (e.g. "Yuki 柚子").
+		matched, _ := matchLinesByTerms(lines, []string{rawQ})
+		if len(matched) > 0 {
+			return core.ToolResult{Output: strings.Join(matched, "\n")}
+		}
+		if fields := splitWhitespaceTerms(rawQ); len(fields) > 1 {
+			terms = fields
+		} else {
+			return core.ToolResult{Output: fmt.Sprintf("在 %s 中未找到包含 %q 的记录。", args.Path, args.Query)}
 		}
 	}
+	matched, missing := matchLinesByTerms(lines, terms)
 	if len(matched) == 0 {
 		return core.ToolResult{Output: fmt.Sprintf("在 %s 中未找到包含 %q 的记录。", args.Path, args.Query)}
 	}
-	return core.ToolResult{Output: strings.Join(matched, "\n")}
+	out := strings.Join(matched, "\n")
+	if len(missing) > 0 && len(terms) > 1 {
+		out += fmt.Sprintf("\n（注：未在 %s 中找到：%s）", args.Path, strings.Join(missing, "、"))
+	}
+	return core.ToolResult{Output: out}
+}
+
+func splitMemoryQueryTerms(raw string) ([]string, bool) {
+	if !strings.ContainsAny(raw, "|｜,，、;；") {
+		return []string{strings.TrimSpace(raw)}, false
+	}
+	parts := strings.FieldsFunc(raw, func(r rune) bool {
+		switch r {
+		case '|', '｜', ',', '，', '、', ';', '；', '\n':
+			return true
+		default:
+			return false
+		}
+	})
+	return dedupeTerms(parts), true
+}
+
+func splitWhitespaceTerms(raw string) []string {
+	return dedupeTerms(strings.Fields(raw))
+}
+
+func dedupeTerms(parts []string) []string {
+	seen := make(map[string]bool, len(parts))
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		lk := strings.ToLower(p)
+		if seen[lk] {
+			continue
+		}
+		seen[lk] = true
+		out = append(out, p)
+	}
+	return out
+}
+
+func matchLinesByTerms(lines []string, terms []string) (matched []string, missing []string) {
+	lowerTerms := make([]string, len(terms))
+	hitTerm := make([]bool, len(terms))
+	for i, t := range terms {
+		lowerTerms[i] = strings.ToLower(t)
+	}
+	for _, line := range lines {
+		ll := strings.ToLower(line)
+		lineMatched := false
+		for i, lt := range lowerTerms {
+			if lt != "" && strings.Contains(ll, lt) {
+				hitTerm[i] = true
+				lineMatched = true
+			}
+		}
+		if lineMatched {
+			matched = append(matched, line)
+		}
+	}
+	for i, t := range terms {
+		if !hitTerm[i] {
+			missing = append(missing, t)
+		}
+	}
+	return matched, missing
 }
 
 type memoryWriteTool struct{}

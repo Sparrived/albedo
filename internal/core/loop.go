@@ -1436,13 +1436,8 @@ func (b *Being) buildTurnMessages(
 	// Append volatile per-turn context at the tail of the triggering message so systemPrompt,
 	// tool definitions, and anchored channel history stay 100% immutable across turns.
 	var dynSections []string
-	if portraits := b.Workspace.ListPortraits(); len(portraits) > 0 {
-		chars := make([]string, 0, len(portraits))
-		for k := range portraits {
-			chars = append(chars, k)
-		}
-		sort.Strings(chars)
-		dynSections = append(dynSections, "[已有立绘参考的人物] "+strings.Join(chars, "、"))
+	if idx := b.Workspace.FormatPortraitIndex(); idx != "" {
+		dynSections = append(dynSections, "[已有立绘参考的人物（支持括号内别名或昵称自动映射）] "+idx)
 	}
 	if wakes, err := b.Store.ListPendingWakes(); err == nil && len(wakes) > 0 {
 		var wb strings.Builder
@@ -1690,14 +1685,29 @@ func formatHistoryMedia(mediaJSON string) string {
 			if capText == "" {
 				capText = "动画表情"
 			}
+			tag, animated := gifTagForAttachment(m)
 			if m.Path != "" {
-				notes = append(notes, fmt.Sprintf("[表情包: %s | 缓存: %s]", capText, m.Path))
+				if tag != "" && animated {
+					notes = append(notes, fmt.Sprintf("[GIF动图表情包(%s): %s | 缓存: %s]", tag, capText, m.Path))
+				} else if tag != "" {
+					notes = append(notes, fmt.Sprintf("[GIF表情包(%s): %s | 缓存: %s]", tag, capText, m.Path))
+				} else {
+					notes = append(notes, fmt.Sprintf("[表情包: %s | 缓存: %s]", capText, m.Path))
+				}
 			} else {
 				notes = append(notes, fmt.Sprintf("[表情包: %s]", capText))
 			}
 		case "image":
 			if m.Path != "" {
-				notes = append(notes, fmt.Sprintf("[图片: %s]", m.Path))
+				if tag, animated := gifTagForAttachment(m); tag != "" {
+					if animated {
+						notes = append(notes, fmt.Sprintf("[GIF动图(%s): %s]", tag, m.Path))
+					} else {
+						notes = append(notes, fmt.Sprintf("[GIF(%s): %s]", tag, m.Path))
+					}
+				} else {
+					notes = append(notes, fmt.Sprintf("[图片: %s]", m.Path))
+				}
 			}
 		case "audio":
 			if m.Path != "" {

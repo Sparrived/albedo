@@ -329,6 +329,285 @@ func (w *Workspace) SavePortrait(character, srcPath string) (string, error) {
 	return dst, nil
 }
 
+type portraitAliasesFile struct {
+	Aliases map[string][]string `yaml:"aliases"`
+}
+
+var (
+	portraitParenRe   = regexp.MustCompile(`(?:\s*[（(][^()（）]*[）)])+$`)
+	portraitBotPfxRe  = regexp.MustCompile(`(?i)^bot[\s_-]+`)
+	portraitCompactRe = regexp.MustCompile(`[\s_\-·・.]+`)
+)
+
+func normalizePortraitAliasKey(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	s = portraitBotPfxRe.ReplaceAllString(s, "")
+	if stripped := strings.TrimSpace(portraitParenRe.ReplaceAllString(s, "")); stripped != "" {
+		s = stripped
+	}
+	return strings.ToLower(strings.TrimSpace(s))
+}
+
+func compactPortraitKey(s string) string {
+	return portraitCompactRe.ReplaceAllString(normalizePortraitAliasKey(s), "")
+}
+
+// PortraitAliases loads assets/portraits/aliases.yaml (hot-reloaded) and returns
+// canonical_character -> deduplicated list of aliases whose canonical key exists in ListPortraits().
+// Supports either:
+//
+//	aliases:
+//	  遇健_女版: ["轩宝", "2364852749"]
+//
+// or a flat YAML map of alias -> canonical_key.
+func (w *Workspace) PortraitAliases() map[string][]string {
+	catalog := w.ListPortraits()
+	if len(catalog) == 0 {
+		return nil
+	}
+	return w.portraitAliasesForCatalog(catalog)
+}
+
+func (w *Workspace) portraitAliasesForCatalog(catalog map[string][]string) map[string][]string {
+	path := filepath.Join(w.DataDir, "assets", "portraits", "aliases.yaml")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	canonicalLower := make(map[string]string, len(catalog))
+	for k := range catalog {
+		canonicalLower[strings.ToLower(k)] = k
+	}
+	resolveCanon := func(rawCanon string) (string, bool) {
+		c := strings.TrimSpace(rawCanon)
+		if c == "" {
+			return "", false
+		}
+		if _, ok := catalog[c]; ok {
+			return c, true
+		}
+		if exact, ok := canonicalLower[strings.ToLower(c)]; ok {
+			return exact, true
+		}
+		return "", false
+	}
+
+	out := make(map[string][]string)
+	seen := make(map[string]map[string]bool)
+	add := func(canon, alias string) {
+		alias = strings.TrimSpace(alias)
+		if alias == "" || strings.EqualFold(alias, canon) {
+			return
+		}
+		if seen[canon] == nil {
+			seen[canon] = make(map[string]bool)
+		}
+		lk := strings.ToLower(alias)
+		if seen[canon][lk] {
+			return
+		}
+		seen[canon][lk] = true
+		out[canon] = append(out[canon], alias)
+	}
+
+	var structured portraitAliasesFile
+	if err := yaml.Unmarshal(raw, &structured); err == nil && len(structured.Aliases) > 0 {
+		for rawCanon, list := range structured.Aliases {
+			canon, ok := resolveCanon(rawCanon)
+			if !ok {
+				continue
+			}
+			for _, al := range list {
+				add(canon, al)
+			}
+		}
+		return out
+	}
+
+	var flat map[string]string
+	if err := yaml.Unmarshal(raw, &flat); err == nil && len(flat) > 0 {
+		for al, rawCanon := range flat {
+			canon, ok := resolveCanon(rawCanon)
+			if !ok {
+				continue
+			}
+			add(canon, al)
+		}
+	}
+	return out
+}
+
+// ResolvePortrait resolves a character name, nickname, QQ ID, or group card
+// (e.g. "轩宝", "狐狐", "BOT yuki（池宇健开发）") to its canonical portrait key and paths.
+func (w *Workspace) ResolvePortrait(query string) (canonical string, paths []string, viaAlias bool, ok bool) {
+	q := strings.TrimSpace(query)
+	if q == "" {
+		return "", nil, false, false
+	}
+	catalog := w.ListPortraits()
+	if len(catalog) == 0 {
+		return "", nil, false, false
+	}
+	if p := catalog[q]; len(p) > 0 {
+		return q, p, false, true
+	}
+	for k, p := range catalog {
+		if strings.EqualFold(k, q) {
+			return k, p, false, true
+		}
+	}
+
+	qNorm := normalizePortraitAliasKey(q)
+	qCompact := compactPortraitKey(q)
+	aliases := w.portraitAliasesForCatalog(catalog)
+
+	// Exact / case-insensitive alias match first, then normalized alias match.
+	aliasMatch := func(normOnly bool) (string, []string, bool) {
+		canons := make([]string, 0, len(aliases))
+		for k := range aliases {
+			canons = append(canons, k)
+		}
+		sort.Strings(canons)
+		for _, canon := range canons {
+			for _, al := range aliases[canon] {
+				if !normOnly {
+					if strings.EqualFold(al, q) {
+						return canon, catalog[canon], true
+					}
+				} else {
+					alNorm := normalizePortraitAliasKey(al)
+					if (qNorm != "" && alNorm == qNorm) || (qCompact != "" && compactPortraitKey(al) == qCompact) {
+						return canon, catalog[canon], true
+					}
+				}
+			}
+		}
+		return "", nil, false
+	}
+	if canon, p, found := aliasMatch(false); found {
+		return canon, p, true, true
+	}
+	if canon, p, found := aliasMatch(true); found {
+		return canon, p, true, true
+	}
+
+	// Finally, normalized match against canonical keys (handles "BOT yuki（池宇健开发）" or "遇健女版").
+	keys := make([]string, 0, len(catalog))
+	for k := range catalog {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if qNorm != "" && normalizePortraitAliasKey(k) == qNorm {
+			return k, catalog[k], !strings.EqualFold(k, q), true
+		}
+	}
+	for _, k := range keys {
+		if qCompact != "" && compactPortraitKey(k) == qCompact {
+			return k, catalog[k], !strings.EqualFold(k, q), true
+		}
+	}
+	return "", nil, false, false
+}
+
+// FormatPortraitIndex returns a compact one-line portrait catalog with top alias hints
+// so prompts stay short while letting the model pass either canonical keys or aliases directly.
+func (w *Workspace) FormatPortraitIndex() string {
+	catalog := w.ListPortraits()
+	if len(catalog) == 0 {
+		return ""
+	}
+	aliases := w.portraitAliasesForCatalog(catalog)
+	keys := make([]string, 0, len(catalog))
+	for k := range catalog {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		als := aliases[k]
+		if len(als) == 0 {
+			parts = append(parts, k)
+			continue
+		}
+		var shown []string
+		for _, a := range als {
+			if isAllDigits(a) {
+				continue
+			}
+			shown = append(shown, a)
+			if len(shown) >= 2 {
+				break
+			}
+		}
+		if len(shown) > 0 {
+			parts = append(parts, fmt.Sprintf("%s(%s)", k, strings.Join(shown, "/")))
+		} else {
+			parts = append(parts, k)
+		}
+	}
+	return strings.Join(parts, "、")
+}
+
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// SavePortraitAlias appends an alias -> canonical portrait mapping into assets/portraits/aliases.yaml.
+func (w *Workspace) SavePortraitAlias(alias, canonical string) error {
+	al := strings.TrimSpace(alias)
+	canon := strings.TrimSpace(canonical)
+	if al == "" || canon == "" {
+		return fmt.Errorf("alias 和 character 不能为空")
+	}
+	catalog := w.ListPortraits()
+	resolvedCanon := ""
+	if _, ok := catalog[canon]; ok {
+		resolvedCanon = canon
+	} else {
+		for k := range catalog {
+			if strings.EqualFold(k, canon) {
+				resolvedCanon = k
+				break
+			}
+		}
+	}
+	if resolvedCanon == "" {
+		return fmt.Errorf("立绘库中不存在标准键 %q", canonical)
+	}
+	all := w.portraitAliasesForCatalog(catalog)
+	if all == nil {
+		all = make(map[string][]string)
+	}
+	for _, existing := range all[resolvedCanon] {
+		if strings.EqualFold(existing, al) {
+			return nil
+		}
+	}
+	all[resolvedCanon] = append(all[resolvedCanon], al)
+	dir := filepath.Join(w.DataDir, "assets", "portraits")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	raw, err := yaml.Marshal(portraitAliasesFile{Aliases: all})
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(dir, "aliases.yaml"), raw, 0o644)
+}
+
 var skippedHomeDirs = map[string]bool{
 	"node_modules":  true,
 	"__pycache__":   true,
