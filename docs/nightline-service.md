@@ -25,7 +25,7 @@ QQ → Albedo NapCat 专用入口 → 127.0.0.1:8941/internal/command → PG
 ## 渐进迁移边界
 
 - `migrate` 顺序执行 [001](../scripts/nightline/001.sql)、[002](../scripts/nightline/002.sql)、[003](../scripts/nightline/003.sql)。升级已有永久票版本只需新增 `notify_pending`，默认 false，不补推历史成品。先迁移再升级 bot 与 worker，最后更新 Albedo；不要重写已签车票。`reports` 唯一键是人格、年份、群、账号。
-- 建议单独建库。由表所有者执行迁移；运行角色只需数据库 CONNECT、schema USAGE、`reports` 的 SELECT/INSERT/UPDATE/DELETE 和 `sessions` 的 SELECT/INSERT/DELETE。生产凭证由运维注入；不要复用其他应用 owner。限制网络来源，跨机使用 `sslmode=verify-full` 和可信 CA。报告含私人正文、账号、统计和可还原的永久票，限制备份读取、日志采样和留存周期。
+- 可独立建库，也可作为 `albedo` 库内受严格权限隔离的 `nightline` schema 运行（由 `postgres` 拥有 schema 与表，撤销 `PUBLIC` 对 `public`/`nightline` schema 权限，禁止 `albedo_app`/`albedo_ro` 访问 `nightline`、同时禁止 `nightline` 访问 `public`）。由表所有者执行迁移；运行角色只需目标数据库 CONNECT、`nightline` schema USAGE、`reports` 的 SELECT/INSERT/UPDATE/DELETE 和 `sessions` 的 SELECT/INSERT/DELETE。生产凭证由运维注入；不要复用其他应用 owner。限制网络来源，跨机使用 `sslmode=verify-full` 和可信 CA。报告含私人正文、账号、统计和可还原的永久票，限制备份读取、日志采样和留存周期。
 - 现有 `SiriusPulse JSONL + Albedo SQLite` 仅由 worker 通过 [collect](../scripts/annual.py) 读取。下一阶段另做聊天表迁移：先按群、用户、时间、平台 ID 建对应关系，影子读取比较每人逐日计数和抽样原话，处理迁移重复和撤回，再切换读取源；暂不改聊天写入。
 
 ## 首次部署（Linux、仓库根目录）
