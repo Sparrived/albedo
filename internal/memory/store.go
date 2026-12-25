@@ -98,6 +98,15 @@ type storeBackend interface {
 	ActiveChatChannelsSince(since time.Time) ([]string, error)
 	LoadStickerCaptions() (map[string]string, error)
 	UpsertStickerCaption(hash, caption string) error
+	UpsertAuditTurn(t AuditTurn) error
+	AppendAuditToolCall(c AuditToolCall) error
+	AppendAuditEvent(e AuditEvent) error
+	QueryAuditTurns(f AuditTurnFilter) ([]AuditTurn, error)
+	QueryAuditToolCalls(f AuditToolCallFilter) ([]AuditToolCall, error)
+	QueryAuditEvents(f AuditEventFilter) ([]AuditEvent, error)
+	GetAuditTrace(traceID string) (*AuditTrace, error)
+	AuditStats(since time.Time) (AuditStats, error)
+	PruneAuditBefore(cutoff time.Time) (int64, error)
 }
 
 // Store owns passive memory & runtime state persistence (events, wakes, jobs, feeds, kv, sticker captions),

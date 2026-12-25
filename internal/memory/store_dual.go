@@ -223,3 +223,57 @@ func (d *dualStore) UpsertStickerCaption(hash, caption string) error {
 	}
 	return err
 }
+
+func (d *dualStore) UpsertAuditTurn(t AuditTurn) error {
+	if err := d.primary.UpsertAuditTurn(t); err != nil {
+		return err
+	}
+	d.warnSecondary("UpsertAuditTurn", d.secondary.UpsertAuditTurn(t))
+	return nil
+}
+
+func (d *dualStore) AppendAuditToolCall(c AuditToolCall) error {
+	if err := d.primary.AppendAuditToolCall(c); err != nil {
+		return err
+	}
+	d.warnSecondary("AppendAuditToolCall", d.secondary.AppendAuditToolCall(c))
+	return nil
+}
+
+func (d *dualStore) AppendAuditEvent(e AuditEvent) error {
+	if err := d.primary.AppendAuditEvent(e); err != nil {
+		return err
+	}
+	d.warnSecondary("AppendAuditEvent", d.secondary.AppendAuditEvent(e))
+	return nil
+}
+
+func (d *dualStore) QueryAuditTurns(f AuditTurnFilter) ([]AuditTurn, error) {
+	return d.primary.QueryAuditTurns(f)
+}
+
+func (d *dualStore) QueryAuditToolCalls(f AuditToolCallFilter) ([]AuditToolCall, error) {
+	return d.primary.QueryAuditToolCalls(f)
+}
+
+func (d *dualStore) QueryAuditEvents(f AuditEventFilter) ([]AuditEvent, error) {
+	return d.primary.QueryAuditEvents(f)
+}
+
+func (d *dualStore) GetAuditTrace(traceID string) (*AuditTrace, error) {
+	return d.primary.GetAuditTrace(traceID)
+}
+
+func (d *dualStore) AuditStats(since time.Time) (AuditStats, error) {
+	return d.primary.AuditStats(since)
+}
+
+func (d *dualStore) PruneAuditBefore(cutoff time.Time) (int64, error) {
+	n, err := d.primary.PruneAuditBefore(cutoff)
+	if err != nil {
+		return 0, err
+	}
+	_, serr := d.secondary.PruneAuditBefore(cutoff)
+	d.warnSecondary("PruneAuditBefore", serr)
+	return n, nil
+}

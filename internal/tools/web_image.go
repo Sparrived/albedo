@@ -397,6 +397,7 @@ func (t *generateImageTool) Execute(ctx context.Context, tc *core.TurnContext, r
 		}
 		directTrigger := tc.DirectTrigger && targetCh == tc.TriggerChannel
 		triggerActor := tc.TriggerActor
+		triggerActorID := tc.TriggerActorID
 		botOnlyTurn := tc.BotOnlyTurn
 		addressedTurn := tc.AddressedTurn
 		partnerTurn := tc.PartnerTurn
@@ -406,13 +407,43 @@ func (t *generateImageTool) Execute(ctx context.Context, tc *core.TurnContext, r
 		qualityStr := strings.TrimSpace(args.Quality)
 		jobID := fmt.Sprintf("imgjob-%d", time.Now().UnixNano())
 		autoSend := caption != "" && targetCh != "" && targetCh != "internal"
+		parentTraceID := tc.TraceID
+		rootTraceID := tc.RootTraceID
+		if rootTraceID == "" {
+			rootTraceID = parentTraceID
+		}
+		if rootTraceID == "" {
+			rootTraceID = jobID
+		}
+		started := time.Now().UTC()
+		_ = being.Store.SaveJob(memory.BackgroundJob{
+			ID:        jobID,
+			Command:   "generate_image: " + memory.SanitizeAuditText(promptText, 200),
+			Channel:   targetCh,
+			Status:    "running",
+			StartedAt: started,
+		})
+		being.RecordAuditEventDetail(memory.AuditEvent{
+			TraceID:       jobID,
+			ParentTraceID: parentTraceID,
+			RootTraceID:   rootTraceID,
+			Category:      "job",
+			Action:        "image_job_start",
+			Channel:       targetCh,
+			ActorID:       triggerActorID,
+			ActorName:     triggerActor,
+			Target:        jobID,
+			Status:        "ok",
+			Summary:       memory.SanitizeAuditText(promptText, 200),
+			Timestamp:     started,
+		}, map[string]any{"task": task, "size": sizeStr, "quality": qualityStr, "auto_send": autoSend, "refs": len(refs)})
 		being.TrackBackgroundJob(core.ActiveBackgroundJob{
 			ID:        jobID,
 			Kind:      "generate_image",
 			Channel:   targetCh,
 			Summary:   promptText,
 			AutoSend:  autoSend,
-			StartedAt: time.Now().UTC(),
+			StartedAt: started,
 		})
 
 		go func() {
@@ -424,12 +455,40 @@ func (t *generateImageTool) Execute(ctx context.Context, tc *core.TurnContext, r
 			}
 			runCtx, cancel := context.WithTimeout(context.Background(), asyncTimeout)
 			defer cancel()
-			outPath, note, err := runGenerateAndSave(runCtx, being, task, promptText, sizeStr, qualityStr, refs, matchedChars)
-			var meta map[string]any
+			outPath, note, err := runGenerateAndSave(runCtx, being, jobID, rootTraceID, targetCh, task, promptText, sizeStr, qualityStr, refs, matchedChars)
+			endedAt := time.Now().UTC()
+			meta := map[string]any{
+				"parent_trace_id": jobID,
+				"root_trace_id":   rootTraceID,
+			}
 			if len(triggerActors) > 0 {
-				meta = map[string]any{"trigger_actors": triggerActors}
+				meta["trigger_actors"] = triggerActors
 			}
 			if err != nil {
+				_ = being.Store.SaveJob(memory.BackgroundJob{
+					ID:        jobID,
+					Command:   "generate_image: " + memory.SanitizeAuditText(promptText, 200),
+					Channel:   targetCh,
+					Status:    "failed",
+					Output:    err.Error(),
+					StartedAt: started,
+					EndedAt:   endedAt,
+				})
+				being.RecordAuditEventDetail(memory.AuditEvent{
+					TraceID:       jobID,
+					ParentTraceID: parentTraceID,
+					RootTraceID:   rootTraceID,
+					Category:      "job",
+					Action:        "image_job_finish",
+					Channel:       targetCh,
+					ActorID:       triggerActorID,
+					ActorName:     triggerActor,
+					Target:        jobID,
+					Status:        "error",
+					DurationMs:    endedAt.Sub(started).Milliseconds(),
+					Summary:       "async image generation failed: " + err.Error(),
+					Timestamp:     endedAt,
+				}, map[string]any{"err": err.Error()})
 				being.FinishBackgroundJob(jobID)
 				being.Submit(core.Event{
 					ID:          "jobdone:" + jobID,
@@ -439,16 +498,44 @@ func (t *generateImageTool) Execute(ctx context.Context, tc *core.TurnContext, r
 					Kind:        "job_done",
 					Content:     fmt.Sprintf("后台生图失败：%v\n原提示词：%s\n请顺口告诉 %s 这次画图失败了或换个思路重试。", err, promptText, triggerActor),
 					DirectReply: directTrigger,
-					Timestamp:   time.Now().UTC(),
+					Timestamp:   endedAt,
 					Meta:        meta,
 				})
 				return
 			}
+			_ = being.Store.SaveJob(memory.BackgroundJob{
+				ID:        jobID,
+				Command:   "generate_image: " + memory.SanitizeAuditText(promptText, 200),
+				Channel:   targetCh,
+				Status:    "done",
+				Output:    note,
+				StartedAt: started,
+				EndedAt:   endedAt,
+			})
+			deliveredDirectly := false
 			if autoSend {
 				if derr := deliverGeneratedImage(runCtx, being, targetCh, directTrigger, botOnlyTurn, addressedTurn, partnerTurn, triggerActors, outPath, caption); derr == nil {
+					deliveredDirectly = true
 					being.Logger.Info("async generated image delivered directly", "channel", targetCh, "path", outPath)
-					return
 				}
+			}
+			being.RecordAuditEventDetail(memory.AuditEvent{
+				TraceID:       jobID,
+				ParentTraceID: parentTraceID,
+				RootTraceID:   rootTraceID,
+				Category:      "job",
+				Action:        "image_job_finish",
+				Channel:       targetCh,
+				ActorID:       triggerActorID,
+				ActorName:     triggerActor,
+				Target:        jobID,
+				Status:        "ok",
+				DurationMs:    endedAt.Sub(started).Milliseconds(),
+				Summary:       note,
+				Timestamp:     endedAt,
+			}, map[string]any{"path": outPath, "delivered_directly": deliveredDirectly})
+			if deliveredDirectly {
+				return
 			}
 			being.FinishBackgroundJob(jobID)
 			being.Submit(core.Event{
@@ -476,7 +563,7 @@ func (t *generateImageTool) Execute(ctx context.Context, tc *core.TurnContext, r
 		}
 	}
 
-	outPath, note, err := runGenerateAndSave(ctx, tc.Being, task, args.Prompt, strings.TrimSpace(args.Size), strings.TrimSpace(args.Quality), refs, matchedChars)
+	outPath, note, err := runGenerateAndSave(ctx, tc.Being, tc.TraceID, tc.RootTraceID, tc.TriggerChannel, task, args.Prompt, strings.TrimSpace(args.Size), strings.TrimSpace(args.Quality), refs, matchedChars)
 	if err != nil {
 		return core.ToolResult{Output: "生图失败: " + err.Error(), IsError: true}
 	}
@@ -495,7 +582,8 @@ func (t *generateImageTool) Execute(ctx context.Context, tc *core.TurnContext, r
 	}
 }
 
-func runGenerateAndSave(ctx context.Context, being *core.Being, task, prompt, size, quality string, refs, matchedChars []string) (string, string, error) {
+func runGenerateAndSave(ctx context.Context, being *core.Being, traceID, rootTraceID, channelID, task, prompt, size, quality string, refs, matchedChars []string) (string, string, error) {
+	started := time.Now()
 	res, err := being.LLM.GenerateImage(ctx, llm.ImageRequest{
 		Model:          task,
 		Prompt:         prompt,
@@ -503,7 +591,19 @@ func runGenerateAndSave(ctx context.Context, being *core.Being, task, prompt, si
 		Size:           size,
 		Quality:        quality,
 	})
+	durMs := time.Since(started).Milliseconds()
 	if err != nil {
+		being.RecordAuditEventDetail(memory.AuditEvent{
+			TraceID:     traceID,
+			RootTraceID: rootTraceID,
+			Category:    "llm",
+			Action:      "image_generate",
+			Channel:     channelID,
+			Target:      task,
+			Status:      "error",
+			DurationMs:  durMs,
+			Summary:     "image generation failed: " + err.Error(),
+		}, map[string]any{"size": size, "quality": quality, "refs": len(refs), "err": err.Error()})
 		return "", "", err
 	}
 	ext := ".png"
@@ -522,6 +622,30 @@ func runGenerateAndSave(ctx context.Context, being *core.Being, task, prompt, si
 	if err := os.WriteFile(outPath, res.Bytes, 0o644); err != nil {
 		return "", "", fmt.Errorf("保存图片失败: %w", err)
 	}
+	status := "ok"
+	if res.ParamsFallback {
+		status = "fallback"
+	}
+	being.RecordAuditEventDetail(memory.AuditEvent{
+		TraceID:     traceID,
+		RootTraceID: rootTraceID,
+		Category:    "llm",
+		Action:      "image_generate",
+		Channel:     channelID,
+		Target:      task,
+		Status:      status,
+		DurationMs:  durMs,
+		Summary:     fmt.Sprintf("generated %s (%d bytes)", filename, len(res.Bytes)),
+	}, map[string]any{
+		"path":            outPath,
+		"bytes":           len(res.Bytes),
+		"mime":            res.MimeType,
+		"size":            size,
+		"quality":         quality,
+		"params_fallback": res.ParamsFallback,
+		"portraits":       matchedChars,
+		"refs":            len(refs),
+	})
 	note := fmt.Sprintf("已生成并保存到 ~/generated/%s（路径：%s）", filename, outPath)
 	if len(matchedChars) > 0 {
 		note += fmt.Sprintf("，已自动参考人物立绘：%s（共 %d 张）", strings.Join(matchedChars, "、"), len(refs))

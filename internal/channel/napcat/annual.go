@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Sparrived/albedo/internal/config"
+	"github.com/Sparrived/albedo/internal/memory"
 )
 
 // 年度报告专门入口：默认关闭，只有三个环境变量齐备且合规时才启用。
@@ -145,26 +146,54 @@ func (a *Adapter) annualIntercept(messageType, groupID, userID, raw string) bool
 
 // handleAnnualCommand 在独立协程里处理年度报告指令，长耗时不会阻塞 WebSocket 读循环。
 func (a *Adapter) handleAnnualCommand(ctx context.Context, isGroup bool, groupID, userID string) {
+	started := time.Now()
+	ch := "qq:private:" + userID
+	if isGroup {
+		ch = "qq:group:" + groupID
+	}
+	record := func(status, summary string) {
+		if a.being == nil {
+			return
+		}
+		a.being.RecordAuditEventDetail(memory.AuditEvent{
+			Category:   "channel",
+			Action:     "annual_command",
+			Channel:    ch,
+			ActorID:    userID,
+			Target:     "/年度报告",
+			Status:     status,
+			DurationMs: time.Since(started).Milliseconds(),
+			Summary:    summary,
+		}, map[string]any{"is_group": isGroup, "group_id": groupID})
+	}
 	if !isGroup && !a.isAnnualGroupMember(ctx, userID) {
+		record("denied", "annual command denied: non-member")
 		a.sendAnnualText(ctx, false, "", userID, annualNotMember)
 		return
 	}
 	result, err := a.callAnnual(ctx, "command", map[string]string{"group": a.annual.group, "user": userID, "action": "claim"})
 	if err != nil || result.Message == "" {
 		a.logger.Warn("annual command failed")
+		record("error", "annual service call failed")
 		a.sendAnnualText(ctx, isGroup, groupID, userID, annualFailed)
 		return
 	}
 	msg := result.Message
 	if !isGroup {
-		a.sendAnnualText(ctx, false, "", userID, msg)
+		if a.sendAnnualText(ctx, false, "", userID, msg) != nil {
+			record("error", "annual private delivery failed")
+			return
+		}
+		record("ok", "annual private delivery succeeded")
 		return
 	}
 	// 群里只回固定提示；私聊送达失败时群里也只说失败。
 	if a.sendAnnualText(ctx, false, "", userID, msg) != nil {
+		record("error", "annual group-triggered private delivery failed")
 		a.sendAnnualText(ctx, true, groupID, userID, annualFailed)
 		return
 	}
+	record("ok", "annual group-triggered private delivery succeeded")
 	a.sendAnnualText(ctx, true, groupID, userID, annualGroupOK)
 }
 
@@ -250,9 +279,37 @@ func (a *Adapter) deliverAnnual(ctx context.Context) error {
 		return err
 	}
 	if !isDigits(result.User) || result.Message == "" || !a.annualIntercept("private", "", result.User, "/年度报告") || !a.isAnnualGroupMember(ctx, result.User) {
+		if a.being != nil {
+			a.being.RecordAuditEventDetail(memory.AuditEvent{
+				Category: "channel",
+				Action:   "annual_deliver",
+				ActorID:  result.User,
+				Target:   "annual_notification",
+				Status:   "denied",
+				Summary:  "annual notification recipient verification failed",
+			}, nil)
+		}
 		return fmt.Errorf("annual recipient not verified")
 	}
-	return a.sendAnnualText(ctx, false, "", result.User, result.Message)
+	err = a.sendAnnualText(ctx, false, "", result.User, result.Message)
+	if a.being != nil {
+		status := "ok"
+		summary := "annual notification delivered"
+		if err != nil {
+			status = "error"
+			summary = "annual notification delivery failed"
+		}
+		a.being.RecordAuditEventDetail(memory.AuditEvent{
+			Category: "channel",
+			Action:   "annual_deliver",
+			Channel:  "qq:private:" + result.User,
+			ActorID:  result.User,
+			Target:   "annual_notification",
+			Status:   status,
+			Summary:  summary,
+		}, nil)
+	}
+	return err
 }
 
 // sendAnnualText 直接走 OneBot 发送固定文案或私聊内容，不经过 Being。

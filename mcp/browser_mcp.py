@@ -742,11 +742,22 @@ async def handle_mcp(request: Request) -> JSONResponse:
     if method == "tools/call":
         name = str(params.get("name") or "")
         args = params.get("arguments") or {}
+        trace_id = (request.headers.get("x-albedo-trace-id") or "").strip()
+        channel = (request.headers.get("x-albedo-channel") or "").strip()
+        t0 = time.monotonic()
         try:
             result = await session.call_tool(name, args)
+            is_err = bool(isinstance(result, dict) and result.get("isError"))
+            log.info(
+                "audit mcp_tool tool=%s trace_id=%s channel=%s status=%s elapsed_ms=%d",
+                name, trace_id, channel, "error" if is_err else "ok", int((time.monotonic() - t0) * 1000),
+            )
             return JSONResponse({"jsonrpc": "2.0", "id": req_id, "result": result})
         except Exception as exc:
-            log.warning("tool %s failed: %s", name, exc)
+            log.warning(
+                "audit mcp_tool tool=%s trace_id=%s channel=%s status=error elapsed_ms=%d err=%s",
+                name, trace_id, channel, int((time.monotonic() - t0) * 1000), exc,
+            )
             return JSONResponse({
                 "jsonrpc": "2.0",
                 "id": req_id,

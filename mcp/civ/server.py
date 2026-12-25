@@ -19,6 +19,7 @@ import hmac
 import logging
 import os
 import re
+import time
 import urllib.parse
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -685,11 +686,18 @@ async def handle_slash(request: Request) -> JSONResponse:
         return JSONResponse({"handled": False})
 
     channel, actor_id, actor_name = _actor_headers(request)
+    trace_id = (request.headers.get("x-albedo-trace-id") or "").strip()
+    action = str(args.get("action") or "") if isinstance(args, dict) else ""
+    t0 = time.monotonic()
     try:
         svc = get_service()
         res = await svc.dispatch(args, channel=channel, actor_id=actor_id, actor_name=actor_name)
         if res.get("tone") == "epic" and res.get("ok"):
             asyncio.create_task(svc.notify_milestone_if_epic(_extract_group_id(channel), actor_name or actor_id, res))
+        log.info(
+            "audit slash action=%s trace_id=%s channel=%s actor_id=%s ok=%s elapsed_ms=%d",
+            action, trace_id, channel, actor_id, bool(res.get("ok", True)), int((time.monotonic() - t0) * 1000),
+        )
         return JSONResponse(
             {
                 "handled": True,
@@ -699,7 +707,7 @@ async def handle_slash(request: Request) -> JSONResponse:
             }
         )
     except Exception as exc:
-        log.exception("civ slash failed")
+        log.exception("audit slash action=%s trace_id=%s channel=%s actor_id=%s status=error elapsed_ms=%d", action, trace_id, channel, actor_id, int((time.monotonic() - t0) * 1000))
         return JSONResponse({"handled": True, "text": f"白银纪元处理失败：{exc}", "images": []})
 
 
@@ -747,9 +755,16 @@ async def handle_mcp(request: Request) -> JSONResponse:
                 status_code=400,
             )
         channel, actor_id, actor_name = _actor_headers(request)
+        trace_id = (request.headers.get("x-albedo-trace-id") or "").strip()
+        action = str(arguments.get("action") or "") if isinstance(arguments, dict) else ""
+        t0 = time.monotonic()
         try:
             res = await get_service().dispatch(arguments, channel=channel, actor_id=actor_id, actor_name=actor_name)
             txt = res.get("mcp_text") or res.get("text") or ""
+            log.info(
+                "audit mcp_tool tool=%s action=%s trace_id=%s channel=%s actor_id=%s ok=%s elapsed_ms=%d",
+                name, action, trace_id, channel, actor_id, bool(res.get("ok", True)), int((time.monotonic() - t0) * 1000),
+            )
             return JSONResponse(
                 {
                     "jsonrpc": "2.0",
@@ -761,7 +776,7 @@ async def handle_mcp(request: Request) -> JSONResponse:
                 }
             )
         except Exception as exc:
-            log.exception("civ mcp tool failed")
+            log.exception("audit mcp_tool tool=%s action=%s trace_id=%s channel=%s actor_id=%s status=error elapsed_ms=%d", name, action, trace_id, channel, actor_id, int((time.monotonic() - t0) * 1000))
             return JSONResponse(
                 {
                     "jsonrpc": "2.0",

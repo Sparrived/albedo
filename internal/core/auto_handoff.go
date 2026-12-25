@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Sparrived/albedo/internal/llm"
+	"github.com/Sparrived/albedo/internal/memory"
 )
 
 const foregroundHandoffAge = 120 * time.Second
@@ -49,6 +50,17 @@ func (b *Being) tryAutoHandoff(ctx context.Context, ev Event, tc *TurnContext, m
 	}
 	if !b.AcquireBackgroundSlot() {
 		b.Logger.Warn("auto handoff not started: background slots full", "channel", tc.TriggerChannel)
+		b.RecordAuditEventDetail(memory.AuditEvent{
+			TraceID:       tc.TraceID,
+			RootTraceID:   tc.RootTraceID,
+			Category:      "turn",
+			Action:        "auto_handoff",
+			Channel:       tc.TriggerChannel,
+			ActorID:       tc.TriggerActorID,
+			ActorName:     tc.TriggerActor,
+			Status:        "denied",
+			Summary:       "auto handoff skipped: background slots full",
+		}, map[string]any{"event_id": ev.ID})
 		b.handoffReceipt(ctx, tc, "这项任务还没完成，后台暂时满了，这次没有排进去。等空下来，可以把剩下的部分再交给我。")
 		return true
 	}
@@ -65,8 +77,20 @@ func (b *Being) tryAutoHandoff(ctx context.Context, ev Event, tc *TurnContext, m
 		goal = "继续完成当前 QQ 请求"
 	}
 	b.TrackBackgroundJob(ActiveBackgroundJob{ID: id, Kind: "spawn_task", Channel: tc.TriggerChannel, Summary: goal})
-	req := BackgroundTaskRequest{TaskID: id, Goal: truncate(goal, 300), TargetChannel: tc.TriggerChannel, TriggerActor: tc.TriggerActor, TriggerActorID: tc.TriggerActorID, TriggerActors: append([]string(nil), tc.TriggerActors...), TriggerIsMaster: tc.TriggerIsMaster, DirectTrigger: tc.DirectTrigger, ToolGroups: groups, Continuation: append([]llm.Message(nil), messages...)}
+	req := BackgroundTaskRequest{TaskID: id, Goal: truncate(goal, 300), TargetChannel: tc.TriggerChannel, TriggerActor: tc.TriggerActor, TriggerActorID: tc.TriggerActorID, TriggerActors: append([]string(nil), tc.TriggerActors...), TriggerIsMaster: tc.TriggerIsMaster, DirectTrigger: tc.DirectTrigger, ToolGroups: groups, Continuation: append([]llm.Message(nil), messages...), ParentTraceID: tc.TraceID, RootTraceID: tc.RootTraceID}
 	b.Logger.Info("foreground work moved to background", "task_id", id, "channel", tc.TriggerChannel)
+	b.RecordAuditEventDetail(memory.AuditEvent{
+		TraceID:       tc.TraceID,
+		RootTraceID:   tc.RootTraceID,
+		Category:      "turn",
+		Action:        "auto_handoff",
+		Channel:       tc.TriggerChannel,
+		ActorID:       tc.TriggerActorID,
+		ActorName:     tc.TriggerActor,
+		Target:        id,
+		Status:        "ok",
+		Summary:       "foreground work moved to background: " + truncate(goal, 120),
+	}, map[string]any{"task_id": id, "groups": groups})
 	go b.RunBackgroundTask(req)
 	b.handoffReceipt(ctx, tc, fmt.Sprintf("剩下的我转到后台接着做啦（%s），有结果会回到这里。", id))
 	return true

@@ -23,6 +23,7 @@ import (
 	"github.com/Sparrived/albedo/internal/config"
 	"github.com/Sparrived/albedo/internal/core"
 	"github.com/Sparrived/albedo/internal/llm"
+	"github.com/Sparrived/albedo/internal/memory"
 )
 
 // Manager manages connections to configured MCP servers (stdio or Streamable HTTP)
@@ -64,11 +65,25 @@ func (m *Manager) ConnectAll(ctx context.Context, servers []config.MCPServer, be
 		}
 		if err != nil {
 			m.logger.Warn("mcp connect failed, skipping server", "server", srv.Name, "err", err)
+			being.RecordAuditEventDetail(memory.AuditEvent{
+				Category: "system",
+				Action:   "mcp_connect",
+				Target:   srv.Name,
+				Status:   "error",
+				Summary:  "mcp dial failed: " + err.Error(),
+			}, map[string]any{"url": srv.URL, "command": srv.Command, "err": err.Error()})
 			continue
 		}
 		tools, err := client.ListTools(ctx)
 		if err != nil {
 			m.logger.Warn("mcp tools/list failed", "server", srv.Name, "err", err)
+			being.RecordAuditEventDetail(memory.AuditEvent{
+				Category: "system",
+				Action:   "mcp_connect",
+				Target:   srv.Name,
+				Status:   "error",
+				Summary:  "mcp tools/list failed: " + err.Error(),
+			}, map[string]any{"err": err.Error()})
 			_ = client.Close()
 			continue
 		}
@@ -99,6 +114,13 @@ func (m *Manager) ConnectAll(ctx context.Context, servers []config.MCPServer, be
 		if strings.TrimSpace(srv.SlashURL) != "" && len(srv.SlashPrefixes) > 0 {
 			being.RegisterSlashRoute(srv.SlashPrefixes, srv.SlashURL, srv.Headers)
 		}
+		being.RecordAuditEventDetail(memory.AuditEvent{
+			Category: "system",
+			Action:   "mcp_connect",
+			Target:   srv.Name,
+			Status:   "ok",
+			Summary:  fmt.Sprintf("connected mcp %s (%d tools, deferred=%v)", srv.Name, registered, !srv.Eager),
+		}, map[string]any{"tools": registered, "deferred": !srv.Eager, "slash_prefixes": srv.SlashPrefixes})
 		m.logger.Info("mcp server connected", "server", srv.Name, "tools", registered, "deferred", !srv.Eager)
 	}
 }
@@ -494,6 +516,12 @@ func (a *mcpToolAdapter) Execute(ctx context.Context, tc *core.TurnContext, raw 
 			"X-Albedo-Channel":  tc.TriggerChannel,
 			"X-Albedo-Actor":    url.QueryEscape(tc.TriggerActor),
 			"X-Albedo-Actor-Id": tc.TriggerActorID,
+		}
+		if tc.TraceID != "" {
+			extraHeaders["X-Albedo-Trace-Id"] = tc.TraceID
+		}
+		if tc.RootTraceID != "" {
+			extraHeaders["X-Albedo-Root-Trace-Id"] = tc.RootTraceID
 		}
 	}
 	res, err := a.client.CallToolWithHeaders(ctx, a.tool.Name, args, extraHeaders)

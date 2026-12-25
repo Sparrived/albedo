@@ -32,6 +32,10 @@ type TurnContext struct {
 	TriggerActors   []string // human actor IDs in the triggering batch
 	BotOnlyTurn     bool     // true when the turn was triggered exclusively by another bot
 	TriggerEventID  string
+	TraceID         string
+	RootTraceID     string
+	Runner          string // "main" | "subtask"
+	Step            int
 	SentCount       int
 	LoadedGroups    map[string]bool // deferred MCP/extension tool groups disclosed during this turn
 	ExcludedTools   map[string]bool // optional tool names blocked in this turn (e.g. background workers)
@@ -207,6 +211,32 @@ func (r *ToolRegistry) GroupToolNames(group string) []string {
 		return nil
 	}
 	return append([]string(nil), g.toolOrder...)
+}
+
+// GroupOf returns the logical group name for a registered tool ("core", a deferred group name, or "mcp"/"unknown").
+func (r *ToolRegistry) GroupOf(name string) string {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return "unknown"
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for _, eager := range r.order {
+		if eager == name {
+			return "core"
+		}
+	}
+	for _, gn := range r.groupOrder {
+		for _, tn := range r.groups[gn].toolOrder {
+			if tn == name {
+				return gn
+			}
+		}
+	}
+	if strings.HasPrefix(name, "mcp_") {
+		return "mcp"
+	}
+	return "unknown"
 }
 
 // Definitions returns ALL registered tool definitions (eager + deferred) in deterministic order.

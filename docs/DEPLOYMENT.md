@@ -249,7 +249,7 @@ sensors:
   search_endpoint: ""
   polls: []
 
-# 可选：被动记忆（events / meme_* / wakes / jobs / feed_items / kv / sticker_captions）存储后端
+# 可选：被动记忆（events / meme_* / wakes / jobs / feed_items / kv / sticker_captions / audit_*）存储后端
 # 主动记忆（SOUL.md / MEMORY.md / memory/* / skills/*）始终保留本地 Markdown。
 # 渐进迁移顺序：sqlite -> dual(read_backend: sqlite) -> dual(read_backend: postgres) -> postgres
 storage:
@@ -260,6 +260,14 @@ storage:
     max_conns: 6
     connect_timeout_seconds: 5
     query_timeout_seconds: 5
+
+# 可选：全链路可追溯与工具调用审计（默认开启，随 storage 写入 SQLite / PG / dual，自动脱敏密钥与按天清理）
+audit:
+  enabled: true
+  retention_days: 90           # 自动清理超过 N 天的审计记录；0 表示永久保留
+  max_arg_bytes: 16384         # 单次工具入参最大落盘字节数
+  max_output_bytes: 16384      # 单次工具输出最大落盘字节数
+  max_detail_bytes: 8192       # 单条系统审计详情最大落盘字节数
 ```
 
 ### AMKR 任务绑定建议
@@ -414,8 +422,15 @@ docker stats --no-stream albedo albedo-gacha albedo-browser albedo-phone
 docker compose up -d --no-deps albedo
 docker compose build gacha-mcp && docker compose up -d --no-deps gacha-mcp
 
-# 实时查看主循环日志（含 steps / elapsed_ms / llm_ms / tool_ms / cache_hit）
+# 实时查看主循环日志（含 trace_id / steps / elapsed_ms / llm_ms / tool_ms / cache_hit）
 docker logs -f --tail 50 albedo
+
+# 审计与全链路回溯（自动适配 sqlite / dual / postgres，支持 -json 输出）
+docker exec albedo albedo audit stats -config /app/data/yuebai/config.yaml -since 24h
+docker exec albedo albedo audit turns -config /app/data/yuebai/config.yaml -since 24h -limit 20
+docker exec albedo albedo audit tools -config /app/data/yuebai/config.yaml -tool bash -limit 20 -full
+docker exec albedo albedo audit events -config /app/data/yuebai/config.yaml -category guard -since 24h
+docker exec albedo albedo audit trace -config /app/data/yuebai/config.yaml -id <trace_id> -full
 ```
 
 - **热更新人设与记忆**：直接编辑 `data/yuebai/SOUL.md`、`data/yuebai/MEMORY.md`、`data/yuebai/memory/subscriptions.yaml`，下一轮对话自动读取，**无需重启容器**。

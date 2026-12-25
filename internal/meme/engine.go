@@ -218,13 +218,32 @@ func (e *Engine) runLearnerOnce(ctx context.Context, channel string) {
 	if err != nil || len(entries) == 0 {
 		return
 	}
+	startSeq := entries[0].Seq
 	maxSeq := entries[len(entries)-1].Seq
+	started := time.Now()
 
 	runCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 
 	e.learnJargons(runCtx, entries)
 	_ = e.store.SetCursor(channel, LearnerJargon, maxSeq, time.Now().UTC())
+	if e.hist != nil && (e.cfg == nil || e.cfg.Audit.IsEnabled()) {
+		_ = e.hist.AppendAuditEvent(memory.AuditEvent{
+			Category:   "meme",
+			Action:     "learn_batch",
+			Channel:    channel,
+			Target:     LearnerJargon,
+			Status:     "ok",
+			DurationMs: time.Since(started).Milliseconds(),
+			Summary:    fmt.Sprintf("meme learner processed %d messages (seq %d..%d)", len(entries), startSeq, maxSeq),
+			DetailJSON: memory.EncodeAuditJSON(map[string]any{
+				"messages":  len(entries),
+				"start_seq": startSeq,
+				"end_seq":   maxSeq,
+			}, 2048, "{}"),
+			Timestamp: time.Now().UTC(),
+		})
+	}
 }
 
 // BuildTurnHint performs zero-LLM jargon matching and returns a compact reference block

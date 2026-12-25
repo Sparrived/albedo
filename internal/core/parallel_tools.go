@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/Sparrived/albedo/internal/llm"
+	"github.com/Sparrived/albedo/internal/memory"
 )
 
 // isConcurrentSafeTool reports whether a tool call is strictly read-only / stateless
@@ -50,21 +51,44 @@ func (b *Being) executeToolBatch(
 		return results, 0
 	}
 
-	runOne := func(call llm.ToolCall) ToolResult {
-		if len(tc.priorCalls) > 0 && tc.priorCalls[handoffCallKey(call.Name, call.Arguments)] {
-			return ToolResult{Output: "这个调用在前台已尝试过，请用已有记录，不要重做。", IsError: true}
-		}
-		if excluded != nil && excluded[call.Name] {
-			return ToolResult{
+	type callAuditMeta struct {
+		startedAt  time.Time
+		durationMs int64
+		status     string
+		concurrent bool
+	}
+	audits := make([]callAuditMeta, len(calls))
+
+	runOne := func(idx int, call llm.ToolCall, concurrent bool) ToolResult {
+		t0 := time.Now()
+		var res ToolResult
+		status := "ok"
+		if tc != nil && len(tc.priorCalls) > 0 && tc.priorCalls[handoffCallKey(call.Name, call.Arguments)] {
+			res = ToolResult{Output: "这个调用在前台已尝试过，请用已有记录，不要重做。", IsError: true}
+			status = "blocked"
+		} else if excluded != nil && excluded[call.Name] {
+			res = ToolResult{
 				Output: "后台分身不能直接调用该工具，请把结果写进最终摘要交回主意识处理。",
 			}
+			status = "blocked"
+		} else {
+			res = b.Tools.Execute(ctx, tc, call.Name, call.Arguments)
+			if res.IsError {
+				status = "error"
+			}
 		}
-		return b.Tools.Execute(ctx, tc, call.Name, call.Arguments)
+		audits[idx] = callAuditMeta{
+			startedAt:  t0.UTC(),
+			durationMs: time.Since(t0).Milliseconds(),
+			status:     status,
+			concurrent: concurrent,
+		}
+		return res
 	}
 
 	for i := 0; i < len(calls); {
 		if !isConcurrentSafeCall(calls[i]) {
-			results[i] = runOne(calls[i])
+			results[i] = runOne(i, calls[i], false)
 			i++
 			continue
 		}
@@ -73,7 +97,7 @@ func (b *Being) executeToolBatch(
 			j++
 		}
 		if j-i == 1 {
-			results[i] = runOne(calls[i])
+			results[i] = runOne(i, calls[i], false)
 		} else {
 			var wg sync.WaitGroup
 			for k := i; k < j; k++ {
@@ -82,12 +106,86 @@ func (b *Being) executeToolBatch(
 				wg.Add(1)
 				go func() {
 					defer wg.Done()
-					results[idx] = runOne(call)
+					results[idx] = runOne(idx, call, true)
 				}()
 			}
 			wg.Wait()
 		}
 		i = j
 	}
+
+	if b.AuditEnabled() {
+		traceID := ""
+		rootTraceID := ""
+		runner := "main"
+		step := 0
+		channel := ""
+		actorID := ""
+		actorName := ""
+		isMaster := false
+		if tc != nil {
+			traceID = tc.TraceID
+			rootTraceID = tc.RootTraceID
+			if tc.Runner != "" {
+				runner = tc.Runner
+			}
+			step = tc.Step
+			channel = tc.TriggerChannel
+			actorID = tc.TriggerActorID
+			actorName = tc.TriggerActor
+			isMaster = tc.TriggerIsMaster
+		}
+		if traceID == "" {
+			traceID = b.NewTraceID("toolbatch")
+		}
+		if rootTraceID == "" {
+			rootTraceID = traceID
+		}
+		for i, call := range calls {
+			res := results[i]
+			meta := audits[i]
+			resolvedTool, _ := actualHandoffCall(call.Name, call.Arguments)
+			if strings.TrimSpace(resolvedTool) == "" {
+				resolvedTool = call.Name
+			}
+			var media []map[string]string
+			for _, p := range res.ImagePaths {
+				media = append(media, map[string]string{"kind": "image", "path": p})
+			}
+			for _, p := range res.AudioPaths {
+				media = append(media, map[string]string{"kind": "audio", "path": p})
+			}
+			mediaJSON := "[]"
+			if len(media) > 0 {
+				mediaJSON = memory.EncodeAuditJSON(media, 4096, "[]")
+			}
+			b.RecordAuditToolCall(memory.AuditToolCall{
+				TraceID:       traceID,
+				RootTraceID:   rootTraceID,
+				Runner:        runner,
+				Step:          step,
+				CallIndex:     i,
+				ToolCallID:    call.ID,
+				ToolName:      call.Name,
+				ResolvedTool:  resolvedTool,
+				ToolGroup:     b.Tools.GroupOf(resolvedTool),
+				Channel:       channel,
+				ActorID:       actorID,
+				ActorName:     actorName,
+				IsMaster:      isMaster,
+				ArgumentsJSON: call.Arguments,
+				OutputText:    res.Output,
+				OutputBytes:   len(res.Output),
+				MediaJSON:     mediaJSON,
+				Status:        meta.status,
+				IsError:       res.IsError,
+				EndTurn:       res.EndTurn,
+				Concurrent:    meta.concurrent,
+				DurationMs:    meta.durationMs,
+				StartedAt:     meta.startedAt,
+			})
+		}
+	}
+
 	return results, time.Since(started)
 }

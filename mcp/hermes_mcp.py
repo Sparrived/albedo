@@ -369,10 +369,18 @@ class MCPHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}})
             return
         if method == "tools/call":
+            tool_name = str(params.get("name") or "")
             is_master = self.headers.get("X-Albedo-Master", "").lower() == "true"
             channel = self.headers.get("X-Albedo-Channel", "").strip()
             actor = unquote(self.headers.get("X-Albedo-Actor", "")).strip()
-            result = handle_tool_call(str(params.get("name") or ""), params.get("arguments") or {}, is_master, actor, channel)
+            trace_id = self.headers.get("X-Albedo-Trace-Id", "").strip()
+            t0 = time.monotonic()
+            result = handle_tool_call(tool_name, params.get("arguments") or {}, is_master, actor, channel)
+            is_err = bool(isinstance(result, dict) and result.get("isError"))
+            log.info(
+                "audit mcp_tool tool=%s trace_id=%s channel=%s master=%s status=%s elapsed_ms=%d",
+                tool_name, trace_id, channel, is_master, "error" if is_err else "ok", int((time.monotonic() - t0) * 1000),
+            )
             self._send_json(200, {"jsonrpc": "2.0", "id": req_id, "result": result})
             return
 

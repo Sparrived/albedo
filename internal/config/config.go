@@ -27,6 +27,21 @@ type Config struct {
 	Sensors  SensorsConfig  `yaml:"sensors"`
 	Meme     MemeConfig     `yaml:"meme"`
 	Storage  StorageConfig  `yaml:"storage"`
+	Audit    AuditConfig    `yaml:"audit"`
+}
+
+// AuditConfig controls structured audit & traceability persistence for turns, tool calls, and subsystem events.
+type AuditConfig struct {
+	Enabled        *bool `yaml:"enabled"`          // default true
+	RetentionDays  int   `yaml:"retention_days"`   // default 90; 0 disables automatic pruning
+	MaxArgBytes    int   `yaml:"max_arg_bytes"`    // default 16384
+	MaxOutputBytes int   `yaml:"max_output_bytes"` // default 16384
+	MaxDetailBytes int   `yaml:"max_detail_bytes"` // default 8192
+}
+
+// IsEnabled reports whether audit persistence is enabled (defaults to true).
+func (a AuditConfig) IsEnabled() bool {
+	return a.Enabled == nil || *a.Enabled
 }
 
 // StorageConfig controls passive memory & runtime state persistence (events, wakes, jobs, feeds, kv, meme, sticker captions).
@@ -279,6 +294,13 @@ func Default() *Config {
 				QueryTimeoutSec:   5,
 			},
 		},
+		Audit: AuditConfig{
+			Enabled:        boolPtr(true),
+			RetentionDays:  90,
+			MaxArgBytes:    16384,
+			MaxOutputBytes: 16384,
+			MaxDetailBytes: 8192,
+		},
 	}
 }
 
@@ -374,6 +396,21 @@ func (c *Config) Validate() error {
 	}
 	if c.Storage.Postgres.QueryTimeoutSec <= 0 {
 		c.Storage.Postgres.QueryTimeoutSec = 5
+	}
+	if c.Audit.Enabled == nil {
+		c.Audit.Enabled = boolPtr(true)
+	}
+	if c.Audit.RetentionDays < 0 {
+		c.Audit.RetentionDays = 90
+	}
+	if c.Audit.MaxArgBytes <= 0 {
+		c.Audit.MaxArgBytes = 16384
+	}
+	if c.Audit.MaxOutputBytes <= 0 {
+		c.Audit.MaxOutputBytes = 16384
+	}
+	if c.Audit.MaxDetailBytes <= 0 {
+		c.Audit.MaxDetailBytes = 8192
 	}
 	return nil
 }

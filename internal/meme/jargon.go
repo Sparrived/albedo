@@ -317,6 +317,24 @@ func (e *Engine) inferJargon(ctx context.Context, j Jargon) {
 		ResultStatus: nextStatus,
 		CreatedAt:    now,
 	})
+	if e.hist != nil && (e.cfg == nil || e.cfg.Audit.IsEnabled()) {
+		_ = e.hist.AppendAuditEvent(memory.AuditEvent{
+			Category: "meme",
+			Action:   "jargon_infer",
+			Target:   fresh.Term,
+			Status:   "ok",
+			Summary:  fmt.Sprintf("jargon #%d %q -> %s (seen=%d): %s", fresh.ID, fresh.Term, nextStatus, fresh.SeenCount, meaning),
+			DetailJSON: memory.EncodeAuditJSON(map[string]any{
+				"jargon_id":     fresh.ID,
+				"term":          fresh.Term,
+				"result_status": nextStatus,
+				"seen_count":    fresh.SeenCount,
+				"meaning":       meaning,
+				"vibe":          vibe,
+			}, 2048, "{}"),
+			Timestamp: now,
+		})
+	}
 }
 
 func (e *Engine) buildEvidenceText(seqs []int64) string {

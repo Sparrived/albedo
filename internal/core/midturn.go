@@ -220,6 +220,21 @@ func (b *Being) injectMidTurnMessages(
 		*messages = append(*messages, llm.Message{Role: "user", Content: text})
 	}
 	b.Logger.Info("mid-turn messages injected", "channel", inbox.channel, "count", len(flushed))
+	evIDs := make([]string, 0, len(flushed))
+	for _, ev := range flushed {
+		evIDs = append(evIDs, ev.ID)
+	}
+	b.RecordAuditEventDetail(memory.AuditEvent{
+		TraceID:     tc.TraceID,
+		RootTraceID: tc.RootTraceID,
+		Category:    "turn",
+		Action:      "midturn_inject",
+		Channel:     inbox.channel,
+		ActorID:     flushed[len(flushed)-1].Actor.ID,
+		ActorName:   flushed[len(flushed)-1].Actor.Name,
+		Status:      "ok",
+		Summary:     fmt.Sprintf("injected %d mid-turn message(s)", len(flushed)),
+	}, map[string]any{"count": len(flushed), "event_ids": evIDs, "step": tc.Step})
 	return true
 }
 

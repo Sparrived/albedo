@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -80,6 +81,8 @@ type Being struct {
 	captionUnboundUntil time.Time
 	glanceUnboundUntil  time.Time
 	workerUnboundUntil  time.Time
+
+	traceSeq atomic.Uint64
 }
 
 // ActiveBackgroundJob tracks an in-flight asynchronous job so subsequent turns
@@ -486,6 +489,15 @@ func (b *Being) runWakeTicker(ctx context.Context) {
 				ch = "internal"
 			}
 			if _, direct, baseID, isJobRetry := parseJobDoneRetryID(w.ID); isJobRetry {
+				b.RecordAuditEventDetail(memory.AuditEvent{
+					Category:  "job",
+					Action:    "job_retry_fired",
+					Channel:   ch,
+					Target:    w.ID,
+					Status:    "ok",
+					Summary:   "job_done retry wake fired: " + baseID,
+					Timestamp: nowUTC,
+				}, map[string]any{"base_id": baseID, "direct": direct})
 				b.Submit(Event{
 					ID:          w.ID,
 					Source:      "job",
@@ -498,6 +510,15 @@ func (b *Being) runWakeTicker(ctx context.Context) {
 				})
 				continue
 			}
+			b.RecordAuditEventDetail(memory.AuditEvent{
+				Category:  "wake",
+				Action:    "wake_fired",
+				Channel:   ch,
+				Target:    w.ID,
+				Status:    "ok",
+				Summary:   truncate(w.Note, 160),
+				Timestamp: nowUTC,
+			}, map[string]any{"due_at": w.DueAt.Format(time.RFC3339)})
 			b.Submit(Event{
 				ID:        "wake:" + w.ID,
 				Source:    "wake",
@@ -520,8 +541,18 @@ func (b *Being) runWakeTicker(ctx context.Context) {
 				} else {
 					note += "想拿起专属手机随便逛逛、上网搜点好玩的、折腾家目录、找宿主机邻居小墨串个门，或者想到什么有趣的事顺手发给临雀或群里聊两句，全随你心情！"
 				}
+				wanderID := fmt.Sprintf("wander:%d", nowUTC.Unix())
+				b.RecordAuditEventDetail(memory.AuditEvent{
+					Category:  "wake",
+					Action:    "wander_triggered",
+					Channel:   "internal",
+					Target:    wanderID,
+					Status:    "ok",
+					Summary:   fmt.Sprintf("idle wander triggered (unread_feed=%d)", unread),
+					Timestamp: nowUTC,
+				}, map[string]any{"unread_feed": unread, "idle_minutes": int(nowUTC.Sub(lastAct).Minutes())})
 				b.Submit(Event{
-					ID:        fmt.Sprintf("wander:%d", nowUTC.Unix()),
+					ID:        wanderID,
 					Source:    "wake",
 					Channel:   "internal",
 					Actor:     Actor{ID: "self", Name: b.Config.Name},
@@ -623,6 +654,15 @@ func (b *Being) maybeTriggerDailyConsolidation(nowUTC time.Time) {
 	if sb.Len() == 0 {
 		return
 	}
+	b.RecordAuditEventDetail(memory.AuditEvent{
+		Category:  "wake",
+		Action:    "consolidate_triggered",
+		Channel:   "internal",
+		Target:    "consolidate:" + today,
+		Status:    "ok",
+		Summary:   fmt.Sprintf("daily memory consolidation triggered (%d recent messages)", len(items)),
+		Timestamp: nowUTC,
+	}, map[string]any{"date": today, "messages": len(items)})
 	b.Submit(Event{
 		ID:        "consolidate:" + today,
 		Source:    "memory",
@@ -668,6 +708,17 @@ func (b *Being) ProcessBatch(ctx context.Context, batch []Event) {
 		partnerTurn = fromPartner
 		switch decision {
 		case DecisionStoreOnly:
+			if botOnly {
+				b.RecordAuditEventDetail(memory.AuditEvent{
+					Category:  "guard",
+					Action:    "group_skipped",
+					Channel:   primary.Channel,
+					ActorID:   primary.Actor.ID,
+					ActorName: primary.Actor.Name,
+					Status:    "skipped",
+					Summary:   "bot-only group batch suppressed by guard",
+				}, map[string]any{"batch_size": len(batch), "bot_only": true})
+			}
 			return
 		case DecisionGlance:
 			if !b.shouldJoinFromGlance(ctx, primary.Channel, now) {
@@ -683,6 +734,15 @@ func (b *Being) ProcessBatch(ctx context.Context, batch []Event) {
 		decision, botOnly := b.Guard.DecidePrivateBatch(primary.Channel, batch, now.UTC())
 		botOnlyTurn = botOnly
 		if decision == DecisionStoreOnly {
+			b.RecordAuditEventDetail(memory.AuditEvent{
+				Category:  "guard",
+				Action:    "private_skipped",
+				Channel:   primary.Channel,
+				ActorID:   primary.Actor.ID,
+				ActorName: primary.Actor.Name,
+				Status:    "skipped",
+				Summary:   "private batch suppressed by guard",
+			}, map[string]any{"batch_size": len(batch), "bot_only": botOnly})
 			return
 		}
 		directTrigger = true
@@ -747,6 +807,20 @@ func (b *Being) ProcessBatch(ctx context.Context, batch []Event) {
 	systemPrompt := b.buildSystemPrompt()
 	messages, cacheKey := b.buildTurnMessages(batch, now, partnerTurn, includeWorkContext, preloadedGroupList)
 
+	traceID := b.NewTraceID("turn")
+	parentTraceID, rootTraceID := extractBatchTraceLink(batch)
+	if rootTraceID == "" {
+		rootTraceID = traceID
+	}
+	triggerIDs := make([]string, 0, len(batch))
+	for _, ev := range batch {
+		if ev.ID != "" {
+			triggerIDs = append(triggerIDs, ev.ID)
+		}
+	}
+	triggerIDsJSON := memory.EncodeAuditJSON(triggerIDs, 2048, "[]")
+	triggerSummary := truncate(strings.TrimSpace(primary.Content), 500)
+
 	tc := &TurnContext{
 		Being:           b,
 		TriggerChannel:  primary.Channel,
@@ -759,6 +833,9 @@ func (b *Being) ProcessBatch(ctx context.Context, batch []Event) {
 		TriggerActors:   humanActors,
 		BotOnlyTurn:     botOnlyTurn,
 		TriggerEventID:  primary.ID,
+		TraceID:         traceID,
+		RootTraceID:     rootTraceID,
+		Runner:          "main",
 		LoadedGroups:    loadedGroups,
 	}
 
@@ -777,16 +854,44 @@ func (b *Being) ProcessBatch(ctx context.Context, batch []Event) {
 	var totalTokens int
 	var totalPrompt int
 	var totalCached int
+	var totalCompletion int
 	var step0Prompt int
 	var step0Cached int
 	var calledTools []string
 	var lastThought string
 	turnStarted := time.Now()
+	turnStartedUTC := turnStarted.UTC()
 	var llmDur time.Duration
 	var toolDur time.Duration
 	stepsUsed := 0
 	longTurnHintSent := false
+	handedOff := false
 	var handoffProgress foregroundProgress
+
+	b.RecordAuditTurn(memory.AuditTurn{
+		TraceID:         traceID,
+		ParentTraceID:   parentTraceID,
+		RootTraceID:     rootTraceID,
+		Kind:            "turn",
+		Source:          primary.Source,
+		TriggerKind:     primary.Kind,
+		Channel:         primary.Channel,
+		ActorID:         primary.Actor.ID,
+		ActorName:       primary.Actor.Name,
+		IsMaster:        allMaster,
+		TriggerEventIDs: triggerIDsJSON,
+		TriggerSummary:  triggerSummary,
+		Model:           b.Config.LLM.ChatTask,
+		Status:          "running",
+		MetaJSON: memory.EncodeAuditJSON(map[string]any{
+			"batch_size":     len(batch),
+			"direct_trigger": directTrigger,
+			"addressed":      anyAddressed,
+			"partner_turn":   partnerTurn,
+			"bot_only":       botOnlyTurn,
+		}, 2048, "{}"),
+		StartedAt: turnStartedUTC,
+	})
 
 	// Keep tool definitions 100% static across all steps and turns so upstream KV prompt caches
 	// are never invalidated by mid-turn load_tools calls (deferred tools run via call_extension).
@@ -794,6 +899,7 @@ func (b *Being) ProcessBatch(ctx context.Context, batch []Event) {
 
 	for step := 0; step < maxSteps; step++ {
 		stepsUsed = step + 1
+		tc.Step = step
 		if step > 0 {
 			pruneVisionMessagesBatch(messages, 8, 2)
 		}
@@ -805,10 +911,26 @@ func (b *Being) ProcessBatch(ctx context.Context, batch []Event) {
 			Tools:          toolDefs,
 			PromptCacheKey: cacheKey,
 		})
-		llmDur += time.Since(llmStart)
+		stepLLMDur := time.Since(llmStart)
+		llmDur += stepLLMDur
 		if err != nil {
 			b.Logger.Error("llm chat failed", "step", step, "channel", primary.Channel, "err", err)
+			b.RecordAuditEventDetail(memory.AuditEvent{
+				TraceID:       traceID,
+				ParentTraceID: parentTraceID,
+				RootTraceID:   rootTraceID,
+				Category:      "llm",
+				Action:        "chat_call",
+				Channel:       primary.Channel,
+				ActorID:       primary.Actor.ID,
+				ActorName:     primary.Actor.Name,
+				Target:        b.Config.LLM.ChatTask,
+				Status:        "error",
+				DurationMs:    stepLLMDur.Milliseconds(),
+				Summary:       fmt.Sprintf("step %d llm chat failed: %v", step, err),
+			}, map[string]any{"step": step, "err": err.Error()})
 			if retryableHandoffError(err) && b.tryAutoHandoff(ctx, primary, tc, messages, handoffProgress) {
+				handedOff = true
 				break
 			}
 			if primary.Kind == "wake_due" && tc.SentCount == 0 && !containsTool(calledTools, "schedule_wake") && !containsTool(calledTools, "ext:schedule_wake") {
@@ -816,11 +938,73 @@ func (b *Being) ProcessBatch(ctx context.Context, batch []Event) {
 			} else if primary.Kind == "job_done" && tc.SentCount == 0 && !containsTool(calledTools, "schedule_wake") && !containsTool(calledTools, "ext:schedule_wake") {
 				b.maybeRetryFailedJobDone(ctx, primary, err)
 			}
+			endedAt := time.Now().UTC()
+			b.RecordAuditTurn(memory.AuditTurn{
+				TraceID:          traceID,
+				ParentTraceID:    parentTraceID,
+				RootTraceID:      rootTraceID,
+				Kind:             "turn",
+				Source:           primary.Source,
+				TriggerKind:      primary.Kind,
+				Channel:          primary.Channel,
+				ActorID:          primary.Actor.ID,
+				ActorName:        primary.Actor.Name,
+				IsMaster:         allMaster,
+				TriggerEventIDs:  triggerIDsJSON,
+				TriggerSummary:   triggerSummary,
+				Model:            b.Config.LLM.ChatTask,
+				Status:           "error",
+				ErrorText:        err.Error(),
+				Steps:            stepsUsed,
+				ToolCount:        len(calledTools),
+				ToolsJSON:        memory.EncodeAuditJSON(calledTools, 4096, "[]"),
+				SentCount:        tc.SentCount,
+				PromptTokens:     totalPrompt,
+				CachedTokens:     totalCached,
+				CompletionTokens: totalCompletion,
+				TotalTokens:      totalTokens,
+				LLMMs:            llmDur.Milliseconds(),
+				ToolMs:           toolDur.Milliseconds(),
+				ElapsedMs:        time.Since(turnStarted).Milliseconds(),
+				Thought:          truncate(lastThought, 1000),
+				MetaJSON: memory.EncodeAuditJSON(map[string]any{
+					"batch_size":     len(batch),
+					"direct_trigger": directTrigger,
+					"addressed":      anyAddressed,
+					"s0_prompt":      step0Prompt,
+					"s0_cached":      step0Cached,
+				}, 2048, "{}"),
+				StartedAt: turnStartedUTC,
+				EndedAt:   endedAt,
+			})
 			return
 		}
+		b.RecordAuditEventDetail(memory.AuditEvent{
+			TraceID:       traceID,
+			ParentTraceID: parentTraceID,
+			RootTraceID:   rootTraceID,
+			Category:      "llm",
+			Action:        "chat_call",
+			Channel:       primary.Channel,
+			ActorID:       primary.Actor.ID,
+			ActorName:     primary.Actor.Name,
+			Target:        b.Config.LLM.ChatTask,
+			Status:        "ok",
+			DurationMs:    stepLLMDur.Milliseconds(),
+			Summary:       fmt.Sprintf("step %d chat: %d tool_calls, %d tokens", step, len(res.ToolCalls), res.Usage.TotalTokens),
+		}, map[string]any{
+			"step":              step,
+			"tool_calls":        len(res.ToolCalls),
+			"prompt_tokens":     res.Usage.PromptTokens,
+			"cached_tokens":     res.Usage.CachedPromptTokens(),
+			"completion_tokens": res.Usage.CompletionTokens,
+			"total_tokens":      res.Usage.TotalTokens,
+			"upstream_ms":       int64(res.UpstreamMs),
+		})
 		totalTokens += res.Usage.TotalTokens
 		totalPrompt += res.Usage.PromptTokens
 		totalCached += res.Usage.CachedPromptTokens()
+		totalCompletion += res.Usage.CompletionTokens
 		if step == 0 {
 			step0Prompt = res.Usage.PromptTokens
 			step0Cached = res.Usage.CachedPromptTokens()
@@ -904,6 +1088,7 @@ func (b *Being) ProcessBatch(ctx context.Context, batch []Event) {
 			break
 		}
 		if (step == maxSteps-1 || time.Since(turnStarted) >= foregroundHandoffAge) && b.tryAutoHandoff(ctx, primary, tc, messages, handoffProgress) {
+			handedOff = true
 			break
 		}
 		if !longTurnHintSent && step >= 4 && step < maxSteps-2 && time.Since(turnStarted) > 120*time.Second {
@@ -933,13 +1118,62 @@ func (b *Being) ProcessBatch(ctx context.Context, batch []Event) {
 	if step0Prompt > 0 {
 		s0Pct = fmt.Sprintf("%.0f%%", float64(step0Cached)*100/float64(step0Prompt))
 	}
+	turnStatus := "ok"
+	if handedOff {
+		turnStatus = "handoff"
+	} else if tc.SentCount == 0 && len(calledTools) == 0 {
+		turnStatus = "silent"
+	}
+	endedAt := time.Now().UTC()
+	elapsedMs := time.Since(turnStarted).Milliseconds()
+	b.RecordAuditTurn(memory.AuditTurn{
+		TraceID:          traceID,
+		ParentTraceID:    parentTraceID,
+		RootTraceID:      rootTraceID,
+		Kind:             "turn",
+		Source:           primary.Source,
+		TriggerKind:      primary.Kind,
+		Channel:          primary.Channel,
+		ActorID:          primary.Actor.ID,
+		ActorName:        primary.Actor.Name,
+		IsMaster:         allMaster,
+		TriggerEventIDs:  triggerIDsJSON,
+		TriggerSummary:   triggerSummary,
+		Model:            b.Config.LLM.ChatTask,
+		Status:           turnStatus,
+		Steps:            stepsUsed,
+		ToolCount:        len(calledTools),
+		ToolsJSON:        memory.EncodeAuditJSON(calledTools, 4096, "[]"),
+		SentCount:        tc.SentCount,
+		PromptTokens:     totalPrompt,
+		CachedTokens:     totalCached,
+		CompletionTokens: totalCompletion,
+		TotalTokens:      totalTokens,
+		LLMMs:            llmDur.Milliseconds(),
+		ToolMs:           toolDur.Milliseconds(),
+		ElapsedMs:        elapsedMs,
+		Thought:          truncate(lastThought, 1000),
+		MetaJSON: memory.EncodeAuditJSON(map[string]any{
+			"batch_size":     len(batch),
+			"direct_trigger": directTrigger,
+			"addressed":      anyAddressed,
+			"partner_turn":   partnerTurn,
+			"cache_hit":      cachePct,
+			"s0_prompt":      step0Prompt,
+			"s0_cached":      step0Cached,
+			"s0_hit":         s0Pct,
+		}, 2048, "{}"),
+		StartedAt: turnStartedUTC,
+		EndedAt:   endedAt,
+	})
 	b.Logger.Info(
 		"turn finished",
+		"trace_id", traceID,
 		"channel", primary.Channel,
 		"source", primary.Source,
 		"kind", primary.Kind,
 		"steps", stepsUsed,
-		"elapsed_ms", time.Since(turnStarted).Milliseconds(),
+		"elapsed_ms", elapsedMs,
 		"llm_ms", llmDur.Milliseconds(),
 		"tool_ms", toolDur.Milliseconds(),
 		"tools", calledTools,
@@ -995,6 +1229,8 @@ func (b *Being) shouldJoinFromGlance(ctx context.Context, channelID string, now 
 			"只输出一个词：JOIN 或 SKIP。",
 		b.Config.Name,
 	)
+	started := time.Now()
+	usedFallback := false
 	res, err := b.LLM.Chat(ctx, llm.ChatRequest{
 		Model:        task,
 		SystemPrompt: prompt,
@@ -1005,17 +1241,50 @@ func (b *Being) shouldJoinFromGlance(ctx context.Context, channelID string, now 
 		b.glanceUnboundUntil = time.Now().Add(30 * time.Minute)
 		b.captionMu.Unlock()
 		b.Logger.Info("glance_task not bound in AMKR yet, caching fallback to chat_task for 30m", "task", task, "fallback", b.Config.LLM.ChatTask)
+		usedFallback = true
+		task = b.Config.LLM.ChatTask
 		res, err = b.LLM.Chat(ctx, llm.ChatRequest{
-			Model:        b.Config.LLM.ChatTask,
+			Model:        task,
 			SystemPrompt: prompt,
 			Messages:     []llm.Message{{Role: "user", Content: lines.String()}},
 		})
 	}
+	durMs := time.Since(started).Milliseconds()
 	if err != nil {
 		b.Logger.Debug("group glance call failed", "err", err)
+		b.RecordAuditEventDetail(memory.AuditEvent{
+			Category:   "guard",
+			Action:     "glance",
+			Channel:    channelID,
+			Target:     task,
+			Status:     "error",
+			DurationMs: durMs,
+			Summary:    "group glance failed: " + err.Error(),
+		}, map[string]any{"fallback": usedFallback, "err": err.Error()})
 		return false
 	}
-	return strings.Contains(strings.ToUpper(strings.TrimSpace(res.Content)), "JOIN")
+	join := strings.Contains(strings.ToUpper(strings.TrimSpace(res.Content)), "JOIN")
+	decision := "SKIP"
+	status := "skipped"
+	if join {
+		decision = "JOIN"
+		status = "ok"
+	}
+	b.RecordAuditEventDetail(memory.AuditEvent{
+		Category:   "guard",
+		Action:     "glance",
+		Channel:    channelID,
+		Target:     task,
+		Status:     status,
+		DurationMs: durMs,
+		Summary:    "ambient glance decision: " + decision,
+	}, map[string]any{
+		"decision":      decision,
+		"fallback":      usedFallback,
+		"prompt_tokens": res.Usage.PromptTokens,
+		"total_tokens":  res.Usage.TotalTokens,
+	})
+	return join
 }
 
 func (b *Being) buildSystemPrompt() string {
@@ -1354,27 +1623,53 @@ func (b *Being) processStickerCaptionJob(ctx context.Context, job stickerCaption
 			},
 		}},
 	}
+	capStarted := time.Now()
 	capCtx, cancel := context.WithTimeout(ctx, 35*time.Second)
 	res, cerr := b.LLM.Chat(capCtx, capReq)
 	cancel()
+	capDurMs := time.Since(capStarted).Milliseconds()
 	if cerr != nil {
 		if captionTask != b.Config.LLM.ChatTask && isUnconfiguredTaskErr(cerr) {
 			b.captionMu.Lock()
 			b.captionUnboundUntil = time.Now().Add(30 * time.Minute)
 			b.captionMu.Unlock()
 			b.Logger.Info("caption_task not bound in AMKR yet; pausing background sticker captioning for 30m", "task", captionTask)
+			b.RecordAuditEventDetail(memory.AuditEvent{
+				Category:   "llm",
+				Action:     "sticker_caption",
+				Target:     captionTask,
+				Status:     "skipped",
+				DurationMs: capDurMs,
+				Summary:    "caption_task unbound, pausing 30m",
+			}, map[string]any{"event_id": job.eventID, "hash": job.hash})
 			return
 		}
 		b.captionMu.Lock()
 		b.captionFailedUntil[job.hash] = time.Now().Add(10 * time.Minute)
 		b.captionMu.Unlock()
 		b.Logger.Warn("sticker caption failed", "path", job.path, "err", cerr)
+		b.RecordAuditEventDetail(memory.AuditEvent{
+			Category:   "llm",
+			Action:     "sticker_caption",
+			Target:     captionTask,
+			Status:     "error",
+			DurationMs: capDurMs,
+			Summary:    "sticker caption failed: " + cerr.Error(),
+		}, map[string]any{"event_id": job.eventID, "hash": job.hash, "path": job.path})
 		return
 	}
 	capText := strings.TrimSpace(strings.ReplaceAll(res.Content, "\n", " "))
 	if capText != "" {
 		b.Stickers.Set(job.hash, capText)
 		_ = b.Store.UpdateEventStickerCaption(job.eventID, job.path, capText)
+		b.RecordAuditEventDetail(memory.AuditEvent{
+			Category:   "llm",
+			Action:     "sticker_caption",
+			Target:     captionTask,
+			Status:     "ok",
+			DurationMs: capDurMs,
+			Summary:    truncate(capText, 120),
+		}, map[string]any{"event_id": job.eventID, "hash": job.hash, "total_tokens": res.Usage.TotalTokens})
 	}
 }
 
@@ -1445,10 +1740,25 @@ func (b *Being) pruneMediaCaches() {
 	const maxGeneratedBytes = 500 * 1024 * 1024  // 500 MB
 	if n, freed := memory.PruneDirByAgeAndSize(filepath.Join(b.Config.DataDir, "media_cache"), 7*24*time.Hour, maxMediaCacheBytes); n > 0 {
 		b.Logger.Info("media_cache pruned", "removed", n, "freed_mb", freed/(1024*1024))
+		b.RecordAuditEventDetail(memory.AuditEvent{
+			Category: "system",
+			Action:   "cache_prune",
+			Target:   "media_cache",
+			Status:   "ok",
+			Summary:  fmt.Sprintf("pruned %d files (%d MB)", n, freed/(1024*1024)),
+		}, map[string]any{"removed": n, "freed_bytes": freed})
 	}
 	if n, freed := memory.PruneDirByAgeAndSize(filepath.Join(b.Config.HomeDir, "generated"), 30*24*time.Hour, maxGeneratedBytes); n > 0 {
 		b.Logger.Info("generated images pruned", "removed", n, "freed_mb", freed/(1024*1024))
+		b.RecordAuditEventDetail(memory.AuditEvent{
+			Category: "system",
+			Action:   "cache_prune",
+			Target:   "generated",
+			Status:   "ok",
+			Summary:  fmt.Sprintf("pruned %d files (%d MB)", n, freed/(1024*1024)),
+		}, map[string]any{"removed": n, "freed_bytes": freed})
 	}
+	b.PruneAudit()
 }
 
 const (
@@ -1528,6 +1838,14 @@ func (b *Being) maybeRetryFailedJobDone(ctx context.Context, ev Event, cause err
 	direct := ev.DirectReply || (isRetry && prevDirect)
 	if attempt >= maxJobDoneRetries {
 		b.Logger.Warn("job_done retry limit reached, giving up", "id", ev.ID, "channel", ev.Channel, "attempts", attempt, "err", cause)
+		b.RecordAuditEventDetail(memory.AuditEvent{
+			Category: "job",
+			Action:   "retry_exhausted",
+			Channel:  ev.Channel,
+			Target:   ev.ID,
+			Status:   "error",
+			Summary:  fmt.Sprintf("job_done retry limit (%d) reached: %v", attempt, cause),
+		}, map[string]any{"attempts": attempt, "base_id": baseID})
 		return
 	}
 	nextAttempt := attempt + 1
@@ -1554,6 +1872,14 @@ func (b *Being) maybeRetryFailedJobDone(ctx context.Context, ev Event, cause err
 		return
 	}
 	b.NotifyWake()
+	b.RecordAuditEventDetail(memory.AuditEvent{
+		Category: "job",
+		Action:   "retry_scheduled",
+		Channel:  ch,
+		Target:   retryID,
+		Status:   "ok",
+		Summary:  fmt.Sprintf("scheduled job_done retry %d/%d at %s", nextAttempt, maxJobDoneRetries, dueAt.Format(time.RFC3339)),
+	}, map[string]any{"attempt": nextAttempt, "due_at": dueAt.Format(time.RFC3339), "err": cause.Error()})
 	b.Logger.Warn(
 		"job_done delivery failed, scheduled bounded retry",
 		"retry_id", retryID,
@@ -1590,6 +1916,14 @@ func (b *Being) maybeRetryFailedWake(ev Event, cause error) {
 	attempt, baseID := parseWakeRetryID(ev.ID)
 	if attempt >= maxWakeRetries {
 		b.Logger.Warn("wake_due retry limit reached, giving up", "id", ev.ID, "attempts", attempt, "err", cause)
+		b.RecordAuditEventDetail(memory.AuditEvent{
+			Category: "wake",
+			Action:   "retry_exhausted",
+			Channel:  ev.Channel,
+			Target:   ev.ID,
+			Status:   "error",
+			Summary:  fmt.Sprintf("wake retry limit (%d) reached: %v", attempt, cause),
+		}, map[string]any{"attempts": attempt, "base_id": baseID})
 		return
 	}
 	nextAttempt := attempt + 1
@@ -1612,6 +1946,14 @@ func (b *Being) maybeRetryFailedWake(ev Event, cause error) {
 		return
 	}
 	b.NotifyWake()
+	b.RecordAuditEventDetail(memory.AuditEvent{
+		Category: "wake",
+		Action:   "retry_scheduled",
+		Channel:  ch,
+		Target:   retryID,
+		Status:   "ok",
+		Summary:  fmt.Sprintf("scheduled wake retry %d/%d at %s", nextAttempt, maxWakeRetries, dueAt.Format(time.RFC3339)),
+	}, map[string]any{"attempt": nextAttempt, "due_at": dueAt.Format(time.RFC3339), "err": cause.Error()})
 	b.Logger.Warn(
 		"wake_due failed, scheduled bounded retry",
 		"retry_id", retryID,

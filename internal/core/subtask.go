@@ -28,6 +28,8 @@ type BackgroundTaskRequest struct {
 	MaxSteps        int
 	Timeout         time.Duration
 	Continuation    []llm.Message // optional foreground transcript, including completed tool results
+	ParentTraceID   string        // originating turn trace ID
+	RootTraceID     string        // root causal trace ID
 }
 
 // RunBackgroundTask executes an async sub-agent ReAct loop and submits a job_done
@@ -56,6 +58,22 @@ func (b *Being) RunBackgroundTask(req BackgroundTaskRequest) {
 	}
 
 	started := time.Now().UTC()
+	traceID := strings.TrimSpace(req.TaskID)
+	if traceID == "" {
+		traceID = b.NewTraceID("subtask")
+	}
+	rootTraceID := strings.TrimSpace(req.RootTraceID)
+	if rootTraceID == "" {
+		if strings.TrimSpace(req.ParentTraceID) != "" {
+			rootTraceID = strings.TrimSpace(req.ParentTraceID)
+		} else {
+			rootTraceID = traceID
+		}
+	}
+	triggerKind := "spawn_task"
+	if req.Continuation != nil {
+		triggerKind = "auto_handoff"
+	}
 	b.TrackBackgroundJob(ActiveBackgroundJob{
 		ID:        req.TaskID,
 		Kind:      "spawn_task",
@@ -71,6 +89,41 @@ func (b *Being) RunBackgroundTask(req BackgroundTaskRequest) {
 		Status:    "running",
 		StartedAt: started,
 	})
+	b.RecordAuditTurn(memory.AuditTurn{
+		TraceID:         traceID,
+		ParentTraceID:   req.ParentTraceID,
+		RootTraceID:     rootTraceID,
+		Kind:            "subtask",
+		Source:          "job",
+		TriggerKind:     triggerKind,
+		Channel:         targetCh,
+		ActorID:         req.TriggerActorID,
+		ActorName:       req.TriggerActor,
+		IsMaster:        req.TriggerIsMaster,
+		TriggerEventIDs: memory.EncodeAuditJSON([]string{req.TaskID}, 1024, "[]"),
+		TriggerSummary:  truncate(req.Goal, 500),
+		Status:          "running",
+		MetaJSON: memory.EncodeAuditJSON(map[string]any{
+			"task_id":      req.TaskID,
+			"tool_groups":  req.ToolGroups,
+			"continuation": req.Continuation != nil,
+		}, 2048, "{}"),
+		StartedAt: started,
+	})
+	b.RecordAuditEventDetail(memory.AuditEvent{
+		TraceID:       traceID,
+		ParentTraceID: req.ParentTraceID,
+		RootTraceID:   rootTraceID,
+		Category:      "job",
+		Action:        "subtask_start",
+		Channel:       targetCh,
+		ActorID:       req.TriggerActorID,
+		ActorName:     req.TriggerActor,
+		Target:        req.TaskID,
+		Status:        "ok",
+		Summary:       triggerKind + ": " + truncate(req.Goal, 160),
+		Timestamp:     started,
+	}, map[string]any{"max_steps": maxSteps, "tool_groups": req.ToolGroups, "continuation": req.Continuation != nil})
 
 	ctx, cancel := context.WithTimeout(b.baseContext(), timeout)
 	defer cancel()
@@ -138,6 +191,9 @@ func (b *Being) RunBackgroundTask(req BackgroundTaskRequest) {
 		AddressedTurn:   true,
 		PartnerTurn:     true,
 		TriggerEventID:  req.TaskID,
+		TraceID:         traceID,
+		RootTraceID:     rootTraceID,
+		Runner:          "subtask",
 		LoadedGroups:    loadedGroups,
 		ExcludedTools:   excluded,
 	}
@@ -151,6 +207,8 @@ func (b *Being) RunBackgroundTask(req BackgroundTaskRequest) {
 	var calledTools []string
 	var totalPrompt int
 	var totalCached int
+	var totalCompletion int
+	var totalTokens int
 	var step0Prompt int
 	var step0Cached int
 	var finalText string
@@ -182,6 +240,7 @@ func (b *Being) RunBackgroundTask(req BackgroundTaskRequest) {
 
 	for step := 0; step < maxSteps; step++ {
 		stepsUsed = step + 1
+		tc.Step = step
 		if ctx.Err() != nil {
 			runErr = ctx.Err()
 			break
@@ -190,6 +249,7 @@ func (b *Being) RunBackgroundTask(req BackgroundTaskRequest) {
 			pruneVisionMessagesBatch(messages, 8, 2)
 		}
 		llmStart := time.Now()
+		usedFallback := false
 		res, err := b.LLM.Chat(ctx, llm.ChatRequest{
 			Model:          workerModel,
 			SystemPrompt:   sys.String(),
@@ -202,6 +262,7 @@ func (b *Being) RunBackgroundTask(req BackgroundTaskRequest) {
 			b.workerUnboundUntil = time.Now().Add(30 * time.Minute)
 			b.captionMu.Unlock()
 			b.Logger.Info("worker_task not bound in AMKR yet, falling back to chat_task for 30m", "task", workerModel, "fallback", b.Config.LLM.ChatTask)
+			usedFallback = true
 			workerModel = b.Config.LLM.ChatTask
 			res, err = b.LLM.Chat(ctx, llm.ChatRequest{
 				Model:          workerModel,
@@ -211,13 +272,56 @@ func (b *Being) RunBackgroundTask(req BackgroundTaskRequest) {
 				PromptCacheKey: cacheKey,
 			})
 		}
-		llmDur += time.Since(llmStart)
+		stepLLMDur := time.Since(llmStart)
+		llmDur += stepLLMDur
 		if err != nil {
+			b.RecordAuditEventDetail(memory.AuditEvent{
+				TraceID:       traceID,
+				ParentTraceID: req.ParentTraceID,
+				RootTraceID:   rootTraceID,
+				Category:      "llm",
+				Action:        "subtask_chat",
+				Channel:       targetCh,
+				ActorID:       req.TriggerActorID,
+				ActorName:     req.TriggerActor,
+				Target:        workerModel,
+				Status:        "error",
+				DurationMs:    stepLLMDur.Milliseconds(),
+				Summary:       fmt.Sprintf("step %d subtask llm failed: %v", step, err),
+			}, map[string]any{"step": step, "fallback": usedFallback, "err": err.Error()})
 			runErr = err
 			break
 		}
+		llmStatus := "ok"
+		if usedFallback {
+			llmStatus = "fallback"
+		}
+		b.RecordAuditEventDetail(memory.AuditEvent{
+			TraceID:       traceID,
+			ParentTraceID: req.ParentTraceID,
+			RootTraceID:   rootTraceID,
+			Category:      "llm",
+			Action:        "subtask_chat",
+			Channel:       targetCh,
+			ActorID:       req.TriggerActorID,
+			ActorName:     req.TriggerActor,
+			Target:        workerModel,
+			Status:        llmStatus,
+			DurationMs:    stepLLMDur.Milliseconds(),
+			Summary:       fmt.Sprintf("step %d subtask llm: %d tool_calls, %d tokens", step, len(res.ToolCalls), res.Usage.TotalTokens),
+		}, map[string]any{
+			"step":              step,
+			"fallback":          usedFallback,
+			"tool_calls":        len(res.ToolCalls),
+			"prompt_tokens":     res.Usage.PromptTokens,
+			"cached_tokens":     res.Usage.CachedPromptTokens(),
+			"completion_tokens": res.Usage.CompletionTokens,
+			"total_tokens":      res.Usage.TotalTokens,
+		})
 		totalPrompt += res.Usage.PromptTokens
 		totalCached += res.Usage.CachedPromptTokens()
+		totalCompletion += res.Usage.CompletionTokens
+		totalTokens += res.Usage.TotalTokens
 		if step == 0 {
 			step0Prompt = res.Usage.PromptTokens
 			step0Cached = res.Usage.CachedPromptTokens()
@@ -234,7 +338,11 @@ func (b *Being) RunBackgroundTask(req BackgroundTaskRequest) {
 		for _, call := range res.ToolCalls {
 			wireCalls = append(wireCalls, call.ToWire())
 			if !excluded[call.Name] {
-				calledTools = append(calledTools, call.Name)
+				loggedName := call.Name
+				if resolved, _ := actualHandoffCall(call.Name, call.Arguments); call.Name == "call_extension" && resolved != "" && resolved != call.Name {
+					loggedName = "ext:" + resolved
+				}
+				calledTools = append(calledTools, loggedName)
 			}
 		}
 		messages = append(messages, llm.Message{
@@ -301,6 +409,8 @@ func (b *Being) RunBackgroundTask(req BackgroundTaskRequest) {
 		finalText = truncated
 	}
 
+	endedAt := time.Now().UTC()
+	elapsedMs := endedAt.Sub(started).Milliseconds()
 	_ = b.Store.SaveJob(memory.BackgroundJob{
 		ID:        req.TaskID,
 		Command:   "spawn_task: " + truncate(req.Goal, 200),
@@ -308,13 +418,84 @@ func (b *Being) RunBackgroundTask(req BackgroundTaskRequest) {
 		Status:    status,
 		Output:    finalText,
 		StartedAt: started,
-		EndedAt:   time.Now().UTC(),
+		EndedAt:   endedAt,
 	})
 
 	cachePct := "0%"
 	if totalPrompt > 0 {
 		cachePct = fmt.Sprintf("%.0f%%", float64(totalCached)*100/float64(totalPrompt))
 	}
+	auditStatus := "ok"
+	errText := ""
+	if status != "done" {
+		auditStatus = "error"
+		if runErr != nil {
+			errText = runErr.Error()
+		} else {
+			errText = truncate(finalText, 300)
+		}
+	}
+	b.RecordAuditTurn(memory.AuditTurn{
+		TraceID:          traceID,
+		ParentTraceID:    req.ParentTraceID,
+		RootTraceID:      rootTraceID,
+		Kind:             "subtask",
+		Source:           "job",
+		TriggerKind:      triggerKind,
+		Channel:          targetCh,
+		ActorID:          req.TriggerActorID,
+		ActorName:        req.TriggerActor,
+		IsMaster:         req.TriggerIsMaster,
+		TriggerEventIDs:  memory.EncodeAuditJSON([]string{req.TaskID}, 1024, "[]"),
+		TriggerSummary:   truncate(req.Goal, 500),
+		Model:            workerModel,
+		Status:           auditStatus,
+		ErrorText:        errText,
+		Steps:            stepsUsed,
+		ToolCount:        len(calledTools),
+		ToolsJSON:        memory.EncodeAuditJSON(calledTools, 4096, "[]"),
+		PromptTokens:     totalPrompt,
+		CachedTokens:     totalCached,
+		CompletionTokens: totalCompletion,
+		TotalTokens:      totalTokens,
+		LLMMs:            llmDur.Milliseconds(),
+		ToolMs:           toolDur.Milliseconds(),
+		ElapsedMs:        elapsedMs,
+		Thought:          truncate(finalText, 1000),
+		MetaJSON: memory.EncodeAuditJSON(map[string]any{
+			"task_id":      req.TaskID,
+			"job_status":   status,
+			"cache_hit":    cachePct,
+			"s0_prompt":    step0Prompt,
+			"s0_cached":    step0Cached,
+			"continuation": req.Continuation != nil,
+		}, 2048, "{}"),
+		StartedAt: started,
+		EndedAt:   endedAt,
+	})
+	b.RecordAuditEventDetail(memory.AuditEvent{
+		TraceID:       traceID,
+		ParentTraceID: req.ParentTraceID,
+		RootTraceID:   rootTraceID,
+		Category:      "job",
+		Action:        "subtask_finish",
+		Channel:       targetCh,
+		ActorID:       req.TriggerActorID,
+		ActorName:     req.TriggerActor,
+		Target:        req.TaskID,
+		Status:        auditStatus,
+		DurationMs:    elapsedMs,
+		Summary:       fmt.Sprintf("subtask %s (%s): %d steps, %d tools", req.TaskID, status, stepsUsed, len(calledTools)),
+		Timestamp:     endedAt,
+	}, map[string]any{
+		"status":  status,
+		"steps":   stepsUsed,
+		"tools":   calledTools,
+		"llm_ms":  llmDur.Milliseconds(),
+		"tool_ms": toolDur.Milliseconds(),
+		"err":     errText,
+	})
+
 	b.Logger.Info(
 		"background task finished",
 		"task_id", req.TaskID,
@@ -328,7 +509,7 @@ func (b *Being) RunBackgroundTask(req BackgroundTaskRequest) {
 		"cache_hit", cachePct,
 		"s0_prompt", step0Prompt,
 		"s0_cached", step0Cached,
-		"elapsed_ms", time.Since(started).Milliseconds(),
+		"elapsed_ms", elapsedMs,
 		"llm_ms", llmDur.Milliseconds(),
 		"tool_ms", toolDur.Milliseconds(),
 	)
@@ -344,9 +525,12 @@ func (b *Being) RunBackgroundTask(req BackgroundTaskRequest) {
 		req.TriggerActor,
 	)
 	b.FinishBackgroundJob(req.TaskID)
-	var meta map[string]any
+	meta := map[string]any{
+		"parent_trace_id": traceID,
+		"root_trace_id":   rootTraceID,
+	}
 	if len(req.TriggerActors) > 0 {
-		meta = map[string]any{"trigger_actors": append([]string(nil), req.TriggerActors...)}
+		meta["trigger_actors"] = append([]string(nil), req.TriggerActors...)
 	}
 	b.Submit(Event{
 		ID:          "jobdone:" + req.TaskID,

@@ -144,6 +144,17 @@ func (t *sendMessageTool) Execute(ctx context.Context, tc *core.TurnContext, raw
 	now := time.Now().UTC()
 	sameDirect := tc.DirectTrigger && target == tc.TriggerChannel
 	if ok, reason := tc.Being.Guard.AllowSend(target, sameDirect, now); !ok {
+		tc.Being.RecordAuditEventDetail(memory.AuditEvent{
+			TraceID:     tc.TraceID,
+			RootTraceID: tc.RootTraceID,
+			Category:    "guard",
+			Action:      "send_denied",
+			Channel:     target,
+			ActorID:     tc.TriggerActorID,
+			ActorName:   tc.TriggerActor,
+			Status:      "denied",
+			Summary:     reason,
+		}, map[string]any{"direct_trigger": sameDirect})
 		return core.ToolResult{Output: "未发送：" + reason, IsError: true}
 	}
 
@@ -354,6 +365,14 @@ func (t *backgroundExecTool) Execute(_ context.Context, tc *core.TurnContext, ra
 	if channelID == "" {
 		channelID = "internal"
 	}
+	parentTraceID := tc.TraceID
+	rootTraceID := tc.RootTraceID
+	if rootTraceID == "" {
+		rootTraceID = parentTraceID
+	}
+	if rootTraceID == "" {
+		rootTraceID = jobID
+	}
 	_ = tc.Being.Store.SaveJob(memory.BackgroundJob{
 		ID:        jobID,
 		Command:   args.Command,
@@ -361,12 +380,28 @@ func (t *backgroundExecTool) Execute(_ context.Context, tc *core.TurnContext, ra
 		Status:    "running",
 		StartedAt: started,
 	})
+	tc.Being.RecordAuditEventDetail(memory.AuditEvent{
+		TraceID:       jobID,
+		ParentTraceID: parentTraceID,
+		RootTraceID:   rootTraceID,
+		Category:      "job",
+		Action:        "background_exec_start",
+		Channel:       channelID,
+		ActorID:       tc.TriggerActorID,
+		ActorName:     tc.TriggerActor,
+		Target:        jobID,
+		Status:        "ok",
+		Summary:       memory.SanitizeAuditText(args.Command, 240),
+		Timestamp:     started,
+	}, map[string]any{"timeout_seconds": timeout})
 
 	being := tc.Being
 	homeDir := being.Config.HomeDir
 	cmdStr := args.Command
 	directTrigger := tc.DirectTrigger
 	triggerActors := append([]string(nil), tc.TriggerActors...)
+	triggerActor := tc.TriggerActor
+	triggerActorID := tc.TriggerActorID
 	being.TrackBackgroundJob(core.ActiveBackgroundJob{
 		ID:        jobID,
 		Kind:      "background_exec",
@@ -383,9 +418,12 @@ func (t *backgroundExecTool) Execute(_ context.Context, tc *core.TurnContext, ra
 		out, exitCode, err := runShellCommand(runCtx, homeDir, cmdStr)
 		out, _ = core.TruncateUTF8Tail(out, 8000)
 		status := "done"
+		auditStatus := "ok"
 		if err != nil {
 			status = "failed"
+			auditStatus = "error"
 		}
+		endedAt := time.Now().UTC()
 		_ = being.Store.SaveJob(memory.BackgroundJob{
 			ID:        jobID,
 			Command:   cmdStr,
@@ -393,13 +431,31 @@ func (t *backgroundExecTool) Execute(_ context.Context, tc *core.TurnContext, ra
 			Status:    status,
 			Output:    out,
 			StartedAt: started,
-			EndedAt:   time.Now().UTC(),
+			EndedAt:   endedAt,
 		})
+		being.RecordAuditEventDetail(memory.AuditEvent{
+			TraceID:       jobID,
+			ParentTraceID: parentTraceID,
+			RootTraceID:   rootTraceID,
+			Category:      "job",
+			Action:        "background_exec_finish",
+			Channel:       channelID,
+			ActorID:       triggerActorID,
+			ActorName:     triggerActor,
+			Target:        jobID,
+			Status:        auditStatus,
+			DurationMs:    endedAt.Sub(started).Milliseconds(),
+			Summary:       fmt.Sprintf("background_exec %s (exit=%d)", status, exitCode),
+			Timestamp:     endedAt,
+		}, map[string]any{"exit_code": exitCode, "command": cmdStr, "output_preview": memory.SanitizeAuditText(out, 1024)})
 		summary := fmt.Sprintf("job_id=%s | status=%s | exit_code=%d\n命令：%s\n输出：\n%s", jobID, status, exitCode, cmdStr, out)
 		being.FinishBackgroundJob(jobID)
-		var meta map[string]any
+		meta := map[string]any{
+			"parent_trace_id": jobID,
+			"root_trace_id":   rootTraceID,
+		}
 		if len(triggerActors) > 0 {
-			meta = map[string]any{"trigger_actors": triggerActors}
+			meta["trigger_actors"] = triggerActors
 		}
 		being.Submit(core.Event{
 			ID:          "jobdone:" + jobID,
@@ -562,6 +618,8 @@ func (t *spawnTaskTool) Execute(_ context.Context, tc *core.TurnContext, raw jso
 		ToolGroups:      args.ToolGroups,
 		MaxSteps:        args.MaxSteps,
 		Timeout:         timeout,
+		ParentTraceID:   tc.TraceID,
+		RootTraceID:     tc.RootTraceID,
 	}
 	tc.Being.TrackBackgroundJob(core.ActiveBackgroundJob{
 		ID:        taskID,
@@ -1009,6 +1067,18 @@ func (t *scheduleWakeTool) Execute(_ context.Context, tc *core.TurnContext, raw 
 		return core.ToolResult{Output: err.Error(), IsError: true}
 	}
 	tc.Being.NotifyWake()
+	tc.Being.RecordAuditEventDetail(memory.AuditEvent{
+		TraceID:     tc.TraceID,
+		RootTraceID: tc.RootTraceID,
+		Category:    "wake",
+		Action:      "schedule",
+		Channel:     ch,
+		ActorID:     tc.TriggerActorID,
+		ActorName:   tc.TriggerActor,
+		Target:      id,
+		Status:      "ok",
+		Summary:     fmt.Sprintf("scheduled wake %s for %s: %s", id, due.In(loc).Format("2006-01-02 15:04"), memory.SanitizeAuditText(note, 160)),
+	}, map[string]any{"due_at": due.UTC().Format(time.RFC3339), "channel": ch})
 	return core.ToolResult{Output: fmt.Sprintf("已定好唤醒 %s，将在 %s 叫醒你。", id, due.In(loc).Format("2006-01-02 15:04"))}
 }
 
@@ -1041,6 +1111,18 @@ func (t *cancelWakeTool) Execute(_ context.Context, tc *core.TurnContext, raw js
 	if !ok {
 		return core.ToolResult{Output: "未找到待触发的唤醒: " + args.ID, IsError: true}
 	}
+	tc.Being.RecordAuditEventDetail(memory.AuditEvent{
+		TraceID:     tc.TraceID,
+		RootTraceID: tc.RootTraceID,
+		Category:    "wake",
+		Action:      "cancel",
+		Channel:     tc.TriggerChannel,
+		ActorID:     tc.TriggerActorID,
+		ActorName:   tc.TriggerActor,
+		Target:      strings.TrimSpace(args.ID),
+		Status:      "ok",
+		Summary:     "cancelled wake " + strings.TrimSpace(args.ID),
+	}, nil)
 	return core.ToolResult{Output: "已取消唤醒: " + args.ID}
 }
 

@@ -393,11 +393,221 @@ def migrate_all(
             )
         counts["sticker_captions"] = len(stickers)
 
-        # 10. Realign IDENTITY sequences safely.
+        # 10. audit_turns
+        if "audit_turns" in tables:
+            n = 0
+            rows_iter = sq.execute(
+                """
+                SELECT trace_id, parent_trace_id, root_trace_id, kind, source, trigger_kind,
+                       channel, actor_id, actor_name, is_master, trigger_event_ids, trigger_summary,
+                       model, status, error_text, steps, tool_count, tools_json, sent_count,
+                       prompt_tokens, cached_tokens, completion_tokens, total_tokens,
+                       llm_ms, tool_ms, elapsed_ms, thought, meta_json, started_at, ended_at
+                FROM audit_turns
+                ORDER BY started_at ASC
+                """
+            )
+            while True:
+                batch = rows_iter.fetchmany(batch_size)
+                if not batch:
+                    break
+                cur.executemany(
+                    """
+                    INSERT INTO audit_turns (
+                        trace_id, parent_trace_id, root_trace_id, kind, source, trigger_kind,
+                        channel, actor_id, actor_name, is_master, trigger_event_ids, trigger_summary,
+                        model, status, error_text, steps, tool_count, tools_json, sent_count,
+                        prompt_tokens, cached_tokens, completion_tokens, total_tokens,
+                        llm_ms, tool_ms, elapsed_ms, thought, meta_json, started_at, ended_at
+                    ) VALUES (
+                        %s, %s, %s, %s, %s, %s,
+                        %s, %s, %s, %s, %s::jsonb, %s,
+                        %s, %s, %s, %s, %s, %s::jsonb, %s,
+                        %s, %s, %s, %s,
+                        %s, %s, %s, %s, %s::jsonb, %s, %s
+                    )
+                    ON CONFLICT (trace_id) DO UPDATE SET
+                        status = EXCLUDED.status,
+                        error_text = EXCLUDED.error_text,
+                        steps = EXCLUDED.steps,
+                        tool_count = EXCLUDED.tool_count,
+                        tools_json = EXCLUDED.tools_json,
+                        sent_count = EXCLUDED.sent_count,
+                        prompt_tokens = EXCLUDED.prompt_tokens,
+                        cached_tokens = EXCLUDED.cached_tokens,
+                        completion_tokens = EXCLUDED.completion_tokens,
+                        total_tokens = EXCLUDED.total_tokens,
+                        llm_ms = EXCLUDED.llm_ms,
+                        tool_ms = EXCLUDED.tool_ms,
+                        elapsed_ms = EXCLUDED.elapsed_ms,
+                        thought = EXCLUDED.thought,
+                        meta_json = EXCLUDED.meta_json,
+                        ended_at = EXCLUDED.ended_at
+                    """,
+                    [
+                        (
+                            sanitize_text(r[0]),
+                            sanitize_text(r[1]),
+                            sanitize_text(r[2]),
+                            sanitize_text(r[3] or "turn"),
+                            sanitize_text(r[4]),
+                            sanitize_text(r[5]),
+                            sanitize_text(r[6]),
+                            sanitize_text(r[7]),
+                            sanitize_text(r[8]),
+                            bool(r[9]),
+                            normalize_json(r[10], "[]"),
+                            sanitize_text(r[11]),
+                            sanitize_text(r[12]),
+                            sanitize_text(r[13] or "running"),
+                            sanitize_text(r[14]),
+                            int(r[15] or 0),
+                            int(r[16] or 0),
+                            normalize_json(r[17], "[]"),
+                            int(r[18] or 0),
+                            int(r[19] or 0),
+                            int(r[20] or 0),
+                            int(r[21] or 0),
+                            int(r[22] or 0),
+                            int(r[23] or 0),
+                            int(r[24] or 0),
+                            int(r[25] or 0),
+                            sanitize_text(r[26]),
+                            normalize_json(r[27], "{}"),
+                            parse_ts(r[28], required=True),
+                            parse_ts(r[29], required=False),
+                        )
+                        for r in batch
+                    ],
+                )
+                n += len(batch)
+            counts["audit_turns"] = n
+
+        # 11. audit_tool_calls
+        if "audit_tool_calls" in tables:
+            n = 0
+            rows_iter = sq.execute(
+                """
+                SELECT seq, trace_id, root_trace_id, runner, step, call_index, tool_call_id,
+                       tool_name, resolved_tool, tool_group, channel, actor_id, actor_name, is_master,
+                       arguments_json, output_text, output_bytes, media_json,
+                       status, is_error, end_turn, concurrent, duration_ms, started_at
+                FROM audit_tool_calls
+                ORDER BY seq ASC
+                """
+            )
+            while True:
+                batch = rows_iter.fetchmany(batch_size)
+                if not batch:
+                    break
+                cur.executemany(
+                    """
+                    INSERT INTO audit_tool_calls (
+                        seq, trace_id, root_trace_id, runner, step, call_index, tool_call_id,
+                        tool_name, resolved_tool, tool_group, channel, actor_id, actor_name, is_master,
+                        arguments_json, output_text, output_bytes, media_json,
+                        status, is_error, end_turn, concurrent, duration_ms, started_at
+                    ) VALUES (
+                        %s, %s, %s, %s, %s, %s, %s,
+                        %s, %s, %s, %s, %s, %s, %s,
+                        %s, %s, %s, %s::jsonb,
+                        %s, %s, %s, %s, %s, %s
+                    )
+                    ON CONFLICT (seq) DO NOTHING
+                    """,
+                    [
+                        (
+                            int(r[0]),
+                            sanitize_text(r[1]),
+                            sanitize_text(r[2]),
+                            sanitize_text(r[3] or "main"),
+                            int(r[4] or 0),
+                            int(r[5] or 0),
+                            sanitize_text(r[6]),
+                            sanitize_text(r[7]),
+                            sanitize_text(r[8]),
+                            sanitize_text(r[9]),
+                            sanitize_text(r[10]),
+                            sanitize_text(r[11]),
+                            sanitize_text(r[12]),
+                            bool(r[13]),
+                            sanitize_text(r[14] or "{}"),
+                            sanitize_text(r[15]),
+                            int(r[16] or 0),
+                            normalize_json(r[17], "[]"),
+                            sanitize_text(r[18] or "ok"),
+                            bool(r[19]),
+                            bool(r[20]),
+                            bool(r[21]),
+                            int(r[22] or 0),
+                            parse_ts(r[23], required=True),
+                        )
+                        for r in batch
+                    ],
+                )
+                n += len(batch)
+            counts["audit_tool_calls"] = n
+
+        # 12. audit_logs
+        if "audit_logs" in tables:
+            n = 0
+            rows_iter = sq.execute(
+                """
+                SELECT seq, trace_id, parent_trace_id, root_trace_id, category, action,
+                       channel, actor_id, actor_name, target, status,
+                       duration_ms, summary, detail_json, ts
+                FROM audit_logs
+                ORDER BY seq ASC
+                """
+            )
+            while True:
+                batch = rows_iter.fetchmany(batch_size)
+                if not batch:
+                    break
+                cur.executemany(
+                    """
+                    INSERT INTO audit_logs (
+                        seq, trace_id, parent_trace_id, root_trace_id, category, action,
+                        channel, actor_id, actor_name, target, status,
+                        duration_ms, summary, detail_json, ts
+                    ) VALUES (
+                        %s, %s, %s, %s, %s, %s,
+                        %s, %s, %s, %s, %s,
+                        %s, %s, %s::jsonb, %s
+                    )
+                    ON CONFLICT (seq) DO NOTHING
+                    """,
+                    [
+                        (
+                            int(r[0]),
+                            sanitize_text(r[1]),
+                            sanitize_text(r[2]),
+                            sanitize_text(r[3]),
+                            sanitize_text(r[4]),
+                            sanitize_text(r[5]),
+                            sanitize_text(r[6]),
+                            sanitize_text(r[7]),
+                            sanitize_text(r[8]),
+                            sanitize_text(r[9]),
+                            sanitize_text(r[10] or "ok"),
+                            int(r[11] or 0),
+                            sanitize_text(r[12]),
+                            normalize_json(r[13], "{}"),
+                            parse_ts(r[14], required=True),
+                        )
+                        for r in batch
+                    ],
+                )
+                n += len(batch)
+            counts["audit_logs"] = n
+
+        # 13. Realign IDENTITY sequences safely.
         for tbl, col in (
             ("events", "seq"),
             ("meme_jargons", "id"),
             ("meme_inference_logs", "id"),
+            ("audit_tool_calls", "seq"),
+            ("audit_logs", "seq"),
         ):
             cur.execute(
                 f"""
@@ -430,6 +640,9 @@ def verify_parity(
         "meme_jargons",
         "meme_cursors",
         "meme_inference_logs",
+        "audit_turns",
+        "audit_tool_calls",
+        "audit_logs",
     ]
     print("=== Row Count Reconciliation ===")
     with pg.cursor() as cur:

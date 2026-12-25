@@ -1589,6 +1589,9 @@ async def handle_mcp(request: Request) -> JSONResponse:
         actor_id = (request.headers.get("x-albedo-actor-id") or "").strip()
         actor_name = urllib.parse.unquote_plus((request.headers.get("x-albedo-actor") or "").strip())
         is_master = (request.headers.get("x-albedo-master") or "").strip().lower() in ("1", "true", "yes")
+        trace_id = (request.headers.get("x-albedo-trace-id") or "").strip()
+        action = str(args.get("action") or "") if isinstance(args, dict) else ""
+        t0 = time.monotonic()
         try:
             result = await service.handle_action(
                 args,
@@ -1597,9 +1600,14 @@ async def handle_mcp(request: Request) -> JSONResponse:
                 actor_name=actor_name,
                 is_master=is_master,
             )
+            is_err = bool(isinstance(result, dict) and result.get("isError"))
+            log.info(
+                "audit mcp_tool tool=%s action=%s trace_id=%s channel=%s actor_id=%s status=%s elapsed_ms=%d",
+                name, action, trace_id, channel, actor_id, "error" if is_err else "ok", int((time.monotonic() - t0) * 1000),
+            )
             return JSONResponse({"jsonrpc": "2.0", "id": req_id, "result": result})
         except Exception as exc:
-            log.exception("gacha tool failed")
+            log.exception("audit mcp_tool tool=%s action=%s trace_id=%s channel=%s status=error elapsed_ms=%d", name, action, trace_id, channel, int((time.monotonic() - t0) * 1000))
             return JSONResponse(
                 {"jsonrpc": "2.0", "id": req_id, "result": _err(f"群友图鉴处理失败: {exc}")}
             )
@@ -1763,6 +1771,9 @@ async def handle_slash(request: Request) -> JSONResponse:
     actor_id = (request.headers.get("x-albedo-actor-id") or "").strip()
     actor_name = urllib.parse.unquote_plus((request.headers.get("x-albedo-actor") or "").strip())
     is_master = (request.headers.get("x-albedo-master") or "").strip().lower() in ("1", "true", "yes")
+    trace_id = (request.headers.get("x-albedo-trace-id") or "").strip()
+    action = str(args.get("action") or "") if isinstance(args, dict) else ""
+    t0 = time.monotonic()
     try:
         res = await service.handle_action(
             args,
@@ -1774,9 +1785,13 @@ async def handle_slash(request: Request) -> JSONResponse:
         raw_text = ""
         if res.get("content") and isinstance(res["content"], list):
             raw_text = str(res["content"][0].get("text") or "")
+        log.info(
+            "audit slash action=%s trace_id=%s channel=%s actor_id=%s status=ok elapsed_ms=%d",
+            action, trace_id, channel, actor_id, int((time.monotonic() - t0) * 1000),
+        )
         return JSONResponse(_format_slash_reply(raw_text))
     except Exception as exc:
-        log.exception("gacha slash failed")
+        log.exception("audit slash action=%s trace_id=%s channel=%s actor_id=%s status=error elapsed_ms=%d", action, trace_id, channel, actor_id, int((time.monotonic() - t0) * 1000))
         return JSONResponse({"handled": True, "text": f"群友图鉴处理失败：{exc}", "images": []})
 
 

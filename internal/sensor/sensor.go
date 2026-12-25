@@ -14,6 +14,7 @@ import (
 
 	"github.com/Sparrived/albedo/internal/config"
 	"github.com/Sparrived/albedo/internal/core"
+	"github.com/Sparrived/albedo/internal/memory"
 )
 
 // Runner runs configured HTTP poll sensors and optional webhook ingress,
@@ -58,11 +59,29 @@ func (r *Runner) runFeedPoller(ctx context.Context) {
 	case <-time.After(10 * time.Second):
 	}
 	pollOnce := func() {
+		started := time.Now()
 		added, errs := FetchAllFeeds(ctx, r.being.Workspace, r.being.Store)
+		durMs := time.Since(started).Milliseconds()
 		if len(errs) > 0 {
 			r.logger.Warn("world feed poll finished with errors", "new_items", added, "errors", len(errs), "details", strings.Join(errs, "; "))
+			r.being.RecordAuditEventDetail(memory.AuditEvent{
+				Category:   "sensor",
+				Action:     "feed_poll",
+				Target:     "feeds",
+				Status:     "error",
+				DurationMs: durMs,
+				Summary:    fmt.Sprintf("feed poll: %d new, %d errors", added, len(errs)),
+			}, map[string]any{"new_items": added, "errors": errs})
 		} else if added > 0 {
 			r.logger.Info("world feed poll finished", "new_items", added, "errors", 0)
+			r.being.RecordAuditEventDetail(memory.AuditEvent{
+				Category:   "sensor",
+				Action:     "feed_poll",
+				Target:     "feeds",
+				Status:     "ok",
+				DurationMs: durMs,
+				Summary:    fmt.Sprintf("feed poll: %d new items", added),
+			}, map[string]any{"new_items": added})
 		}
 	}
 	pollOnce()
@@ -121,14 +140,25 @@ func (r *Runner) runPoller(ctx context.Context, poll config.PollSensor) {
 		if len([]rune(snippet)) > 1500 {
 			snippet = string([]rune(snippet)[:1500]) + "\n...(已截断)"
 		}
+		evID := fmt.Sprintf("sensor:%s:%s", poll.Name, hash[:12])
+		r.being.RecordAuditEventDetail(memory.AuditEvent{
+			TraceID:  evID,
+			Category: "sensor",
+			Action:   "poll_change",
+			Channel:  "internal",
+			Target:   poll.Name,
+			Status:   "ok",
+			Summary:  fmt.Sprintf("poll sensor %s changed (hash=%s)", poll.Name, hash[:12]),
+		}, map[string]any{"url": poll.URL, "hash": hash[:12], "bytes": len(body)})
 		r.being.Submit(core.Event{
-			ID:        fmt.Sprintf("sensor:%s:%s", poll.Name, hash[:12]),
+			ID:        evID,
 			Source:    "sensor:" + poll.Name,
 			Channel:   "internal",
 			Actor:     core.Actor{ID: poll.Name, Name: poll.Name},
 			Kind:      "world_change",
 			Content:   fmt.Sprintf("监听源「%s」(%s) 发生了变化：\n%s", poll.Name, poll.Description, snippet),
 			Timestamp: time.Now().UTC(),
+			Meta:      map[string]any{"parent_trace_id": evID, "root_trace_id": evID},
 		})
 	}
 
@@ -154,6 +184,13 @@ func (r *Runner) runWebhookServer(ctx context.Context) {
 		}
 		if secret := strings.TrimSpace(r.cfg.WebhookSecret); secret != "" {
 			if req.Header.Get("Authorization") != "Bearer "+secret {
+				r.being.RecordAuditEventDetail(memory.AuditEvent{
+					Category: "sensor",
+					Action:   "webhook_rejected",
+					Target:   "/event",
+					Status:   "denied",
+					Summary:  "webhook unauthorized",
+				}, map[string]any{"remote": req.RemoteAddr})
 				http.Error(w, "unauthorized", http.StatusUnauthorized)
 				return
 			}
@@ -169,6 +206,13 @@ func (r *Runner) runWebhookServer(ctx context.Context) {
 			Addressed bool   `json:"addressed"`
 		}
 		if err := json.NewDecoder(io.LimitReader(req.Body, 64*1024)).Decode(&payload); err != nil || strings.TrimSpace(payload.Content) == "" {
+			r.being.RecordAuditEventDetail(memory.AuditEvent{
+				Category: "sensor",
+				Action:   "webhook_rejected",
+				Target:   "/event",
+				Status:   "error",
+				Summary:  "webhook invalid payload",
+			}, map[string]any{"remote": req.RemoteAddr})
 			http.Error(w, "invalid payload", http.StatusBadRequest)
 			return
 		}
@@ -192,8 +236,31 @@ func (r *Runner) runWebhookServer(ctx context.Context) {
 		if actorName == "" {
 			actorName = src
 		}
+		evID := fmt.Sprintf("webhook:%d", time.Now().UnixNano())
+		parentTrace := strings.TrimSpace(req.Header.Get("X-Albedo-Trace-Id"))
+		rootTrace := strings.TrimSpace(req.Header.Get("X-Albedo-Root-Trace-Id"))
+		if rootTrace == "" {
+			if parentTrace != "" {
+				rootTrace = parentTrace
+			} else {
+				rootTrace = evID
+			}
+		}
+		r.being.RecordAuditEventDetail(memory.AuditEvent{
+			TraceID:       evID,
+			ParentTraceID: parentTrace,
+			RootTraceID:   rootTrace,
+			Category:      "sensor",
+			Action:        "webhook_received",
+			Channel:       ch,
+			ActorID:       actorID,
+			ActorName:     actorName,
+			Target:        "sensor:" + src,
+			Status:        "ok",
+			Summary:       memory.SanitizeAuditText(strings.TrimSpace(payload.Content), 200),
+		}, map[string]any{"kind": kind, "addressed": payload.Addressed, "is_master": payload.IsMaster})
 		r.being.Submit(core.Event{
-			ID:              fmt.Sprintf("webhook:%d", time.Now().UnixNano()),
+			ID:              evID,
 			Source:          "sensor:" + src,
 			Channel:         ch,
 			Actor:           core.Actor{ID: actorID, Name: actorName, IsMaster: payload.IsMaster},
@@ -201,6 +268,7 @@ func (r *Runner) runWebhookServer(ctx context.Context) {
 			Content:         strings.TrimSpace(payload.Content),
 			AddressedToSelf: payload.Addressed,
 			Timestamp:       time.Now().UTC(),
+			Meta:            map[string]any{"parent_trace_id": evID, "root_trace_id": rootTrace},
 		})
 		w.WriteHeader(http.StatusAccepted)
 		_, _ = w.Write([]byte(`{"ok":true}`))

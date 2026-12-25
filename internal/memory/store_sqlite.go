@@ -91,6 +91,100 @@ CREATE TABLE IF NOT EXISTS kv (
 	k TEXT PRIMARY KEY,
 	v TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS audit_turns (
+	trace_id          TEXT PRIMARY KEY,
+	parent_trace_id   TEXT NOT NULL DEFAULT '',
+	root_trace_id     TEXT NOT NULL DEFAULT '',
+	kind              TEXT NOT NULL DEFAULT 'turn',
+	source            TEXT NOT NULL DEFAULT '',
+	trigger_kind      TEXT NOT NULL DEFAULT '',
+	channel           TEXT NOT NULL DEFAULT '',
+	actor_id          TEXT NOT NULL DEFAULT '',
+	actor_name        TEXT NOT NULL DEFAULT '',
+	is_master         INTEGER NOT NULL DEFAULT 0,
+	trigger_event_ids TEXT NOT NULL DEFAULT '[]',
+	trigger_summary   TEXT NOT NULL DEFAULT '',
+	model             TEXT NOT NULL DEFAULT '',
+	status            TEXT NOT NULL DEFAULT 'running',
+	error_text        TEXT NOT NULL DEFAULT '',
+	steps             INTEGER NOT NULL DEFAULT 0,
+	tool_count        INTEGER NOT NULL DEFAULT 0,
+	tools_json        TEXT NOT NULL DEFAULT '[]',
+	sent_count        INTEGER NOT NULL DEFAULT 0,
+	prompt_tokens     INTEGER NOT NULL DEFAULT 0,
+	cached_tokens     INTEGER NOT NULL DEFAULT 0,
+	completion_tokens INTEGER NOT NULL DEFAULT 0,
+	total_tokens      INTEGER NOT NULL DEFAULT 0,
+	llm_ms            INTEGER NOT NULL DEFAULT 0,
+	tool_ms           INTEGER NOT NULL DEFAULT 0,
+	elapsed_ms        INTEGER NOT NULL DEFAULT 0,
+	thought           TEXT NOT NULL DEFAULT '',
+	meta_json         TEXT NOT NULL DEFAULT '{}',
+	started_at        TEXT NOT NULL,
+	ended_at          TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_audit_turns_started ON audit_turns(started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_turns_channel_started ON audit_turns(channel, started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_turns_root_started ON audit_turns(root_trace_id, started_at ASC);
+CREATE INDEX IF NOT EXISTS idx_audit_turns_status_started ON audit_turns(status, started_at DESC);
+
+CREATE TABLE IF NOT EXISTS audit_tool_calls (
+	seq            INTEGER PRIMARY KEY AUTOINCREMENT,
+	trace_id       TEXT NOT NULL,
+	root_trace_id  TEXT NOT NULL DEFAULT '',
+	runner         TEXT NOT NULL DEFAULT 'main',
+	step           INTEGER NOT NULL DEFAULT 0,
+	call_index     INTEGER NOT NULL DEFAULT 0,
+	tool_call_id   TEXT NOT NULL DEFAULT '',
+	tool_name      TEXT NOT NULL,
+	resolved_tool  TEXT NOT NULL,
+	tool_group     TEXT NOT NULL DEFAULT '',
+	channel        TEXT NOT NULL DEFAULT '',
+	actor_id       TEXT NOT NULL DEFAULT '',
+	actor_name     TEXT NOT NULL DEFAULT '',
+	is_master      INTEGER NOT NULL DEFAULT 0,
+	arguments_json TEXT NOT NULL DEFAULT '{}',
+	output_text    TEXT NOT NULL DEFAULT '',
+	output_bytes   INTEGER NOT NULL DEFAULT 0,
+	media_json     TEXT NOT NULL DEFAULT '[]',
+	status         TEXT NOT NULL DEFAULT 'ok',
+	is_error       INTEGER NOT NULL DEFAULT 0,
+	end_turn       INTEGER NOT NULL DEFAULT 0,
+	concurrent     INTEGER NOT NULL DEFAULT 0,
+	duration_ms    INTEGER NOT NULL DEFAULT 0,
+	started_at     TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_audit_tool_calls_trace ON audit_tool_calls(trace_id, step ASC, call_index ASC);
+CREATE INDEX IF NOT EXISTS idx_audit_tool_calls_root ON audit_tool_calls(root_trace_id, seq ASC);
+CREATE INDEX IF NOT EXISTS idx_audit_tool_calls_started ON audit_tool_calls(started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_tool_calls_tool ON audit_tool_calls(resolved_tool, started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_tool_calls_channel ON audit_tool_calls(channel, started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_tool_calls_status ON audit_tool_calls(status, started_at DESC);
+
+CREATE TABLE IF NOT EXISTS audit_logs (
+	seq             INTEGER PRIMARY KEY AUTOINCREMENT,
+	trace_id        TEXT NOT NULL DEFAULT '',
+	parent_trace_id TEXT NOT NULL DEFAULT '',
+	root_trace_id   TEXT NOT NULL DEFAULT '',
+	category        TEXT NOT NULL,
+	action          TEXT NOT NULL,
+	channel         TEXT NOT NULL DEFAULT '',
+	actor_id        TEXT NOT NULL DEFAULT '',
+	actor_name      TEXT NOT NULL DEFAULT '',
+	target          TEXT NOT NULL DEFAULT '',
+	status          TEXT NOT NULL DEFAULT 'ok',
+	duration_ms     INTEGER NOT NULL DEFAULT 0,
+	summary         TEXT NOT NULL DEFAULT '',
+	detail_json     TEXT NOT NULL DEFAULT '{}',
+	ts              TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_ts ON audit_logs(ts DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_cat_action ON audit_logs(category, action, ts DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_trace ON audit_logs(trace_id, seq ASC);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_root ON audit_logs(root_trace_id, seq ASC);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_channel ON audit_logs(channel, ts DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_status ON audit_logs(status, ts DESC);
 `
 	if _, err := db.Exec(schema); err != nil {
 		_ = db.Close()

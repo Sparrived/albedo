@@ -36,6 +36,8 @@ func main() {
 		chatCmd(os.Args[2:])
 	case "meme":
 		memeCmd(os.Args[2:])
+	case "audit":
+		auditCmd(os.Args[2:])
 	default:
 		printUsage()
 		os.Exit(1)
@@ -43,7 +45,7 @@ func main() {
 }
 
 func printUsage() {
-	fmt.Fprintf(os.Stderr, "Albedo — minimal event-driven autonomous companion runtime\n\nUsage:\n  albedo run  -config data/yuebai/config.yaml   Start the being with configured channels, MCP, and sensors\n  albedo chat -config data/yuebai/config.yaml   Interactive local terminal chat (for testing without QQ)\n  albedo meme <subcommand> [flags]              Inspect/teach/disable learned jargons\n")
+	fmt.Fprintf(os.Stderr, "Albedo — minimal event-driven autonomous companion runtime\n\nUsage:\n  albedo run   -config data/yuebai/config.yaml   Start the being with configured channels, MCP, and sensors\n  albedo chat  -config data/yuebai/config.yaml   Interactive local terminal chat (for testing without QQ)\n  albedo meme  <subcommand> [flags]              Inspect/teach/disable learned jargons\n  albedo audit <subcommand> [flags]              Query historical tool calls, turns, traces, and system audit logs\n")
 }
 
 func openMemoryStore(cfg *config.Config, logger *slog.Logger) (*memory.Store, error) {
@@ -88,8 +90,30 @@ func bootBeing(ctx context.Context, cfgPath string, logger *slog.Logger) (*core.
 		cancel()
 		if serr != nil {
 			logger.Warn("amkr task sync failed, continuing startup", "workspace", cfg.LLM.Workspace, "err", serr)
+			if cfg.Audit.IsEnabled() {
+				_ = store.AppendAuditEvent(memory.AuditEvent{
+					Category:   "system",
+					Action:     "amkr_sync",
+					Target:     cfg.LLM.Workspace,
+					Status:     "error",
+					Summary:    "amkr task sync failed: " + serr.Error(),
+					DetailJSON: memory.EncodeAuditJSON(map[string]any{"err": serr.Error()}, 2048, "{}"),
+					Timestamp:  time.Now().UTC(),
+				})
+			}
 		} else {
 			logger.Info("amkr tasks synced", "workspace", cfg.LLM.Workspace, "created", syncRes.Created, "existing", syncRes.Existing, "failed", len(syncRes.Failed))
+			if cfg.Audit.IsEnabled() {
+				_ = store.AppendAuditEvent(memory.AuditEvent{
+					Category:   "system",
+					Action:     "amkr_sync",
+					Target:     cfg.LLM.Workspace,
+					Status:     "ok",
+					Summary:    fmt.Sprintf("amkr tasks synced (created=%d existing=%d failed=%d)", len(syncRes.Created), len(syncRes.Existing), len(syncRes.Failed)),
+					DetailJSON: memory.EncodeAuditJSON(map[string]any{"created": syncRes.Created, "existing": syncRes.Existing, "failed": syncRes.Failed}, 2048, "{}"),
+					Timestamp:  time.Now().UTC(),
+				})
+			}
 		}
 	}
 
@@ -140,10 +164,39 @@ func runCmd(args []string) {
 	sensors := sensor.NewRunner(being.Config.Sensors, being, logger)
 	sensors.Start(ctx)
 
-	if err := being.Run(ctx); err != nil && ctx.Err() == nil {
-		logger.Error("being loop exited", "err", err)
+	being.RecordAuditEventDetail(memory.AuditEvent{
+		Category: "system",
+		Action:   "startup",
+		Target:   being.Config.Name,
+		Status:   "ok",
+		Summary:  fmt.Sprintf("albedo started (backend=%s, napcat=%v, mcp=%d)", being.Store.Backend(), being.Config.NapCat.Enabled, len(being.Config.MCP)),
+	}, map[string]any{
+		"backend":      being.Store.Backend(),
+		"read_backend": being.Store.ReadBackend(),
+		"napcat":       being.Config.NapCat.Enabled,
+		"mcp_count":    len(being.Config.MCP),
+		"audit_days":   being.Config.Audit.RetentionDays,
+	})
+
+	runErr := being.Run(ctx)
+	if runErr != nil && ctx.Err() == nil {
+		logger.Error("being loop exited", "err", runErr)
+		being.RecordAuditEventDetail(memory.AuditEvent{
+			Category: "system",
+			Action:   "shutdown",
+			Target:   being.Config.Name,
+			Status:   "error",
+			Summary:  "albedo loop exited with error: " + runErr.Error(),
+		}, map[string]any{"err": runErr.Error()})
 		os.Exit(1)
 	}
+	being.RecordAuditEventDetail(memory.AuditEvent{
+		Category: "system",
+		Action:   "shutdown",
+		Target:   being.Config.Name,
+		Status:   "ok",
+		Summary:  "albedo shut down cleanly",
+	}, nil)
 	logger.Info("albedo shut down cleanly")
 }
 
@@ -287,6 +340,19 @@ func memeCmd(args []string) {
 				fmt.Fprintf(os.Stderr, "disable failed: %v\n", err)
 				os.Exit(1)
 			}
+			if cfg.Audit.IsEnabled() {
+				_ = store.AppendAuditEvent(memory.AuditEvent{
+					Category:   "meme",
+					Action:     "cli_disable_query",
+					ActorID:    "cli",
+					ActorName:  "operator",
+					Target:     *query,
+					Status:     "ok",
+					Summary:    fmt.Sprintf("disabled %d jargon(s) matching %q", n, *query),
+					DetailJSON: memory.EncodeAuditJSON(map[string]any{"query": *query, "count": n}, 1024, "{}"),
+					Timestamp:  time.Now().UTC(),
+				})
+			}
 			fmt.Printf("Disabled %d jargon(s) matching %q\n", n, *query)
 			return
 		}
@@ -305,12 +371,38 @@ func memeCmd(args []string) {
 			fmt.Fprintf(os.Stderr, "update jargon #%d failed: ok=%v err=%v\n", *id, ok, err)
 			os.Exit(1)
 		}
+		if cfg.Audit.IsEnabled() {
+			_ = store.AppendAuditEvent(memory.AuditEvent{
+				Category:   "meme",
+				Action:     "cli_" + sub,
+				ActorID:    "cli",
+				ActorName:  "operator",
+				Target:     fmt.Sprintf("jargon:%d", *id),
+				Status:     "ok",
+				Summary:    fmt.Sprintf("jargon #%d -> %s", *id, target),
+				DetailJSON: memory.EncodeAuditJSON(map[string]any{"id": *id, "status": target}, 1024, "{}"),
+				Timestamp:  time.Now().UTC(),
+			})
+		}
 		fmt.Printf("Jargon #%d -> %s\n", *id, target)
 	case "teach":
 		j, err := st.PinJargon(*term, *meaning, *vibe, *matchMode, time.Now().UTC())
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "teach failed: %v\n", err)
 			os.Exit(1)
+		}
+		if cfg.Audit.IsEnabled() {
+			_ = store.AppendAuditEvent(memory.AuditEvent{
+				Category:   "meme",
+				Action:     "cli_teach",
+				ActorID:    "cli",
+				ActorName:  "operator",
+				Target:     j.Term,
+				Status:     "ok",
+				Summary:    fmt.Sprintf("pinned jargon #%d %q: %s", j.ID, j.Term, j.Meaning),
+				DetailJSON: memory.EncodeAuditJSON(map[string]any{"id": j.ID, "term": j.Term, "meaning": j.Meaning, "vibe": j.Vibe, "match_mode": j.MatchMode}, 2048, "{}"),
+				Timestamp:  time.Now().UTC(),
+			})
 		}
 		fmt.Printf("Pinned jargon #%d: %s -> %s\n", j.ID, j.Term, j.Meaning)
 	default:

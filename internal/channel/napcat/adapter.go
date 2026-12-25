@@ -29,6 +29,7 @@ import (
 	"github.com/Sparrived/albedo/internal/channel"
 	"github.com/Sparrived/albedo/internal/config"
 	"github.com/Sparrived/albedo/internal/core"
+	"github.com/Sparrived/albedo/internal/memory"
 )
 
 const (
@@ -141,6 +142,15 @@ func (a *Adapter) Run(ctx context.Context) error {
 			return ctx.Err()
 		}
 		a.logger.Warn("napcat ws disconnected, retrying", "err", err, "backoff", backoff)
+		if a.being != nil {
+			a.being.RecordAuditEventDetail(memory.AuditEvent{
+				Category: "channel",
+				Action:   "napcat_disconnected",
+				Target:   a.cfg.WSURL,
+				Status:   "error",
+				Summary:  fmt.Sprintf("napcat ws disconnected (retry in %s): %v", backoff, err),
+			}, map[string]any{"backoff_ms": backoff.Milliseconds(), "err": fmt.Sprint(err)})
+		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -167,6 +177,15 @@ func (a *Adapter) connectAndServe(ctx context.Context) error {
 	a.conn = conn
 	a.connMu.Unlock()
 	a.logger.Info("napcat ws connected", "url", a.cfg.WSURL)
+	if a.being != nil {
+		a.being.RecordAuditEventDetail(memory.AuditEvent{
+			Category: "channel",
+			Action:   "napcat_connected",
+			Target:   a.cfg.WSURL,
+			Status:   "ok",
+			Summary:  "napcat websocket connected",
+		}, map[string]any{"self_id": a.cfg.SelfID, "annual_enabled": a.annual.enabled})
+	}
 	if a.annual.enabled {
 		notifyCtx, stop := context.WithCancel(ctx)
 		defer stop()

@@ -16,7 +16,7 @@ func resetPGTestTables(t *testing.T, s *Store) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_, err := s.PGPool().Exec(ctx, `
-		TRUNCATE TABLE events, wakes, jobs, feed_items, kv, sticker_captions RESTART IDENTITY
+		TRUNCATE TABLE events, wakes, jobs, feed_items, kv, sticker_captions, audit_turns, audit_tool_calls, audit_logs RESTART IDENTITY
 	`)
 	if err != nil {
 		t.Fatalf("truncate pg tables: %v", err)
@@ -156,6 +156,69 @@ func TestPGStoreEndToEnd(t *testing.T) {
 	if got := cache2.Get("deadbeef"); got != "开心眨眼" {
 		t.Fatalf("PG sticker caption reload: got %q", got)
 	}
+
+	// Audit turns, tool calls, events, trace replay, stats, and pruning in PG mode.
+	if err := store.UpsertAuditTurn(AuditTurn{
+		TraceID:     "pg-turn-1",
+		RootTraceID: "pg-turn-1",
+		Kind:        "turn",
+		Source:      "qq",
+		TriggerKind: "message",
+		Channel:     "qq:group:100",
+		ActorID:     "u1",
+		ActorName:   "临雀",
+		Status:      "ok",
+		Steps:       1,
+		ToolCount:   1,
+		ToolsJSON:   `["send_message"]`,
+		TotalTokens: 320,
+		StartedAt:   base,
+		EndedAt:     base.Add(time.Second),
+	}); err != nil {
+		t.Fatalf("PG UpsertAuditTurn: %v", err)
+	}
+	if err := store.AppendAuditToolCall(AuditToolCall{
+		TraceID:       "pg-turn-1",
+		RootTraceID:   "pg-turn-1",
+		Runner:        "main",
+		ToolName:      "send_message",
+		ResolvedTool:  "send_message",
+		ToolGroup:     "core",
+		Channel:       "qq:group:100",
+		ArgumentsJSON: `{"text":"hi"}`,
+		OutputText:    "ok\x00" + string([]byte{0xff}),
+		OutputBytes:   4,
+		Status:        "ok",
+		DurationMs:    25,
+		StartedAt:     base.Add(100 * time.Millisecond),
+	}); err != nil {
+		t.Fatalf("PG AppendAuditToolCall: %v", err)
+	}
+	if err := store.AppendAuditEvent(AuditEvent{
+		TraceID:     "pg-turn-1",
+		RootTraceID: "pg-turn-1",
+		Category:    "llm",
+		Action:      "chat_call",
+		Channel:     "qq:group:100",
+		Target:      "response_generate",
+		Status:      "ok",
+		DurationMs:  150,
+		Summary:     "pg step 0",
+		Timestamp:   base.Add(50 * time.Millisecond),
+	}); err != nil {
+		t.Fatalf("PG AppendAuditEvent: %v", err)
+	}
+	tr, err := store.GetAuditTrace("pg-turn-1")
+	if err != nil || len(tr.Turns) != 1 || len(tr.ToolCalls) != 1 || len(tr.Events) != 1 {
+		t.Fatalf("PG GetAuditTrace: %+v err=%v", tr, err)
+	}
+	st, err := store.AuditStats(base.Add(-time.Minute))
+	if err != nil || st.TurnCount != 1 || st.ToolCallCount != 1 || st.EventCount != 1 {
+		t.Fatalf("PG AuditStats: %+v err=%v", st, err)
+	}
+	if removed, err := store.PruneAuditBefore(base.Add(time.Hour)); err != nil || removed != 3 {
+		t.Fatalf("PG PruneAuditBefore: removed=%d err=%v", removed, err)
+	}
 }
 
 func TestDualStoreKeepsSQLiteAndPGAligned(t *testing.T) {
@@ -230,5 +293,24 @@ func TestDualStoreKeepsSQLiteAndPGAligned(t *testing.T) {
 	pgPending, err := pgOnly.ListPendingWakes()
 	if err != nil || len(pgPending) != 0 {
 		t.Fatalf("expected 0 pending wakes on PG after dual claim, got %+v err=%v", pgPending, err)
+	}
+
+	// Dual audit writes must appear on PG too.
+	if err := dual.AppendAuditToolCall(AuditToolCall{
+		TraceID:       "dual-trace",
+		RootTraceID:   "dual-trace",
+		ToolName:      "bash",
+		ResolvedTool:  "bash",
+		ArgumentsJSON: `{"command":"pwd"}`,
+		OutputText:    "/home",
+		OutputBytes:   5,
+		Status:        "ok",
+		StartedAt:     now,
+	}); err != nil {
+		t.Fatalf("dual AppendAuditToolCall: %v", err)
+	}
+	pgCalls, err := pgOnly.QueryAuditToolCalls(AuditToolCallFilter{TraceID: "dual-trace", Limit: 5})
+	if err != nil || len(pgCalls) != 1 {
+		t.Fatalf("expected 1 dual-written audit tool call on PG, got %d err=%v", len(pgCalls), err)
 	}
 }
