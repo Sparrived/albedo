@@ -5,7 +5,7 @@ WORKDIR /app
 
 RUN uv pip install --python /app/.venv/bin/python3 --no-cache "psycopg[binary]==3.3.10"
 
-COPY mcp/civ /app/civ_pkg
+COPY archive/civ/mcp/civ /app/civ_pkg
 COPY mcp/gacha/assets/ZCOOLKuaiLe-Regular.ttf /app/civ_pkg/assets/ZCOOLKuaiLe-Regular.ttf
 ENV PYTHONPATH=/app
 HEALTHCHECK NONE

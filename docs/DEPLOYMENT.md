@@ -125,7 +125,6 @@ ALBEDO_WEBHOOK_SECRET=replace_with_random_hex
 ALBEDO_HERMES_MCP_TOKEN=replace_with_random_hex
 ALBEDO_PHONE_MCP_TOKEN=replace_with_random_hex
 ALBEDO_GACHA_MCP_TOKEN=replace_with_random_hex
-ALBEDO_CIV_MCP_TOKEN=replace_with_random_hex
 ALBEDO_PET_MCP_TOKEN=replace_with_random_hex
 # 可选：若希望给本机 Rust 桌宠单独配 Token，可填下方；留空则复用 ALBEDO_PET_MCP_TOKEN
 ALBEDO_PET_CLIENT_TOKEN=replace_with_random_hex
@@ -195,7 +194,7 @@ napcat:
   allowed_groups: ["100000000"]    # 允许交互的 QQ 群号白名单
   allowed_private: ["9876543210"]  # 允许私聊的 QQ 号白名单
   allow_all_private: false
-  command_prefixes: ["/抽卡", "/图鉴", "/卡", "/送卡", "/交换", "/同意交换", "/拒绝交换", "/升星", "/觉醒", "/我的卡", "/羁绊", "/重铸", "/文明", "/地图", "/疆域", "/建", "/建造", "/研", "/科技", "/探", "/探索", "/议会", "/法案", "/投", "/投票", "/提案", "/史书", "/编年史", "/伟人", "/公报", "/早报", "/壁画", "/开干", "/快玩", "/下一步"]
+  command_prefixes: ["/抽卡", "/图鉴", "/卡", "/送卡", "/交换", "/同意交换", "/拒绝交换", "/升星", "/觉醒", "/我的卡", "/羁绊", "/重铸"]
 
 # 渐进式工具披露：MCP 默认 eager=false（懒加载，不占日常 Prompt Token），
 # 需要常驻的 MCP 可显式设置 eager: true
@@ -222,16 +221,7 @@ mcp:
     slash_prefixes: ["/抽卡", "/图鉴", "/卡", "/送卡", "/交换", "/同意交换", "/拒绝交换", "/升星", "/觉醒", "/我的卡", "/羁绊", "/重铸"]
     headers:
       Authorization: "Bearer ${ALBEDO_GACHA_MCP_TOKEN}"
-  # 推荐「月白全程主持模式」：配置 eager: true 且只保留极少数或留空 slash_prefixes，
-  # 群友全程用自然语言跟月白聊天即可共建文明（同时将 docs/civ_gm_skill.md 复制到 data/yuebai/skills/civ_gm.md）。
-  # 如偏好熟手秒回快捷指令，保留下方 slash_prefixes 即可进入「混合主持模式」（重要里程碑仍由月白自动串场）。
-  - name: "civ"
-    eager: true
-    url: "http://127.0.0.1:8937/mcp"
-    slash_url: "http://127.0.0.1:8937/slash"
-    slash_prefixes: ["/文明", "/地图", "/疆域", "/建", "/建造", "/研", "/科技", "/探", "/探索", "/议会", "/法案", "/投", "/投票", "/提案", "/史书", "/编年史", "/伟人", "/公报", "/早报", "/壁画", "/开干", "/快玩", "/下一步"]
-    headers:
-      Authorization: "Bearer ${ALBEDO_CIV_MCP_TOKEN}"
+  # 注：civ（白银纪元）已归档至 archive/civ/（docker-compose profiles: ["archived"]），如需恢复见 archive/civ/README.md
   - name: "phone"
     url: "http://127.0.0.1:8933/mcp"
     headers:

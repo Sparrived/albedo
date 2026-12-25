@@ -62,9 +62,10 @@ services:
       - ./data/yuebai:/data/yuebai:ro
 
   civ-mcp:
+    profiles: ["archived"]
     build:
       context: .
-      dockerfile: Dockerfile.civ
+      dockerfile: archive/civ/Dockerfile.civ
     container_name: albedo-civ
     restart: unless-stopped
     network_mode: host
@@ -114,7 +115,6 @@ services:
       - browser-mcp
       - phone-mcp
       - gacha-mcp
-      - civ-mcp
       - pet-mcp
     env_file:
       - .env
