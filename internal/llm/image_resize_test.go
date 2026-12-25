@@ -8,6 +8,7 @@ import (
 	"errors"
 	"image"
 	"image/color"
+	"image/gif"
 	"image/png"
 	"math/rand"
 	"net/http"
@@ -231,5 +232,61 @@ func TestPreferIPv4TransportDialsIPv4(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200, got %d", resp.StatusCode)
+	}
+}
+
+func TestPrepareReferenceImageForEditConvertsDisguisedGIFToStaticPNG(t *testing.T) {
+	dir := t.TempDir()
+	// Build a 2-frame animated GIF saved with a misleading .png extension (like NapCat media_cache).
+	pal := color.Palette{color.RGBA{255, 255, 255, 255}, color.RGBA{40, 120, 220, 255}}
+	f1 := image.NewPaletted(image.Rect(0, 0, 32, 32), pal)
+	f2 := image.NewPaletted(image.Rect(0, 0, 32, 32), pal)
+	for y := 4; y < 28; y++ {
+		for x := 4; x < 28; x++ {
+			f1.SetColorIndex(x, y, 1)
+			f2.SetColorIndex(x, y, 0)
+		}
+	}
+	var gifBuf bytes.Buffer
+	if err := gif.EncodeAll(&gifBuf, &gif.GIF{
+		Image: []*image.Paletted{f1, f2},
+		Delay: []int{10, 10},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	disguisedPath := filepath.Join(dir, "b3bb2f20d1498828a14e2b21.png")
+	if err := os.WriteFile(disguisedPath, gifBuf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	data, mime, err := PrepareReferenceImageForEdit(disguisedPath, 1280, 512*1024, 88)
+	if err != nil {
+		t.Fatalf("PrepareReferenceImageForEdit failed: %v", err)
+	}
+	if mime != "image/png" && mime != "image/jpeg" {
+		t.Fatalf("expected static PNG/JPEG mime, got %q", mime)
+	}
+	if detectImageMIME(data, "x.bin") != mime {
+		t.Fatalf("magic bytes mismatch: got %q want %q", detectImageMIME(data, "x.bin"), mime)
+	}
+
+	// Both multipart and JSON edit builders must emit static PNG/JPEG, never image/gif.
+	mpBuf, _, err := buildEditMultipart(ImageRequest{Model: "image_generate", Prompt: "redraw", ReferencePaths: []string{disguisedPath}})
+	if err != nil {
+		t.Fatalf("buildEditMultipart failed: %v", err)
+	}
+	if strings.Contains(mpBuf.String(), "image/gif") {
+		t.Fatalf("multipart payload must not contain image/gif")
+	}
+
+	jsonBytes, err := buildEditJSON(ImageRequest{Model: "image_generate", Prompt: "redraw", ReferencePaths: []string{disguisedPath}})
+	if err != nil {
+		t.Fatalf("buildEditJSON failed: %v", err)
+	}
+	if strings.Contains(string(jsonBytes), "data:image/gif") {
+		t.Fatalf("json payload must not contain data:image/gif: %s", string(jsonBytes))
+	}
+	if !strings.Contains(string(jsonBytes), "data:"+mime+";base64,") {
+		t.Fatalf("expected data:%s data URL in edit JSON", mime)
 	}
 }

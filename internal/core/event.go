@@ -12,11 +12,13 @@ type Actor struct {
 
 // MediaAttachment represents a downloaded/local image, audio, video, or file attached to an Event.
 type MediaAttachment struct {
-	Kind     string `json:"kind"` // "image" | "file" | "sticker" | "audio" | "video"
-	Path     string `json:"path"`
-	Name     string `json:"name,omitempty"`
-	Caption  string `json:"caption,omitempty"`
-	MimeType string `json:"mime_type,omitempty"`
+	Kind       string `json:"kind"` // "image" | "file" | "sticker" | "audio" | "video"
+	Path       string `json:"path"`
+	Name       string `json:"name,omitempty"`
+	Caption    string `json:"caption,omitempty"`
+	MimeType   string `json:"mime_type,omitempty"`
+	Frames     int    `json:"frames,omitempty"`
+	DurationMs int    `json:"duration_ms,omitempty"`
 }
 
 // Event is the single unified input primitive for the Albedo Agent Loop.

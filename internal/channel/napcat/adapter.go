@@ -29,6 +29,7 @@ import (
 	"github.com/Sparrived/albedo/internal/channel"
 	"github.com/Sparrived/albedo/internal/config"
 	"github.com/Sparrived/albedo/internal/core"
+	"github.com/Sparrived/albedo/internal/llm"
 	"github.com/Sparrived/albedo/internal/memory"
 )
 
@@ -519,7 +520,7 @@ func (a *Adapter) parseSegments(ctx context.Context, raw json.RawMessage, fallba
 				kind = "sticker"
 			}
 			if localPath != "" {
-				media = append(media, core.MediaAttachment{Kind: kind, Path: localPath})
+				media = append(media, buildImageAttachment(kind, localPath, ""))
 			} else if kind == "sticker" {
 				media = append(media, core.MediaAttachment{Kind: "sticker", Caption: "动画表情"})
 			} else {
@@ -532,8 +533,10 @@ func (a *Adapter) parseSegments(ctx context.Context, raw json.RawMessage, fallba
 			if strings.HasPrefix(u, "http://") || strings.HasPrefix(u, "https://") {
 				localPath = a.downloadMedia(ctx, u, ".png", maxMediaDownloadBytes)
 			}
-			if localPath != "" || summary != "" {
-				media = append(media, core.MediaAttachment{Kind: "sticker", Path: localPath, Caption: summary})
+			if localPath != "" {
+				media = append(media, buildImageAttachment("sticker", localPath, summary))
+			} else if summary != "" {
+				media = append(media, core.MediaAttachment{Kind: "sticker", Caption: summary})
 			}
 		case "file":
 			name := strVal(seg.Data["file"])
@@ -1336,7 +1339,28 @@ func (a *Adapter) downloadMedia(ctx context.Context, url, defaultExt string, max
 	return a.downloadMediaVia(ctx, url, defaultExt, http.DefaultClient, maxBytes)
 }
 
+func buildImageAttachment(kind, localPath, caption string) core.MediaAttachment {
+	att := core.MediaAttachment{
+		Kind:    kind,
+		Path:    localPath,
+		Caption: caption,
+	}
+	meta := llm.InspectImageFile(localPath)
+	if meta.MIME != "" {
+		att.MimeType = meta.MIME
+	}
+	if meta.MIME == "image/gif" {
+		att.Frames = meta.Frames
+		if meta.Animated && meta.DurationMs > 0 {
+			att.DurationMs = meta.DurationMs
+		}
+	}
+	return att
+}
+
 // downloadMediaVia downloads url into the media cache using the given HTTP client.
+// For image downloads (defaultExt == ".png"), it sniffs actual magic bytes so GIF/JPEG/WebP
+// files are stored with their true extension (.gif/.jpg/.webp) instead of disguising GIFs as .png.
 func (a *Adapter) downloadMediaVia(ctx context.Context, url, defaultExt string, client *http.Client, maxBytes int64) string {
 	if !strings.HasPrefix(url, "http://") && !strings.HasPrefix(url, "https://") {
 		if _, err := os.Stat(url); err == nil {
@@ -1345,10 +1369,19 @@ func (a *Adapter) downloadMediaVia(ctx context.Context, url, defaultExt string, 
 		return ""
 	}
 	sum := sha256.Sum256([]byte(url))
-	name := hex.EncodeToString(sum[:12]) + defaultExt
-	dst := filepath.Join(a.cacheDir, name)
-	if _, err := os.Stat(dst); err == nil {
-		return dst
+	stem := hex.EncodeToString(sum[:12])
+	if defaultExt == ".png" {
+		for _, ext := range []string{".gif", ".png", ".jpg", ".webp"} {
+			cand := filepath.Join(a.cacheDir, stem+ext)
+			if _, err := os.Stat(cand); err == nil {
+				return cand
+			}
+		}
+	} else {
+		dst := filepath.Join(a.cacheDir, stem+defaultExt)
+		if _, err := os.Stat(dst); err == nil {
+			return dst
+		}
 	}
 	dlCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
@@ -1368,6 +1401,11 @@ func (a *Adapter) downloadMediaVia(ctx context.Context, url, defaultExt string, 
 	if err != nil || len(data) == 0 || int64(len(data)) >= maxBytes {
 		return ""
 	}
+	ext := defaultExt
+	if defaultExt == ".png" {
+		ext = llm.SniffImageExtension(data, defaultExt)
+	}
+	dst := filepath.Join(a.cacheDir, stem+ext)
 	if err := os.WriteFile(dst, data, 0o644); err != nil {
 		return ""
 	}

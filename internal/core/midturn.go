@@ -264,7 +264,15 @@ func formatEventLines(batch []Event, now time.Time) (string, []llm.ContentPart) 
 					continue
 				}
 				media = append(media, llm.ContentPart{Type: "image_url", ImageURL: &llm.ImageURL{URL: p}})
-				textBuf.WriteString(fmt.Sprintf("  [引用图: %s]\n", p))
+				if tag, animated := gifTagForPath(p); tag != "" {
+					if animated {
+						textBuf.WriteString(fmt.Sprintf("  [引用GIF动图 (%s，视觉仅看首帧): %s]\n", tag, p))
+					} else {
+						textBuf.WriteString(fmt.Sprintf("  [引用GIF (%s): %s]\n", tag, p))
+					}
+				} else {
+					textBuf.WriteString(fmt.Sprintf("  [引用图: %s]\n", p))
+				}
 			}
 		}
 		textBuf.WriteString(fmt.Sprintf("[%s] %s (id=%s)%s: %s\n", ts, who, ev.Actor.ID, flags, ev.Content))
@@ -275,15 +283,30 @@ func formatEventLines(batch []Event, now time.Time) (string, []llm.ContentPart) 
 				if capText == "" {
 					capText = "动画表情"
 				}
+				tag, animated := gifTagForAttachment(m)
 				if m.Path != "" {
-					textBuf.WriteString(fmt.Sprintf("  [表情包: %s | 缓存位置: %s]\n", capText, m.Path))
+					if tag != "" && animated {
+						textBuf.WriteString(fmt.Sprintf("  [GIF动图表情包 (%s): %s | 缓存位置: %s]\n", tag, capText, m.Path))
+					} else if tag != "" {
+						textBuf.WriteString(fmt.Sprintf("  [GIF表情包 (%s): %s | 缓存位置: %s]\n", tag, capText, m.Path))
+					} else {
+						textBuf.WriteString(fmt.Sprintf("  [表情包: %s | 缓存位置: %s]\n", capText, m.Path))
+					}
 				} else {
 					textBuf.WriteString(fmt.Sprintf("  [表情包: %s]\n", capText))
 				}
 			case "image":
 				if m.Path != "" {
 					media = append(media, llm.ContentPart{Type: "image_url", ImageURL: &llm.ImageURL{URL: m.Path}})
-					textBuf.WriteString(fmt.Sprintf("  [附带图片: %s]\n", m.Path))
+					if tag, animated := gifTagForAttachment(m); tag != "" {
+						if animated {
+							textBuf.WriteString(fmt.Sprintf("  [附带GIF动图 (%s，视觉仅看首帧): %s]\n", tag, m.Path))
+						} else {
+							textBuf.WriteString(fmt.Sprintf("  [附带GIF (%s): %s]\n", tag, m.Path))
+						}
+					} else {
+						textBuf.WriteString(fmt.Sprintf("  [附带图片: %s]\n", m.Path))
+					}
 				}
 			case "audio":
 				if m.Path != "" {
@@ -303,6 +326,31 @@ func formatEventLines(batch []Event, now time.Time) (string, []llm.ContentPart) 
 		}
 	}
 	return textBuf.String(), media
+}
+
+func gifTagForPath(path string) (string, bool) {
+	if strings.TrimSpace(path) == "" {
+		return "", false
+	}
+	meta := llm.InspectImageFile(path)
+	if meta.MIME != "image/gif" {
+		return "", false
+	}
+	return llm.FormatGIFSummary(meta.Frames, meta.DurationMs, meta.Width, meta.Height), meta.Animated
+}
+
+func gifTagForAttachment(m MediaAttachment) (string, bool) {
+	if m.MimeType == "image/gif" {
+		frames := m.Frames
+		if frames <= 0 {
+			frames = 1
+		}
+		return llm.FormatGIFSummary(frames, m.DurationMs, 0, 0), frames > 1
+	}
+	if m.MimeType != "" || strings.TrimSpace(m.Path) == "" {
+		return "", false
+	}
+	return gifTagForPath(m.Path)
 }
 
 // mediaLabel keeps the sender's original file name visible for media that arrived as a chat file.

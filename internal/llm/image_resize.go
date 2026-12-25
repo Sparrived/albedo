@@ -2,13 +2,117 @@ package llm
 
 import (
 	"bytes"
+	"context"
+	"fmt"
 	"image"
 	"image/color"
-	_ "image/gif"
+	"image/gif"
 	"image/jpeg"
-	_ "image/png"
+	"image/png"
+	"io"
 	"os"
+	"os/exec"
+	"strings"
+	"time"
 )
+
+// ImageMeta summarizes sniffed format and GIF animation metadata for a local image file.
+type ImageMeta struct {
+	MIME       string
+	Width      int
+	Height     int
+	Frames     int
+	DurationMs int
+	Animated   bool
+}
+
+// SniffImageExtension returns the canonical file extension matching raw image magic bytes,
+// falling back to fallbackExt when unrecognized.
+func SniffImageExtension(data []byte, fallbackExt string) string {
+	switch detectImageMIME(data, "") {
+	case "image/gif":
+		return ".gif"
+	case "image/jpeg":
+		return ".jpg"
+	case "image/webp":
+		return ".webp"
+	case "image/png":
+		return ".png"
+	default:
+		return fallbackExt
+	}
+}
+
+// InspectImageFile checks the real magic bytes of path and, for GIFs (even if saved with
+// a misleading .png extension), reads frame count, canvas dimensions, and total duration.
+// For non-GIF files it only reads the 12-byte header so normal PNG/JPEG turns stay near-zero cost.
+func InspectImageFile(path string) ImageMeta {
+	f, err := os.Open(path)
+	if err != nil {
+		return ImageMeta{}
+	}
+	defer f.Close()
+
+	var hdr [12]byte
+	n, err := io.ReadFull(f, hdr[:])
+	if err != nil && err != io.ErrUnexpectedEOF {
+		return ImageMeta{}
+	}
+	mime := detectImageMIME(hdr[:n], path)
+	meta := ImageMeta{MIME: mime, Frames: 1}
+	if mime != "image/gif" {
+		return meta
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return meta
+	}
+	g, err := gif.DecodeAll(f)
+	if err != nil {
+		// Fall back to header dimensions if a truncated/malformed GIF fails full decode.
+		if _, serr := f.Seek(0, io.SeekStart); serr == nil {
+			if cfg, cerr := gif.DecodeConfig(f); cerr == nil {
+				meta.Width = cfg.Width
+				meta.Height = cfg.Height
+			}
+		}
+		return meta
+	}
+	meta.Width = g.Config.Width
+	meta.Height = g.Config.Height
+	if len(g.Image) > 0 {
+		meta.Frames = len(g.Image)
+	}
+	meta.Animated = meta.Frames > 1
+	if meta.Animated {
+		totalMs := 0
+		for _, d := range g.Delay {
+			if d <= 0 {
+				totalMs += 100
+			} else {
+				totalMs += d * 10
+			}
+		}
+		meta.DurationMs = totalMs
+	}
+	return meta
+}
+
+// FormatGIFSummary formats a concise human/model-readable GIF detail tag such as "20帧, 约1.6s".
+func FormatGIFSummary(frames, durationMs, width, height int) string {
+	var parts []string
+	if frames > 1 {
+		parts = append(parts, fmt.Sprintf("%d帧", frames))
+	} else {
+		parts = append(parts, "1帧静态")
+	}
+	if width > 0 && height > 0 {
+		parts = append(parts, fmt.Sprintf("%dx%d", width, height))
+	}
+	if frames > 1 && durationMs > 0 {
+		parts = append(parts, fmt.Sprintf("约%.1fs", float64(durationMs)/1000.0))
+	}
+	return strings.Join(parts, ", ")
+}
 
 // CompressImageForAPI reads a local image and downscales/re-encodes oversized images
 // to JPEG so reference uploads and multimodal vision payloads stay fast and lean,
@@ -74,6 +178,99 @@ func CompressImageForAPI(path string, maxDim, maxBytes, quality int) ([]byte, st
 		return raw, origMIME, nil
 	}
 	return encoded, "image/jpeg", nil
+}
+
+// PrepareReferenceImageForEdit normalizes a local reference image for /v1/images/edits.
+// Unlike CompressImageForAPI, it never passes raw GIF (including animated GIFs saved
+// with a .png extension) or unsupported codecs through untouched: it extracts the first
+// frame (falling back to ffmpeg for WebP/AVIF/etc.) and encodes a clean static PNG or JPEG.
+func PrepareReferenceImageForEdit(path string, maxDim, maxBytes, quality int) ([]byte, string, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, "", err
+	}
+	origMIME := detectImageMIME(raw, path)
+	if maxDim <= 0 {
+		maxDim = 1280
+	}
+	if maxBytes <= 0 {
+		maxBytes = 512 * 1024
+	}
+	if quality <= 0 || quality > 100 {
+		quality = 88
+	}
+
+	// Fast path: genuine PNG or JPEG already within bounds.
+	if (origMIME == "image/png" || origMIME == "image/jpeg") && len(raw) <= maxBytes {
+		if cfg, _, cerr := image.DecodeConfig(bytes.NewReader(raw)); cerr == nil && cfg.Width > 0 && cfg.Height > 0 && cfg.Width <= maxDim && cfg.Height <= maxDim {
+			return raw, origMIME, nil
+		}
+	}
+
+	src, _, derr := image.Decode(bytes.NewReader(raw))
+	if derr != nil {
+		ffSrc, fferr := decodeFirstFrameViaFFmpeg(path)
+		if fferr != nil {
+			if origMIME == "image/png" || origMIME == "image/jpeg" || origMIME == "image/webp" {
+				return raw, origMIME, nil
+			}
+			return nil, "", fmt.Errorf("无法解析参考图片 %s (%s): %w", path, origMIME, derr)
+		}
+		src = ffSrc
+	}
+
+	bounds := src.Bounds()
+	sw, sh := bounds.Dx(), bounds.Dy()
+	if sw <= 0 || sh <= 0 {
+		return nil, "", fmt.Errorf("无效参考图片尺寸: %s", path)
+	}
+
+	nw, nh := sw, sh
+	if sw > maxDim || sh > maxDim {
+		if sw >= sh {
+			nw = maxDim
+			nh = max(1, (sh*maxDim+sw/2)/sw)
+		} else {
+			nh = maxDim
+			nw = max(1, (sw*maxDim+sh/2)/sh)
+		}
+	}
+
+	// Prefer lossless PNG for converted GIFs/stickers/non-JPEG frames when compact,
+	// so sharp line art and transparency don't degrade; fall back to JPEG when large.
+	if origMIME != "image/jpeg" {
+		var pngImg image.Image = src
+		if nw != sw || nh != sh {
+			pngImg = resampleToWhiteRGBA(src, nw, nh)
+		}
+		var pngBuf bytes.Buffer
+		if err := png.Encode(&pngBuf, pngImg); err == nil && pngBuf.Len() <= maxBytes {
+			return pngBuf.Bytes(), "image/png", nil
+		}
+	}
+
+	dst := resampleToWhiteRGBA(src, nw, nh)
+	var jpgBuf bytes.Buffer
+	if err := jpeg.Encode(&jpgBuf, dst, &jpeg.Options{Quality: quality}); err != nil {
+		return nil, "", fmt.Errorf("参考图片转码 JPEG 失败: %w", err)
+	}
+	return jpgBuf.Bytes(), "image/jpeg", nil
+}
+
+func decodeFirstFrameViaFFmpeg(path string) (image.Image, error) {
+	ffmpegBin, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, ffmpegBin, "-v", "error", "-i", path, "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-")
+	out, err := cmd.Output()
+	if err != nil || len(out) == 0 {
+		return nil, fmt.Errorf("ffmpeg decode failed: %w", err)
+	}
+	img, _, err := image.Decode(bytes.NewReader(out))
+	return img, err
 }
 
 func resampleToWhiteRGBA(src image.Image, nw, nh int) *image.RGBA {

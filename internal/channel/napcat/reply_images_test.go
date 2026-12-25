@@ -1,9 +1,13 @@
 package napcat
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"image"
+	"image/color"
+	"image/gif"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -146,5 +150,37 @@ func TestReplySummaryMixedAttachmentsAndImageCap(t *testing.T) {
 	}
 	if strings.Contains(summary, "/report.pdf]") {
 		t.Fatalf("file should not be downloaded: %q", summary)
+	}
+}
+
+func TestDownloadMediaSavesTrueGIFExtensionAndInspectsFrames(t *testing.T) {
+	pal := color.Palette{color.RGBA{255, 255, 255, 255}, color.RGBA{255, 0, 0, 255}}
+	f1 := image.NewPaletted(image.Rect(0, 0, 16, 16), pal)
+	f2 := image.NewPaletted(image.Rect(0, 0, 16, 16), pal)
+	var gifBuf bytes.Buffer
+	if err := gif.EncodeAll(&gifBuf, &gif.GIF{Image: []*image.Paletted{f1, f2}, Delay: []int{12, 12}}); err != nil {
+		t.Fatal(err)
+	}
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "image/gif")
+		_, _ = w.Write(gifBuf.Bytes())
+	}))
+	defer srv.Close()
+
+	a := &Adapter{cacheDir: t.TempDir()}
+	u := srv.URL + "/download?fileid=anim123"
+	got1 := a.downloadMedia(context.Background(), u, ".png", maxMediaDownloadBytes)
+	if !strings.HasSuffix(got1, ".gif") {
+		t.Fatalf("expected downloaded GIF to be saved with .gif extension, got %q", got1)
+	}
+	got2 := a.downloadMedia(context.Background(), u, ".png", maxMediaDownloadBytes)
+	if got2 != got1 || hits.Load() != 1 {
+		t.Fatalf("expected cache reuse for .gif file, got1=%q got2=%q hits=%d", got1, got2, hits.Load())
+	}
+	att := buildImageAttachment("image", got1, "")
+	if att.MimeType != "image/gif" || att.Frames != 2 || att.DurationMs != 240 {
+		t.Fatalf("unexpected GIF attachment metadata: %+v", att)
 	}
 }

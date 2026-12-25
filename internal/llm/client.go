@@ -565,14 +565,11 @@ func buildEditMultipart(req ImageRequest) (*bytes.Buffer, string, error) {
 		_ = w.WriteField("quality", req.Quality)
 	}
 	for _, p := range req.ReferencePaths {
-		data, mime, err := CompressImageForAPI(p, 1280, 512*1024, 88)
+		data, mime, err := PrepareReferenceImageForEdit(p, 1280, 512*1024, 88)
 		if err != nil {
 			return nil, "", fmt.Errorf("read reference image %s: %w", p, err)
 		}
-		filename := filepath.Base(p)
-		if mime == "image/jpeg" {
-			filename = strings.TrimSuffix(filename, filepath.Ext(filename)) + ".jpg"
-		}
+		filename := filenameForImageMIME(filepath.Base(p), mime)
 		hdr := make(textproto.MIMEHeader)
 		hdr.Set("Content-Disposition", fmt.Sprintf("form-data; name=%q; filename=%q", "image", filename))
 		hdr.Set("Content-Type", mime)
@@ -590,10 +587,27 @@ func buildEditMultipart(req ImageRequest) (*bytes.Buffer, string, error) {
 	return buf, w.FormDataContentType(), nil
 }
 
+func filenameForImageMIME(base, mime string) string {
+	stem := strings.TrimSuffix(base, filepath.Ext(base))
+	if stem == "" {
+		stem = "image"
+	}
+	switch mime {
+	case "image/jpeg":
+		return stem + ".jpg"
+	case "image/png":
+		return stem + ".png"
+	case "image/webp":
+		return stem + ".webp"
+	default:
+		return base
+	}
+}
+
 func buildEditJSON(req ImageRequest) ([]byte, error) {
 	images := make([]map[string]string, 0, len(req.ReferencePaths))
 	for _, p := range req.ReferencePaths {
-		data, mime, err := CompressImageForAPI(p, 1280, 512*1024, 88)
+		data, mime, err := PrepareReferenceImageForEdit(p, 1280, 512*1024, 88)
 		if err != nil {
 			return nil, err
 		}
