@@ -1803,6 +1803,248 @@ _COLLECTION_THEMES: dict[str, dict[str, str]] = {
 }
 
 
+_BINDER_PROFILES: dict[str, dict[str, str]] = {
+    "starlight": {
+        "cover_bg": "linear-gradient(145deg, #1b2442 0%, #0d142a 55%, #162040 100%)",
+        "cover_border": "#c9a55c",
+        "page_bg": "linear-gradient(180deg, #111b36 0%, #0b1328 100%)",
+        "page_fg": "#f1f5ff",
+        "page_muted": "#9bb0da",
+        "accent": "#f2c86b",
+        "accent_soft": "rgba(242,200,107,0.16)",
+        "line": "rgba(242,200,107,0.34)",
+        "pocket_bg": "rgba(6,10,24,0.68)",
+        "pocket_blank": "rgba(10,16,34,0.42)",
+        "ribbon": "linear-gradient(180deg, #e7bf68 0%, #b58328 100%)",
+        "ring_grad": "linear-gradient(180deg, #fff1c2 0%, #d4a64a 45%, #7e5a16 82%, #bfa052 100%)",
+        "paper_edge": "#263459",
+        "is_light_page": "0",
+    },
+    "cyber_terminal": {
+        "cover_bg": "linear-gradient(145deg, #182738 0%, #09131f 55%, #102033 100%)",
+        "cover_border": "#60a5fa",
+        "page_bg": "linear-gradient(180deg, #0c1829 0%, #07101c 100%)",
+        "page_fg": "#e2f5ff",
+        "page_muted": "#7ba3c7",
+        "accent": "#38bdf8",
+        "accent_soft": "rgba(56,189,248,0.14)",
+        "line": "rgba(56,189,248,0.34)",
+        "pocket_bg": "rgba(4,10,20,0.72)",
+        "pocket_blank": "rgba(8,16,30,0.44)",
+        "ribbon": "linear-gradient(180deg, #38bdf8 0%, #6366f1 100%)",
+        "ring_grad": "linear-gradient(180deg, #f1f5f9 0%, #94a3b8 46%, #334155 82%, #cbd5e1 100%)",
+        "paper_edge": "#1d3550",
+        "is_light_page": "0",
+    },
+    "museum_relic": {
+        "cover_bg": "linear-gradient(145deg, #163732 0%, #0a1f1c 55%, #132e2a 100%)",
+        "cover_border": "#c9a356",
+        "page_bg": "linear-gradient(180deg, #f5eee0 0%, #ebe0ca 100%)",
+        "page_fg": "#212a24",
+        "page_muted": "#676b5e",
+        "accent": "#9c7227",
+        "accent_soft": "rgba(156,114,39,0.13)",
+        "line": "rgba(130,98,42,0.32)",
+        "pocket_bg": "rgba(30,42,36,0.10)",
+        "pocket_blank": "rgba(30,42,36,0.055)",
+        "ribbon": "linear-gradient(180deg, #c94c38 0%, #8b281c 100%)",
+        "ring_grad": "linear-gradient(180deg, #f5df9e 0%, #b5893e 46%, #5c4014 82%, #c9a356 100%)",
+        "paper_edge": "#d8cab0",
+        "is_light_page": "1",
+    },
+    "legacy_classic": {
+        "cover_bg": "linear-gradient(145deg, #4a201b 0%, #260f0d 55%, #3b1714 100%)",
+        "cover_border": "#d4ad62",
+        "page_bg": "linear-gradient(180deg, #f6eedc 0%, #e9dcc2 100%)",
+        "page_fg": "#2b1d14",
+        "page_muted": "#77614c",
+        "accent": "#9a5d1f",
+        "accent_soft": "rgba(154,93,31,0.13)",
+        "line": "rgba(148,103,45,0.34)",
+        "pocket_bg": "rgba(58,34,20,0.095)",
+        "pocket_blank": "rgba(58,34,20,0.05)",
+        "ribbon": "linear-gradient(180deg, #c83e32 0%, #7d1b15 100%)",
+        "ring_grad": "linear-gradient(180deg, #fae5ab 0%, #c89844 46%, #6b4914 82%, #d8ae5e 100%)",
+        "paper_edge": "#d8c7a6",
+        "is_light_page": "1",
+    },
+}
+
+
+_CANONICAL_BINDER_STYLE_IDS = frozenset({
+    "core_starlight",
+    "bots_cyber",
+    "liaozhai_relic",
+})
+
+
+def _resolve_binder_profile(deck: Deck | None) -> dict[str, str]:
+    style = (deck.style if deck else "starlight") or "starlight"
+    style_id = ((deck.style_id if deck else "") or "").strip().lower()
+    base = dict(_BINDER_PROFILES.get(style, _BINDER_PROFILES["starlight"]))
+    cfg = (deck.style_config or {}) if deck is not None else {}
+    # Preserve hand-crafted canonical hardcover+page spreads (e.g. emerald hardcover + antique parchment
+    # for liaozhai_relic) while allowing truly custom/organic bespoke decks to theme their own binder.
+    is_custom_bespoke = bool(cfg.get("bespoke")) and style_id not in _CANONICAL_BINDER_STYLE_IDS
+    if is_custom_bespoke and style not in ("legacy_classic",):
+        bg1 = str(cfg.get("bg_primary") or "").strip()
+        bg2 = str(cfg.get("bg_secondary") or "").strip()
+        acc = str(cfg.get("accent") or "").strip()
+        acc2 = str(cfg.get("accent_secondary") or acc).strip()
+        is_light = bool(cfg.get("is_light"))
+        if bg1 and bg2 and acc:
+            base["accent"] = acc
+            base["cover_border"] = acc
+            base["ribbon"] = f"linear-gradient(180deg, {acc} 0%, {acc2} 100%)"
+            if is_light:
+                base["cover_bg"] = f"linear-gradient(145deg, {bg2} 0%, #3d2c1e 100%)"
+                base["page_bg"] = f"linear-gradient(180deg, {bg1} 0%, {bg2} 100%)"
+                base["page_fg"] = "#241d16"
+                base["page_muted"] = "#6a5c4c"
+                base["line"] = f"{acc}55"
+                base["accent_soft"] = f"{acc}1f"
+                base["pocket_bg"] = "rgba(40,30,20,0.09)"
+                base["pocket_blank"] = "rgba(40,30,20,0.045)"
+                base["paper_edge"] = "#d6c8b2"
+                base["is_light_page"] = "1"
+            else:
+                base["cover_bg"] = f"linear-gradient(145deg, {bg2} 0%, {bg1} 65%, {bg2} 100%)"
+                base["page_bg"] = f"linear-gradient(180deg, {bg2} 0%, {bg1} 100%)"
+                base["page_fg"] = "#f4f6ff"
+                base["page_muted"] = "#a3b5d6"
+                base["line"] = f"{acc}55"
+                base["accent_soft"] = f"{acc}24"
+                base["pocket_bg"] = "rgba(4,8,18,0.68)"
+                base["pocket_blank"] = "rgba(6,10,22,0.42)"
+                base["paper_edge"] = bg2
+                base["is_light_page"] = "0"
+    elif deck is not None and style_id not in _CANONICAL_BINDER_STYLE_IDS and (deck.style_config or {}).get("accent"):
+        acc = str(deck.style_config["accent"]).strip()
+        if acc.startswith("#"):
+            base["accent"] = acc
+            base["cover_border"] = acc
+    return base
+
+
+_LIGHT_PAGE_RARITY_INK: dict[str, str] = {
+    "R": "#2b5c94",
+    "SR": "#6834b8",
+    "SSR": "#9c6208",
+    "UR": "#b01e62",
+}
+
+
+def _binder_mini_card_html(
+    card: Card,
+    *,
+    item: Owned | None,
+    thumb: dict[str, bytes] | None,
+    deck_map: dict[str, str],
+    up_set: set[str],
+    aw_set: set[str],
+    deck_emblem: str,
+    accent: str,
+    is_light_page: bool,
+) -> str:
+    rar = (card.rarity or "R").upper()
+    rar_a, rar_b, _ = _rarity_css_vars(rar)
+    tlabel = _TYPE_LABELS.get(card.effective_type, "群友")
+    right_tag = (deck_map.get(card.deck_id, "")[:5] if deck_map else "") or tlabel
+    seq = f"#{card.deck_seq:02d}" if card.deck_seq > 0 else card.label
+
+    if item is None:
+        hint_bits = [rar]
+        if card.supply > 0:
+            hint_bits.append("已绝版" if card.sold_out else f"限{card.issued}/{card.supply}")
+        else:
+            hint_bits.append(right_tag)
+        hint = " · ".join(hint_bits)
+        emb = _esc(deck_emblem or "✦")
+        rar_ink = _LIGHT_PAGE_RARITY_INK.get(rar, rar_a) if is_light_page else rar_a
+        return (
+            f'<div class="pocket pocket-locked" style="--m-rar:{rar_ink}">'
+            '  <div class="sleeve-lip"></div>'
+            '  <div class="locked-well">'
+            f'    <div class="lk-top"><span class="lk-seq">{_esc(seq)}</span><span class="lk-rar">{_esc(rar)}</span></div>'
+            f'    <div class="lk-seal"><span class="lk-emb">{emb}</span></div>'
+            f'    <div class="lk-bot"><div class="lk-lbl">待收录</div><div class="lk-hint">{_esc(hint)}</div></div>'
+            '  </div>'
+            '  <div class="sleeve-sheen sleeve-sheen-empty"></div>'
+            '</div>'
+        )
+
+    stars_s = "★" * max(1, min(item.stars, 5))
+    if card.card_id in aw_set:
+        act_html = '<span class="mc-pill mc-aw">可觉醒</span>'
+    elif card.card_id in up_set:
+        act_html = '<span class="mc-pill mc-up">可升星</span>'
+    elif item.copies > 1:
+        act_html = f'<span class="mc-pill mc-cp">×{item.copies}</span>'
+    else:
+        act_html = f'<span class="mc-pill mc-tag">{_esc(right_tag[:4])}</span>'
+
+    if card.effective_type in (KIND_MOMENT, KIND_RELIC, KIND_SPECIAL):
+        primary_name = card.title or card.subject_name or card.name
+        sub_line = ("、".join(card.related_names[:2]) if card.related_names else tlabel)
+    else:
+        primary_name = card.name
+        sub_line = card.title
+
+    t_dict = thumb or {}
+    art_b = t_dict.get("art")
+    av_a = t_dict.get("avatar")
+    av_b = t_dict.get("avatar_b")
+    obj_pos = str((card.style_override or {}).get("object_position") or "center 22%").strip()
+    if ";" in obj_pos or "{" in obj_pos or "}" in obj_pos:
+        obj_pos = "center 22%"
+
+    if art_b:
+        art_uri = _data_uri(art_b)
+        hero_inner = (
+            f'<img class="mc-art" src="{art_uri}" style="object-position:{_esc(obj_pos)}" alt="" />'
+            '<div class="mc-art-vignette"></div>'
+        )
+    elif card.effective_type == KIND_DUO and av_a and av_b:
+        ua = _data_uri(av_a)
+        ub = _data_uri(av_b)
+        hero_inner = (
+            '<div class="mc-av-stage mc-duo-stage">'
+            f'  <div class="mc-duo-ring"><img src="{ua}" alt="" /></div>'
+            '  <span class="mc-duo-x">✦</span>'
+            f'  <div class="mc-duo-ring"><img src="{ub}" alt="" /></div>'
+            '</div>'
+        )
+    elif av_a:
+        ua = _data_uri(av_a)
+        hero_inner = (
+            '<div class="mc-av-stage">'
+            f'  <div class="mc-av-ring"><img src="{ua}" alt="" /></div>'
+            '</div>'
+        )
+    else:
+        init_txt = _esc((_clean(primary_name) or "★")[:2])
+        hero_inner = f'<div class="mc-av-stage"><div class="mc-init">{init_txt}</div></div>'
+
+    rar_cls = f"rar-{rar.lower()}"
+    return (
+        f'<div class="pocket pocket-owned {rar_cls}" style="--m-rar:{rar_a};--m-rar2:{rar_b}">'
+        '  <div class="sleeve-lip"></div>'
+        '  <div class="mini-card">'
+        '    <div class="mc-hero">'
+        f'      {hero_inner}'
+        f'      <div class="mc-top"><span class="mc-no">{_esc(card.label)}</span><span class="mc-rar">{_esc(rar)}</span></div>'
+        '    </div>'
+        '    <div class="mc-plate">'
+        f'      <div class="mc-name">{_esc(_clean(primary_name))}</div>'
+        f'      <div class="mc-sub">{_esc(_clean(sub_line))}</div>'
+        f'      <div class="mc-foot"><span class="mc-stars">{stars_s}</span>{act_html}</div>'
+        '    </div>'
+        '    <div class="sleeve-sheen"></div>'
+        '  </div>'
+        '</div>'
+    )
+
+
 def build_collection_html(
     *,
     owner_name: str,
@@ -1823,12 +2065,12 @@ def build_collection_html(
     upgradable_ids: set[str] | None = None,
     awakenable_ids: set[str] | None = None,
     footer_hint: str = "",
+    card_thumbs: dict[str, dict[str, bytes]] | None = None,
+    binder_tabs: list[tuple[str, bool]] | None = None,
 ) -> str:
-    style = (deck.style if deck else "starlight") or "starlight"
-    theme = (
-        build_bespoke_collection_theme(style, deck.style_config if deck else {})
-        or _COLLECTION_THEMES.get(style, _COLLECTION_THEMES["starlight"])
-    )
+    """Render `/图鉴` as a tactile, physical open-book collector's card binder (12 pockets per spread: 6 left + 6 right)."""
+    prof = _resolve_binder_profile(deck)
+    is_light_page = prof["is_light_page"] == "1"
     have = {item.card.card_id: item for item in owned}
     got = total_got if total_got is not None else sum(1 for c in pool if c.card_id in have)
     total = total_in_deck if total_in_deck is not None else len(pool)
@@ -1837,186 +2079,652 @@ def build_collection_html(
     status_pill = ""
     if deck is not None and not title_override:
         st_lbl, st_cls = _STATUS_LABELS.get(deck.status, ("开放中", "open"))
-        status_pill = f'<span class="status-pill status-{st_cls}">{_esc(st_lbl)}</span>'
-    page_pill = f'<span class="page-pill">第 {page}/{total_pages} 页</span>' if total_pages > 1 else ""
+        status_pill = f'<span class="st-seal st-{st_cls}">{_esc(st_lbl)}</span>'
 
     deck_title = _esc(title_override) if title_override else (_esc(deck.name) if deck else "全群图鉴")
     subtitle = (
         _esc(subtitle_override)
         if subtitle_override
-        else (_esc(deck.subtitle) if (deck and deck.subtitle) else f"—— {_esc(persona_name)}的图鉴")
+        else (_esc(deck.subtitle) if (deck and deck.subtitle) else f"{_esc(persona_name)}手绘群友典藏卡册")
     )
+    deck_emblem = str((deck.style_config or {}).get("emblem") or "✦") if deck else "✦"
+    style_label = deck_style_meta(deck, STYLE_CATALOG)["name"] if deck else "典藏合册"
 
     badge_html = ""
     if badges:
-        items = "".join(f'<span class="badge">★ {_esc(b)}</span>' for b in badges[:4])
-        badge_html = f'<div class="badges">{items}</div>'
+        items = "".join(f'<span class="ex-badge">★ {_esc(b)}</span>' for b in badges[:3])
+        badge_html = f'<div class="ex-badges">{items}</div>'
 
     up_set = upgradable_ids or set()
     aw_set = awakenable_ids or set()
     deck_map = deck_names_by_id or {}
+    thumbs_map = card_thumbs or {}
 
-    tiles: list[str] = []
-    for card in pool:
-        item = have.get(card.card_id)
-        rar_a, _, _ = _rarity_css_vars(card.rarity)
-        tlabel = _TYPE_LABELS.get(card.effective_type, "群友")
-        right_tag = deck_map.get(card.deck_id, "")[:6] if deck_map else tlabel
-        if not right_tag:
-            right_tag = tlabel
-        seq = f"#{card.deck_seq:02d}" if card.deck_seq > 0 else card.label
-        if item:
-            stars_s = "★" * max(1, item.stars)
-            if card.card_id in aw_set:
-                action_pill = '<span class="act-pill act-aw">可觉醒</span>'
-            elif card.card_id in up_set:
-                action_pill = '<span class="act-pill act-up">可升星</span>'
-            else:
-                action_pill = f'<span class="copies">×{max(1, item.copies)}</span>'
-            if card.effective_type in (KIND_MOMENT, KIND_RELIC, KIND_SPECIAL):
-                tile_title = card.subject_name or card.title or card.name
-                sub = (
-                    card.title
-                    if (card.title and card.title != tile_title)
-                    else ("、".join(card.related_names[:2]) if card.related_names else tlabel)
+    left_cards = pool[:6]
+    right_cards = pool[6:12]
+
+    def _fill_page_pockets(page_cards: list[Card]) -> str:
+        slots: list[str] = []
+        for card in page_cards:
+            slots.append(
+                _binder_mini_card_html(
+                    card,
+                    item=have.get(card.card_id),
+                    thumb=thumbs_map.get(card.card_id),
+                    deck_map=deck_map,
+                    up_set=up_set,
+                    aw_set=aw_set,
+                    deck_emblem=deck_emblem,
+                    accent=prof["accent"],
+                    is_light_page=is_light_page,
                 )
-            else:
-                tile_title = card.name
-                sub = card.title
-            tiles.append(
-                f'<div class="tile owned" style="--t-rar:{rar_a}">'
-                f'<div class="tile-top"><span class="t-rar">{_esc(card.label)} · {_esc(card.rarity)}</span>'
-                f'<span class="t-kind">{_esc(right_tag)}</span></div>'
-                f'<div class="t-name">{_esc(tile_title)}</div>'
-                f'<div class="t-sub">{_esc(sub)}</div>'
-                f'<div class="tile-bot"><span class="t-stars">{stars_s}</span>{action_pill}</div>'
-                "</div>"
             )
-        else:
-            hint_bits = [card.rarity]
-            if card.supply > 0:
-                hint_bits.append("已发完" if card.sold_out else f"限量 {card.issued}/{card.supply}")
-            hint = " · ".join(hint_bits)
-            tiles.append(
-                f'<div class="tile locked">'
-                f'<div class="tile-top"><span class="t-no">{_esc(seq)}</span><span class="t-kind">{_esc(right_tag)}</span></div>'
-                f'<div class="t-q">？？？</div>'
-                f'<div class="t-hint">{_esc(hint)}</div>'
-                "</div>"
+        while len(slots) < 6:
+            slots.append(
+                '<div class="pocket pocket-blank">'
+                '  <div class="sleeve-lip"></div>'
+                f'  <div class="blank-well"><span class="blank-mark">{_esc(deck_emblem or "✦")}</span></div>'
+                '  <div class="sleeve-sheen sleeve-sheen-empty"></div>'
+                '</div>'
             )
+        return "".join(slots)
 
+    left_grid_html = _fill_page_pockets(left_cards)
+    right_grid_html = _fill_page_pockets(right_cards)
+
+    # Right-edge die-cut physical index tabs (keep short ASCII labels upright)
+    tabs_data = list(binder_tabs or [])
+    if not tabs_data:
+        cur_slug = (deck.slug if deck else "").lower()
+        tabs_data = [
+            ("常驻", cur_slug == "core"),
+            ("BOT", cur_slug == "bots"),
+            ("志异", cur_slug == "liaozhai"),
+            ("S0", cur_slug == "s0"),
+        ]
+        if deck is not None and cur_slug not in ("core", "bots", "liaozhai", "s0", ""):
+            tabs_data.insert(0, (deck.name[:3], True))
+            tabs_data = tabs_data[:5]
+    tab_els: list[str] = []
+    for lbl, is_act in tabs_data[:5]:
+        short_lbl = lbl[:4]
+        is_ascii = bool(short_lbl) and all(ord(ch) < 128 for ch in short_lbl)
+        cls = "edge-tab" + (" active" if is_act else "") + (" edge-tab-ascii" if is_ascii else "")
+        tab_els.append(f'<div class="{cls}"><span>{_esc(short_lbl)}</span></div>')
+    tabs_html = "".join(tab_els)
+
+    # Compact gilded bonds bookmark slip on page 1
     bonds_html = ""
     if page == 1 and (total_bonds > 0 or unlocked_bonds):
         b_list = list(unlocked_bonds or [])
         locked_cnt = max(0, total_bonds - len(b_list))
-        b_items = "".join(
-            f'<div class="bond-chip">✦ {_esc(pair)} · <b>{_esc(bt)}</b></div>'
-            for pair, bt in b_list[:6]
-        ) or '<div class="bond-empty">同时集齐一对搭档的任意卡片即可点亮隐藏羁绊～</div>'
-        extra_b = f"（还有 {locked_cnt} 组隐藏羁绊）" if locked_cnt > 0 else "（全部点亮！）"
+        chips = "".join(
+            f'<span class="bond-chip">✦ {_esc(pair)} · <b>{_esc(bt)}</b></span>'
+            for pair, bt in b_list[:4]
+        )
+        if not chips:
+            chips = '<span class="bond-empty">同时集齐一对搭档的任意卡片即可点亮隐藏羁绊</span>'
+        extra = f'<span class="bond-more">+{locked_cnt} 隐藏</span>' if locked_cnt > 0 else '<span class="bond-more">全点亮</span>'
         bonds_html = (
-            f'<div class="bonds-sec"><div class="bonds-hd">群友羁绊 {len(b_list)}/{max(total_bonds, len(b_list))} '
-            f'<span class="bonds-muted">{extra_b}</span></div><div class="bonds-grid">{b_items}</div></div>'
+            '<div class="bonds-ribbon">'
+            f'  <span class="bonds-lbl">❖ 群友羁绊 {len(b_list)}/{max(total_bonds, len(b_list))}</span>'
+            f'  <div class="bonds-list">{chips}{extra}</div>'
+            '</div>'
         )
 
-    foot_text = footer_hint or "发 /卡 <编号> 查看实体卡面 · /图鉴 缺 只看未收集 · /图鉴 可升星 看可养成卡"
+    folio_l = f"P.{page * 2 - 1:02d}"
+    folio_r = f"P.{page * 2:02d}"
+    spread_label = f"第 {page}/{total_pages} 册页" if total_pages > 1 else "典藏单册"
+    foot_text = footer_hint or "发 /卡 <编号> 翻看单卡 · /图鉴 缺 看空槽 · /图鉴 可升星 看可养成"
+
+    grain_uri = _GRAIN_SVG_URI
+    linen_uri = _LINEN_SVG_URI
+    page_tex = _LINEN_SVG_URI if is_light_page else _BRUSHED_SVG_URI
+    plate_bg = "rgba(255,250,240,0.94)" if is_light_page else "rgba(8,14,28,0.92)"
+    plate_fg = "#201a13" if is_light_page else "#f4f7ff"
+    plate_sub = "#7a613c" if is_light_page else prof["accent"]
+    sleeve_border = "rgba(120,96,58,0.28)" if is_light_page else "rgba(255,255,255,0.13)"
+    spine_shadow_l = "inset -22px 0 26px -14px rgba(0,0,0,0.28)" if is_light_page else "inset -24px 0 28px -12px rgba(0,0,0,0.62)"
+    spine_shadow_r = "inset 22px 0 26px -14px rgba(0,0,0,0.28)" if is_light_page else "inset 24px 0 28px -12px rgba(0,0,0,0.62)"
+    tab_bg = "#dfd2b8" if is_light_page else "#1a2540"
+    tab_fg = "#5c4a32" if is_light_page else "#8ca3cb"
+    tab_act_bg = prof["accent"]
+    tab_act_fg = "#1b1307" if not is_light_page else "#fffaf0"
+    stack_edge_bg = (
+        f"repeating-linear-gradient(90deg, rgba(110,82,42,0.22) 0 1px, transparent 1px 3px), "
+        f"repeating-linear-gradient(180deg, rgba(110,82,42,0.18) 0 1px, transparent 1px 3px), {prof['paper_edge']}"
+        if is_light_page
+        else f"repeating-linear-gradient(90deg, rgba(242,200,107,0.22) 0 1px, transparent 1px 3px), "
+        f"repeating-linear-gradient(180deg, rgba(242,200,107,0.16) 0 1px, transparent 1px 3px), {prof['paper_edge']}"
+    )
 
     css = f"""
     {_font_faces_css()}
     * {{ box-sizing: border-box; margin: 0; padding: 0; }}
     html, body {{
-      width: 960px; background: transparent;
+      width: 1280px; background: transparent;
       font-family: 'GachaWenKai', 'WenQuanYi Zen Hei', 'Noto Color Emoji', sans-serif;
     }}
     #card-root {{
-      width: 960px; padding: 26px 30px 26px;
-      background: {theme['bg']}; color: {theme['fg']};
-      border: 2px solid {theme['border']}; border-radius: 20px; position: relative;
+      width: 1280px; padding: 20px 48px 42px 26px; position: relative;
+      background: transparent;
     }}
-    .hdr {{ display: flex; justify-content: space-between; align-items: flex-end; gap: 16px; margin-bottom: 14px; }}
-    .hdr-title {{ font-size: 30px; font-weight: 800; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }}
-    .hdr-sub {{ font-size: 14.5px; color: {theme['muted']}; margin-top: 4px; }}
-    .status-pill, .page-pill {{
-      font-size: 12.5px; padding: 3px 10px; border-radius: 999px; font-weight: 700;
-      border: 1px solid {theme['accent']}; color: {theme['accent']};
+    /* Physical Hardcover Leather Binder Shell */
+    .binder-cover {{
+      position: relative;
+      background: {prof['cover_bg']};
+      border-radius: 20px;
+      padding: 13px 15px 15px;
+      border: 2px solid {prof['cover_border']};
+      box-shadow:
+        0 14px 28px rgba(0,0,0,0.48),
+        inset 0 1px 0 rgba(255,255,255,0.24),
+        inset 0 -3px 10px rgba(0,0,0,0.45);
     }}
-    .page-pill {{ background: rgba(255,255,255,0.08); }}
-    .prog-row {{ display: flex; align-items: center; gap: 14px; margin-bottom: 14px; }}
-    .prog-txt {{ font-size: 17px; font-weight: 700; color: {theme['accent']}; white-space: nowrap; }}
-    .prog-track {{ flex: 1; height: 10px; border-radius: 999px; background: rgba(128,128,128,0.22); overflow: hidden; }}
-    .prog-fill {{ height: 100%; width: {pct}%; background: {theme['accent']}; border-radius: 999px; }}
-    .badges {{ display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }}
-    .badge {{
-      padding: 4px 12px; border-radius: 999px; font-size: 13.5px; font-weight: 700;
-      border: 1px solid {theme['accent']}; color: {theme['accent']}; background: rgba(255,255,255,0.06);
+    .binder-cover::before {{
+      content: ""; position: absolute; inset: 0; border-radius: 18px; pointer-events: none;
+      background-image: url('{grain_uri}'), url('{linen_uri}');
+      opacity: 0.45;
     }}
-    .grid {{ display: grid; grid-template-columns: repeat(4, 1fr); gap: 13px; }}
-    .tile {{
-      min-height: 118px; border-radius: 14px; padding: 10px 12px;
+    .binder-stitch {{
+      position: absolute; inset: 6px; border-radius: 14px; pointer-events: none;
+      border: 1px dashed {prof['line']}; opacity: 0.72;
+    }}
+    /* 4 Metallic Brass Corner Protectors */
+    .b-corner {{
+      position: absolute; width: 36px; height: 36px; z-index: 6; pointer-events: none;
+      background: {prof['ring_grad']};
+      box-shadow: 0 2px 6px rgba(0,0,0,0.45);
+    }}
+    .b-corner::after {{
+      content: ""; position: absolute; width: 6px; height: 6px; border-radius: 50%;
+      background: radial-gradient(circle at 35% 35%, #fff9e6, #8f6b29);
+      box-shadow: 0 1px 2px rgba(0,0,0,0.75), inset 0 0.5px 0.5px rgba(255,255,255,0.8);
+    }}
+    .bc-tl {{ top: -2px; left: -2px; border-radius: 20px 0 0 0; clip-path: polygon(0 0, 100% 0, 0 100%); }}
+    .bc-tl::after {{ top: 9px; left: 9px; }}
+    .bc-tr {{ top: -2px; right: -2px; border-radius: 0 20px 0 0; clip-path: polygon(0 0, 100% 0, 100% 100%); }}
+    .bc-tr::after {{ top: 9px; right: 9px; }}
+    .bc-bl {{ bottom: -2px; left: -2px; border-radius: 0 0 0 20px; clip-path: polygon(0 0, 0 100%, 100% 100%); }}
+    .bc-bl::after {{ bottom: 9px; left: 9px; }}
+    .bc-br {{ bottom: -2px; right: -2px; border-radius: 0 0 20px 0; clip-path: polygon(100% 0, 100% 100%, 0 100%); }}
+    .bc-br::after {{ bottom: 9px; right: 9px; }}
+
+    /* Silk Bookmark Headband (top spine) + Trailing Swallowtail Ribbon (bottom spine, zero text overlap) */
+    .bookmark-headband {{
+      position: absolute; top: -2px; left: 50%; transform: translateX(-50%);
+      width: 28px; height: 11px; z-index: 12; border-radius: 3px 3px 0 0;
+      background: {prof['ribbon']};
+      border: 1px solid rgba(255,255,255,0.28); border-bottom: none;
+      box-shadow: 0 2px 5px rgba(0,0,0,0.45);
+    }}
+    .bookmark-ribbon {{
+      position: absolute; bottom: -26px; left: 50%; transform: translateX(-50%);
+      width: 26px; height: 34px; z-index: 3;
+      background: {prof['ribbon']};
+      clip-path: polygon(0 0, 100% 0, 100% 100%, 50% 76%, 0 100%);
+      box-shadow: 0 6px 12px rgba(0,0,0,0.52);
+    }}
+    .bookmark-ribbon::before {{
+      content: ""; position: absolute; inset: 0 4px 6px;
+      border-left: 1px solid rgba(255,255,255,0.38);
+      border-right: 1px solid rgba(255,255,255,0.38);
+    }}
+
+    /* Die-cut physical index tabs protruding from the right edge */
+    .edge-tabs {{
+      position: absolute; top: 68px; left: calc(100% - 2px); z-index: 4;
+      display: flex; flex-direction: column; align-items: flex-start; gap: 10px;
+    }}
+    .edge-tab {{
+      width: 28px; min-height: 62px; padding: 8px 3px;
+      background: {tab_bg}; color: {tab_fg};
+      border: 1px solid {prof['line']}; border-left: none;
+      border-radius: 0 9px 9px 0;
+      display: flex; align-items: center; justify-content: center;
+      font-size: 12px; font-weight: 800; writing-mode: vertical-rl; letter-spacing: 2px;
+      box-shadow: 3px 3px 8px rgba(0,0,0,0.35), inset 3px 0 5px rgba(0,0,0,0.22);
+    }}
+    .edge-tab-ascii {{
+      writing-mode: horizontal-tb; letter-spacing: 0.2px; font-size: 9.5px;
+      min-height: 44px; padding: 6px 2px;
+    }}
+    .edge-tab.active {{
+      width: 34px; background: {tab_act_bg}; color: {tab_act_fg};
+      border-color: rgba(255,255,255,0.45);
+      box-shadow: 4px 4px 12px rgba(0,0,0,0.42), inset 0 1px 0 rgba(255,255,255,0.45);
+    }}
+
+    /* Stacked Paper Page-Edge Block (layered multi-leaf striations) */
+    .paper-stack {{
+      position: relative; z-index: 5;
+      border-radius: 11px;
+      padding: 0 8px 7px;
+      background: {stack_edge_bg};
+      border: 1px solid {prof['line']};
+      box-shadow:
+        0 2px 0 rgba(0,0,0,0.28),
+        0 5px 14px rgba(0,0,0,0.42);
+    }}
+    .spread {{
+      display: flex; align-items: stretch; position: relative;
+      border-radius: 9px; overflow: hidden;
+      border: 1px solid {prof['line']};
+      box-shadow: 0 2px 8px rgba(0,0,0,0.32);
+    }}
+    .book-page {{
+      flex: 1 1 0; min-width: 0; overflow: hidden; position: relative;
+      background: {prof['page_bg']};
+      color: {prof['page_fg']};
+      display: flex; flex-direction: column;
+      min-height: 676px;
+    }}
+    .book-page::before {{
+      content: ""; position: absolute; inset: 0; pointer-events: none;
+      background-image: url('{page_tex}'); opacity: {'0.38' if is_light_page else '0.24'};
+    }}
+    .page-left {{
+      padding: 18px 26px 14px 20px;
+      box-shadow: {spine_shadow_l};
+    }}
+    .page-right {{
+      padding: 18px 20px 14px 26px;
+      box-shadow: {spine_shadow_r};
+    }}
+
+    /* Central Spine Gutter & 4 Brushed-Metal Binder Rings (2+2 Cluster) */
+    .spine-gutter {{
+      width: 36px; flex-shrink: 0; position: relative; z-index: 8;
+      background: linear-gradient(90deg, rgba(0,0,0,0.52) 0%, #090d18 35%, #161d2e 50%, #090d18 65%, rgba(0,0,0,0.52) 100%);
+      border-left: 1px solid rgba(255,255,255,0.08);
+      border-right: 1px solid rgba(255,255,255,0.08);
+    }}
+    .spine-gutter::after {{
+      content: ""; position: absolute; top: 10px; bottom: 10px; left: 50%; width: 2px;
+      transform: translateX(-50%);
+      background: repeating-linear-gradient(180deg, {prof['line']} 0 8px, transparent 8px 16px);
+      opacity: 0.45;
+    }}
+    .ring-group {{
+      position: absolute; left: -13px; right: -13px; height: 14px;
+      display: flex; align-items: center; justify-content: space-between;
+      z-index: 10; pointer-events: none;
+    }}
+    .ring-hole {{
+      width: 11px; height: 11px; border-radius: 50%;
+      background: radial-gradient(circle at 50% 45%, #020308 55%, #192030 100%);
+      border: 1.5px solid {prof['line']};
+      box-shadow: inset 0 2px 4px rgba(0,0,0,0.95), 0 1px 1px rgba(255,255,255,0.22);
+    }}
+    .ring-bar {{
+      position: absolute; left: 5px; right: 5px; top: 2px; height: 10px;
+      border-radius: 999px;
+      background:
+        linear-gradient(90deg, rgba(0,0,0,0.72) 0%, rgba(0,0,0,0.12) 18%, transparent 32%, transparent 68%, rgba(0,0,0,0.12) 82%, rgba(0,0,0,0.72) 100%),
+        {prof['ring_grad']};
+      box-shadow:
+        0 6px 8px rgba(0,0,0,0.72),
+        inset 0 1.5px 1px rgba(255,255,255,0.62),
+        inset 0 -1.5px 2px rgba(0,0,0,0.45);
+    }}
+    .rg-1 {{ top: 24%; }}
+    .rg-2 {{ top: 40%; }}
+    .rg-3 {{ top: 64%; }}
+    .rg-4 {{ top: 80%; }}
+
+    /* Page Headers (Left Ex-Libris Bookplate + Right Collector Gauge) */
+    .page-hd {{
+      position: relative; z-index: 2; min-width: 0;
+      min-height: 76px; padding-bottom: 11px; margin-bottom: 13px;
+      border-bottom: 1.5px solid {prof['line']};
       display: flex; flex-direction: column; justify-content: space-between;
     }}
-    .tile.owned {{
-      background: {theme['tile_bg']}; border: 1.5px solid var(--t-rar);
-      box-shadow: 0 6px 16px rgba(0,0,0,0.18);
+    .hd-top-row {{
+      display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0;
     }}
-    .tile.locked {{
-      background: {theme['tile_locked']}; border: 1px dashed {theme['border']};
-      opacity: 0.74;
+    .ex-libris {{
+      font-size: 10.5px; font-weight: 800; letter-spacing: 1.6px; text-transform: uppercase;
+      color: {prof['accent']};
+      padding: 2px 8px; border-radius: 4px;
+      border: 1px solid {prof['line']}; background: {prof['accent_soft']};
+      white-space: nowrap;
     }}
-    .tile-top {{ display: flex; justify-content: space-between; align-items: center; font-size: 12px; }}
-    .t-rar {{ font-weight: 800; color: var(--t-rar); }}
-    .t-no {{ color: {theme['muted']}; }}
-    .t-kind {{
-      font-size: 11px; padding: 1px 6px; border-radius: 6px;
-      background: rgba(128,128,128,0.18); color: {theme['muted']};
-      max-width: 82px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+    .hd-title-row {{
+      display: flex; align-items: center; gap: 8px; margin-top: 5px; min-width: 0;
     }}
-    .t-name {{ font-size: 17px; font-weight: 800; margin-top: 5px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }}
-    .t-sub {{ font-size: 13px; color: {theme['accent']}; margin-top: 2px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }}
-    .t-q {{ text-align: center; font-size: 23px; font-weight: 700; color: {theme['muted']}; margin: 12px 0 4px; }}
-    .t-hint {{ text-align: center; font-size: 12px; color: {theme['accent']}; min-height: 16px; }}
-    .tile-bot {{ display: flex; justify-content: space-between; align-items: center; margin-top: 6px; min-height: 20px; }}
-    .t-stars {{ font-size: 13px; color: #f59e0b; letter-spacing: 1px; }}
-    .copies {{
-      font-size: 12px; font-weight: 700; padding: 1px 7px; border-radius: 999px;
-      background: rgba(242,200,107,0.18); color: {theme['fg']}; border: 1px solid {theme['border']};
+    .hd-owner {{
+      font-size: 13.5px; font-weight: 700; color: {prof['page_muted']}; white-space: nowrap;
+      overflow: hidden; text-overflow: ellipsis;
     }}
-    .act-pill {{
-      font-size: 11px; font-weight: 800; padding: 1px 7px; border-radius: 999px;
+    .hd-deck {{
+      font-size: 23px; font-weight: 900; letter-spacing: 0.4px; color: {prof['page_fg']};
+      min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
     }}
-    .act-up {{ background: #f59e0b; color: #1c1305; }}
-    .act-aw {{ background: linear-gradient(120deg, #ff7eb6, #ffd166); color: #1a0f18; }}
-    .bonds-sec {{ margin-top: 16px; padding-top: 12px; border-top: 1px solid {theme['border']}; }}
-    .bonds-hd {{ font-size: 16px; font-weight: 800; color: {theme['accent']}; margin-bottom: 9px; }}
-    .bonds-muted {{ font-size: 13px; color: {theme['muted']}; font-weight: 400; }}
-    .bonds-grid {{ display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }}
+    .st-seal {{
+      font-size: 11px; font-weight: 800; padding: 2px 8px; border-radius: 999px; white-space: nowrap; flex-shrink: 0;
+      border: 1px solid {prof['accent']}; color: {prof['accent']}; background: {prof['accent_soft']};
+    }}
+    .hd-sub {{
+      font-size: 12.5px; color: {prof['page_muted']}; margin-top: 3px; min-width: 0;
+      overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+    }}
+
+    /* Right Page Progress Gauge & Badges */
+    .prog-head {{
+      display: flex; align-items: baseline; justify-content: space-between; gap: 10px; min-width: 0;
+    }}
+    .prog-stat {{
+      font-size: 18px; font-weight: 900; color: {prof['accent']}; letter-spacing: 0.3px; white-space: nowrap;
+    }}
+    .prog-stat small {{ font-size: 13px; font-weight: 700; color: {prof['page_muted']}; margin-left: 4px; }}
+    .spread-tag {{
+      font-size: 12px; font-weight: 800; color: {prof['page_fg']};
+      padding: 2px 10px; border-radius: 999px;
+      border: 1px solid {prof['line']}; background: {prof['accent_soft']}; white-space: nowrap; flex-shrink: 0;
+    }}
+    .gauge-track {{
+      height: 9px; border-radius: 999px; margin: 7px 0 6px;
+      background: {'rgba(60,46,28,0.16)' if is_light_page else 'rgba(255,255,255,0.12)'};
+      border: 1px solid {prof['line']}; overflow: hidden;
+    }}
+    .gauge-fill {{
+      height: 100%; width: {pct}%;
+      background: linear-gradient(90deg, {prof['accent']} 0%, #ffe29a 100%);
+      border-radius: 999px;
+    }}
+    .hd-meta-row {{
+      display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 20px; min-width: 0;
+    }}
+    .ex-badges {{ display: flex; flex-wrap: nowrap; gap: 5px; overflow: hidden; min-width: 0; }}
+    .ex-badge {{
+      font-size: 10.5px; font-weight: 800; padding: 1px 7px; border-radius: 999px; white-space: nowrap;
+      border: 1px solid {prof['line']}; color: {prof['accent']}; background: {prof['accent_soft']};
+    }}
+    .style-chip {{
+      font-size: 11px; color: {prof['page_muted']}; white-space: nowrap; margin-left: auto; flex-shrink: 0;
+    }}
+
+    /* 3x2 Card Sleeve Pockets Per Page (pixel-identical physical 2:3 mini cards!) */
+    .pocket-grid {{
+      position: relative; z-index: 2; min-width: 0;
+      display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 13px 12px;
+      flex: 1;
+    }}
+    .pocket {{
+      position: relative; min-width: 0;
+      height: 244px;
+      border-radius: 12px;
+      padding: 5px;
+      overflow: hidden;
+      background: {prof['pocket_bg']};
+      border: 1px solid {sleeve_border};
+      box-shadow:
+        inset 0 2px 7px rgba(0,0,0,{'0.14' if is_light_page else '0.52'}),
+        0 1px 0 rgba(255,255,255,{'0.45' if is_light_page else '0.07'});
+    }}
+    .sleeve-lip {{
+      position: absolute; top: 0; left: 10px; right: 10px; height: 2px; z-index: 5;
+      background: linear-gradient(90deg, transparent, rgba(255,255,255,{'0.55' if is_light_page else '0.26'}), transparent);
+      border-radius: 999px; pointer-events: none;
+    }}
+
+    /* Blank unused binder pocket (keeps book pages balanced when < 12 cards) */
+    .pocket-blank {{
+      background: {prof['pocket_blank']};
+      border-style: dashed; opacity: 0.62;
+    }}
+    .blank-well {{
+      width: 100%; height: 100%; border-radius: 8px;
+      display: flex; align-items: center; justify-content: center;
+      border: 1px dashed {sleeve_border};
+    }}
+    .blank-mark {{
+      font-size: 24px; color: {prof['page_muted']}; opacity: 0.25;
+    }}
+
+    /* Unowned numbered collector slot (recessed debossed card-back well) */
+    .locked-well {{
+      width: 100%; height: 100%; border-radius: 8px; padding: 9px 10px;
+      border: 1px dashed {prof['line']};
+      background: {'rgba(255,252,245,0.34)' if is_light_page else 'rgba(12,18,34,0.45)'};
+      display: flex; flex-direction: column; justify-content: space-between; align-items: center;
+    }}
+    .lk-top {{
+      width: 100%; display: flex; justify-content: space-between; align-items: center;
+      font-size: 11px; font-weight: 800;
+    }}
+    .lk-seq {{ color: {prof['page_muted']}; font-family: monospace; }}
+    .lk-rar {{
+      font-size: 10px; padding: 1px 6px; border-radius: 999px;
+      color: var(--m-rar); border: 1px solid var(--m-rar); opacity: 0.78;
+    }}
+    .lk-seal {{
+      width: 68px; height: 92px; border-radius: 10px;
+      border: 1.5px dashed {prof['line']};
+      display: flex; align-items: center; justify-content: center;
+      background: {prof['accent_soft']}; opacity: 0.65;
+    }}
+    .lk-emb {{ font-size: 28px; color: {prof['accent']}; opacity: 0.72; }}
+    .lk-bot {{ text-align: center; width: 100%; }}
+    .lk-lbl {{ font-size: 12px; font-weight: 800; color: {prof['page_muted']}; letter-spacing: 1px; }}
+    .lk-hint {{ font-size: 10.5px; color: {prof['accent']}; margin-top: 2px; opacity: 0.85; }}
+
+    /* Owned Miniature Physical Card inside Glossy Sleeve */
+    .mini-card {{
+      position: relative; width: 100%; height: 100%; min-width: 0;
+      border-radius: 9px; overflow: hidden;
+      display: flex; flex-direction: column;
+      border: 2px solid var(--m-rar);
+      background: {plate_bg};
+      box-shadow:
+        0 5px 12px rgba(0,0,0,0.36),
+        inset 0 0 0 1px rgba(255,255,255,0.22);
+    }}
+    .pocket-owned.rar-ssr .mini-card {{
+      border-color: #f2c86b;
+      box-shadow: 0 5px 14px rgba(242,200,107,0.34), 0 0 0 1px rgba(255,235,168,0.45);
+    }}
+    .pocket-owned.rar-ur .mini-card {{
+      border-color: #ff9de2;
+      box-shadow: 0 5px 16px rgba(255,157,226,0.42), 0 0 0 1px rgba(126,232,250,0.55);
+    }}
+    .mc-hero {{
+      position: relative; width: 100%; height: 152px; flex-shrink: 0; overflow: hidden;
+      background: linear-gradient(155deg, rgba(16,24,48,0.92), rgba(28,40,74,0.85));
+    }}
+    .mc-art {{
+      width: 100%; height: 100%; object-fit: cover; display: block;
+    }}
+    .mc-art-vignette {{
+      position: absolute; inset: 0; pointer-events: none;
+      background: linear-gradient(180deg, rgba(0,0,0,0.36) 0%, transparent 28%, transparent 74%, rgba(0,0,0,0.42) 100%);
+    }}
+    .mc-av-stage {{
+      width: 100%; height: 100%;
+      display: flex; align-items: center; justify-content: center;
+      background:
+        radial-gradient(circle at 50% 52%, {prof['accent_soft']} 0%, transparent 66%),
+        {prof['cover_bg']};
+    }}
+    .mc-av-ring {{
+      width: 82px; height: 82px; border-radius: 50%; padding: 3px;
+      background: linear-gradient(145deg, var(--m-rar), var(--m-rar2));
+      box-shadow: 0 6px 16px rgba(0,0,0,0.48), 0 0 16px {prof['accent_soft']};
+      margin-top: 12px;
+    }}
+    .mc-av-ring img {{
+      width: 100%; height: 100%; border-radius: 50%; object-fit: cover; display: block;
+      background: #0d1424;
+    }}
+    .mc-duo-stage {{ gap: 4px; padding-top: 10px; }}
+    .mc-duo-ring {{
+      width: 56px; height: 56px; border-radius: 50%; padding: 2.5px;
+      background: linear-gradient(145deg, var(--m-rar), var(--m-rar2));
+      box-shadow: 0 4px 10px rgba(0,0,0,0.45);
+    }}
+    .mc-duo-ring img {{ width: 100%; height: 100%; border-radius: 50%; object-fit: cover; display: block; }}
+    .mc-duo-x {{ font-size: 14px; font-weight: 900; color: {prof['accent']}; }}
+    .mc-init {{
+      width: 68px; height: 68px; border-radius: 50%; margin-top: 10px;
+      display: flex; align-items: center; justify-content: center;
+      font-size: 26px; font-weight: 900; color: var(--m-rar);
+      border: 2px solid var(--m-rar); background: rgba(255,255,255,0.06);
+    }}
+    .mc-top {{
+      position: absolute; top: 5px; left: 5px; right: 5px; z-index: 3;
+      display: flex; justify-content: space-between; align-items: center;
+    }}
+    .mc-no {{
+      font-size: 10px; font-weight: 800; font-family: monospace;
+      padding: 1.5px 5.5px; border-radius: 5px;
+      background: rgba(8,12,24,0.76); color: #eef3ff;
+      border: 1px solid rgba(255,255,255,0.18);
+    }}
+    .mc-rar {{
+      font-size: 10px; font-weight: 900; letter-spacing: 0.4px;
+      padding: 1.5px 6px; border-radius: 999px;
+      background: linear-gradient(135deg, var(--m-rar), var(--m-rar2));
+      color: #15100a; box-shadow: 0 2px 6px rgba(0,0,0,0.42);
+    }}
+    .mc-plate {{
+      flex: 1; min-width: 0; padding: 6px 8px 6px;
+      background: {plate_bg}; color: {plate_fg};
+      border-top: 1px solid {prof['line']};
+      display: flex; flex-direction: column; justify-content: space-between;
+    }}
+    .mc-name {{
+      font-size: 13.5px; font-weight: 900; line-height: 1.2; min-width: 0;
+      overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+    }}
+    .mc-sub {{
+      font-size: 10.5px; color: {plate_sub}; line-height: 1.2; margin-top: 1px; min-width: 0;
+      overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+    }}
+    .mc-foot {{
+      display: flex; justify-content: space-between; align-items: center; margin-top: 4px; min-width: 0;
+    }}
+    .mc-stars {{ font-size: 11.5px; color: #f59e0b; letter-spacing: 0.8px; white-space: nowrap; }}
+    .mc-pill {{
+      font-size: 10px; font-weight: 800; padding: 1px 6px; border-radius: 999px; white-space: nowrap; flex-shrink: 0;
+    }}
+    .mc-cp {{ background: {prof['accent_soft']}; color: {plate_fg}; border: 1px solid {prof['line']}; }}
+    .mc-tag {{ background: rgba(128,128,128,0.15); color: {prof['page_muted']}; }}
+    .mc-up {{ background: #f59e0b; color: #1c1305; }}
+    .mc-aw {{ background: linear-gradient(120deg, #ff7eb6, #ffd166); color: #1a0f18; }}
+
+    /* Realistic translucent plastic sleeve diagonal sheen */
+    .sleeve-sheen {{
+      position: absolute; inset: 0; pointer-events: none; z-index: 4;
+      background: linear-gradient(128deg, rgba(255,255,255,0.16) 0%, rgba(255,255,255,0.03) 34%, transparent 36%, transparent 86%, rgba(255,255,255,0.08) 100%);
+    }}
+    .sleeve-sheen-empty {{
+      opacity: 0.55;
+      border-radius: 11px;
+    }}
+
+    /* Page Footers (Book Folios) */
+    .page-ft {{
+      position: relative; z-index: 2; min-width: 0;
+      margin-top: 12px; padding-top: 8px;
+      border-top: 1px solid {prof['line']};
+      display: flex; justify-content: space-between; align-items: center; gap: 10px;
+      font-size: 11.5px; color: {prof['page_muted']};
+    }}
+    .folio {{
+      font-family: monospace; font-weight: 800; font-size: 12px; flex-shrink: 0;
+      color: {prof['accent']}; letter-spacing: 1px; white-space: nowrap;
+    }}
+    .ft-hint {{
+      min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+    }}
+
+    /* Bottom Gilded Bonds Slip Bookmark */
+    .bonds-ribbon {{
+      position: relative; z-index: 6;
+      margin-top: 10px; padding: 8px 16px; border-radius: 10px;
+      background: {'rgba(246,238,220,0.94)' if is_light_page else 'rgba(9,15,30,0.86)'};
+      border: 1px solid {prof['line']};
+      display: flex; align-items: center; gap: 12px;
+      color: {prof['page_fg']};
+    }}
+    .bonds-lbl {{
+      font-size: 12.5px; font-weight: 900; color: {prof['accent']}; white-space: nowrap;
+    }}
+    .bonds-list {{
+      display: flex; align-items: center; flex-wrap: nowrap; gap: 7px; overflow: hidden; flex: 1;
+    }}
     .bond-chip {{
-      padding: 6px 12px; border-radius: 10px; font-size: 13.5px;
-      background: {theme['tile_bg']}; border: 1px solid {theme['border']};
+      font-size: 11.5px; padding: 2px 9px; border-radius: 999px; white-space: nowrap;
+      background: {prof['accent_soft']}; border: 1px solid {prof['line']};
     }}
-    .bond-empty {{ font-size: 13.5px; color: {theme['muted']}; }}
-    .col-foot {{
-      margin-top: 14px; padding-top: 10px; border-top: 1px dashed {theme['border']};
-      text-align: center; font-size: 13.5px; color: {theme['muted']};
+    .bond-empty {{ font-size: 12px; color: {prof['page_muted']}; }}
+    .bond-more {{
+      font-size: 11px; font-weight: 700; color: {prof['page_muted']}; white-space: nowrap; margin-left: auto;
     }}
     """
+
     return f"""<!doctype html><html><head><meta charset="utf-8"><style>{css}</style></head>
     <body><div id="card-root">
-      <div class="hdr">
-        <div>
-          <div class="hdr-title">{_esc(owner_name[:12])} · {deck_title} {status_pill} {page_pill}</div>
-          <div class="hdr-sub">{subtitle}</div>
+      <div class="binder-cover">
+        <div class="binder-stitch"></div>
+        <div class="b-corner bc-tl"></div>
+        <div class="b-corner bc-tr"></div>
+        <div class="b-corner bc-bl"></div>
+        <div class="b-corner bc-br"></div>
+        <div class="bookmark-headband"></div>
+        <div class="bookmark-ribbon"></div>
+        <div class="edge-tabs">{tabs_html}</div>
+
+        <div class="paper-stack">
+          <div class="spread">
+            <div class="book-page page-left">
+              <div class="page-hd">
+                <div class="hd-top-row">
+                  <span class="ex-libris">EX LIBRIS · 藏书图鉴册</span>
+                  <span class="hd-owner">{_esc(owner_name[:12])} 的珍藏</span>
+                </div>
+                <div class="hd-title-row">
+                  <span class="hd-deck">{deck_title}</span>
+                  {status_pill}
+                </div>
+                <div class="hd-sub">{subtitle}</div>
+              </div>
+              <div class="pocket-grid">{left_grid_html}</div>
+              <div class="page-ft">
+                <span class="folio">{folio_l}</span>
+                <span class="ft-hint">{_esc(foot_text)}</span>
+              </div>
+            </div>
+
+            <div class="spine-gutter">
+              <div class="ring-group rg-1"><span class="ring-hole"></span><span class="ring-bar"></span><span class="ring-hole"></span></div>
+              <div class="ring-group rg-2"><span class="ring-hole"></span><span class="ring-bar"></span><span class="ring-hole"></span></div>
+              <div class="ring-group rg-3"><span class="ring-hole"></span><span class="ring-bar"></span><span class="ring-hole"></span></div>
+              <div class="ring-group rg-4"><span class="ring-hole"></span><span class="ring-bar"></span><span class="ring-hole"></span></div>
+            </div>
+
+            <div class="book-page page-right">
+              <div class="page-hd">
+                <div class="prog-head">
+                  <span class="prog-stat">已收录 {got}/{total}<small>({pct}%)</small></span>
+                  <span class="spread-tag">{spread_label} · {folio_l}–{folio_r}</span>
+                </div>
+                <div class="gauge-track"><div class="gauge-fill"></div></div>
+                <div class="hd-meta-row">
+                  {badge_html}
+                  <span class="style-chip">装帧 · {_esc(style_label)}</span>
+                </div>
+              </div>
+              <div class="pocket-grid">{right_grid_html}</div>
+              <div class="page-ft">
+                <span class="ft-hint">/卡组 查看全部卡组与切换 · ✦ {_esc(persona_name)}典藏</span>
+                <span class="folio">{folio_r}</span>
+              </div>
+            </div>
+          </div>
         </div>
-        <div class="hdr-sub">/卡组 看开放卡池概率</div>
+        {bonds_html}
       </div>
-      <div class="prog-row">
-        <div class="prog-txt">已收集 {got}/{total} ({pct}%)</div>
-        <div class="prog-track"><div class="prog-fill"></div></div>
-      </div>
-      {badge_html}
-      <div class="grid">{"".join(tiles)}</div>
-      {bonds_html}
-      <div class="col-foot">{_esc(foot_text)}</div>
     </div></body></html>"""
 
 
@@ -2664,7 +3372,7 @@ def build_help_html(
                     </div>
                     <div class="cmd-row">
                       <span class="cmd-k">/图鉴 <span class="cmd-arg">[卡组 | 缺 | 可升星 | 人名] [页码]</span></span>
-                      <span class="cmd-v">每页 16 张分页；支持看缺卡、可升星或查某人全卡</span>
+                      <span class="cmd-v">双页精装图鉴册（每册页 12 槽）；支持看缺卡、可升星或查某人全卡</span>
                     </div>
                     <div class="cmd-row">
                       <span class="cmd-k">/卡 <span class="cmd-arg">&lt;编号 | 卡组 序号 | 名字&gt;</span></span>

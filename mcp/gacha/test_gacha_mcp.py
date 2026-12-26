@@ -2348,6 +2348,97 @@ aliases:
             self.assertIn("【抽卡成功】", draw_res)
             self.assertIn("来自卡组：《", draw_res)
 
+    def test_open_book_collection_binder_html_and_pagination(self) -> None:
+        from io import BytesIO
+        from PIL import Image
+
+        buf = BytesIO()
+        Image.new("RGB", (64, 64), (180, 140, 90)).save(buf, format="JPEG", quality=85)
+        fake_jpg = buf.getvalue()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            svc = server.GachaService(
+                data_dir=root / "gacha",
+                home_dir=root / "home",
+                state_db=root / "state.db",
+                persona_name="月白",
+            )
+            now_iso = datetime.now(timezone.utc).isoformat()
+            core, bots, liaozhai = svc.store.ensure_permanent_decks("1057020972", now_iso)
+
+            # Create 14 cards in core to verify 12-pocket spread pagination (2 pages: 12 + 2)
+            cards = []
+            for idx in range(1, 15):
+                c = svc.store.add_card(
+                    group_id="1057020972",
+                    subject_id=f"qq_10000{idx}",
+                    subject_name=f"群友{idx}号",
+                    subject_uid=f"10000{idx}",
+                    rarity="SSR" if idx == 1 else "R",
+                    title=f"头衔{idx}",
+                    skill_name=f"技能{idx}",
+                    skill_text="测试描述",
+                    note="月白寄语",
+                    stats={},
+                    deck_id=core.deck_id,
+                    now=now_iso,
+                )
+                cards.append(c)
+
+            from mcp.gacha.store import Owned
+
+            owned_items = [
+                Owned(card=cards[0], copies=2, stars=3),
+                Owned(card=cards[1], copies=1, stars=1),
+            ]
+            # 1) Canonical liaozhai_relic keeps warm antique parchment pages (is_light_page)
+            lz_html = renderer_themes.build_collection_html(
+                owner_name="临雀",
+                owned=owned_items[:1],
+                pool=cards[:2],
+                persona_name="月白",
+                deck=liaozhai,
+                card_thumbs={cards[0].card_id: {"art": fake_jpg}},
+                binder_tabs=[("常驻", False), ("BOT", False), ("志异", True), ("S0", False)],
+            )
+            self.assertIn("binder-cover", lz_html)
+            self.assertIn("spine-gutter", lz_html)
+            self.assertIn("rg-4", lz_html)
+            self.assertIn("bookmark-headband", lz_html)
+            self.assertIn("bookmark-ribbon", lz_html)
+            self.assertIn("edge-tab-ascii", lz_html)
+            self.assertIn("#f5eee0", lz_html)  # warm antique parchment on liaozhai_relic
+            self.assertIn('class="mc-art"', lz_html)
+            self.assertIn("pocket-locked", lz_html)
+            self.assertIn("pocket-blank", lz_html)
+            self.assertIn("repeat(3, minmax(0, 1fr))", lz_html)
+
+            # 2) Owned avatar fallback renders medallion
+            av_html = renderer_themes.build_collection_html(
+                owner_name="临雀",
+                owned=owned_items[1:2],
+                pool=cards[1:2],
+                persona_name="月白",
+                deck=core,
+                card_thumbs={cards[1].card_id: {"avatar": fake_jpg}},
+            )
+            self.assertIn("mc-av-ring", av_html)
+
+            # 3) End-to-end /图鉴 pagination with 14 cards -> 12 per spread -> 2 pages
+            svc.store.grant(group_id="1057020972", owner_id="qq_2388389247", card_id=cards[0].card_id, now=now_iso)
+            res = asyncio.run(
+                svc.handle_action(
+                    {"action": "collection", "deck": "core", "page": 1},
+                    channel="qq:group:1057020972",
+                    actor_id="2388389247",
+                    actor_name="临雀",
+                    is_master=True,
+                )
+            )["content"][0]["text"]
+            self.assertIn("第 1/2 页", res)
+            self.assertIn("~/gacha_renders/collection_", res)
+
 
 if __name__ == "__main__":
     unittest.main()

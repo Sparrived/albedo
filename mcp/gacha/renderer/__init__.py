@@ -154,21 +154,10 @@ async def render_collection_v2(
     upgradable_ids: set[str] | None = None,
     awakenable_ids: set[str] | None = None,
     footer_hint: str = "",
+    card_thumbs: dict[str, dict[str, bytes]] | None = None,
+    binder_tabs: list[tuple[str, bool]] | None = None,
     cache_dir: Path | None = None,
 ) -> bytes:
-    if deck is not None and deck.style == "legacy_classic" and not title_override:
-        legacy_owner = f"{owner_name} · S0 ({page}/{total_pages})" if total_pages > 1 else owner_name
-        return await asyncio.to_thread(
-            render_collection,
-            owner_name=legacy_owner,
-            owned=owned,
-            pool=pool,
-            persona_name=persona_name,
-            badges=badges,
-            unlocked_bonds=unlocked_bonds if page == 1 else None,
-            total_bonds=total_bonds if page == 1 else 0,
-        )
-
     html_doc = build_collection_html(
         owner_name=owner_name,
         owned=owned,
@@ -188,15 +177,45 @@ async def render_collection_v2(
         upgradable_ids=upgradable_ids,
         awakenable_ids=awakenable_ids,
         footer_hint=footer_hint,
+        card_thumbs=card_thumbs,
+        binder_tabs=binder_tabs,
     )
+    have_sig = [
+        (it.card.card_id, it.copies, it.stars, it.card.art)
+        for it in owned
+        if any(c.card_id == it.card.card_id for c in pool)
+    ]
+    col_hash = hashlib.sha1(
+        json.dumps(
+            {
+                "deck": deck.deck_id if deck else "all",
+                "style": deck.style if deck else "",
+                "cfg": deck.style_config if deck else {},
+                "page": page,
+                "pages": total_pages,
+                "got": total_got,
+                "tot": total_in_deck,
+                "title": title_override,
+                "sub": subtitle_override,
+                "pool": [c.card_id for c in pool],
+                "have": have_sig,
+                "thumbs": sorted((k, sorted(v.keys())) for k, v in (card_thumbs or {}).items()),
+                "up": sorted(upgradable_ids or ()),
+                "aw": sorted(awakenable_ids or ()),
+                "tabs": binder_tabs or [],
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+        ).encode("utf-8")
+    ).hexdigest()[:14]
     png = await get_renderer().render_html(
         html_doc,
-        width=960,
-        min_height=480,
+        width=1280,
+        min_height=740,
         scale=2,
         omit_background=True,
         cache_dir=cache_dir,
-        cache_tag=f"col:{deck.deck_id if deck else 'all'}:{page}:{total_pages}:{len(owned)}:{len(pool)}:{title_override}",
+        cache_tag=f"col_binder_v2:{col_hash}",
     )
     if png:
         return png

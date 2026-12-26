@@ -460,6 +460,23 @@ class GachaService:
                 return p.read_bytes()
         return None
 
+    @staticmethod
+    def _make_thumb_jpeg(raw_bytes: bytes, *, max_side: int = 300) -> bytes:
+        """Downscale art/avatar bytes into a fast, crisp JPEG thumbnail for the open-book binder."""
+        try:
+            from io import BytesIO
+            from PIL import Image
+
+            with Image.open(BytesIO(raw_bytes)) as im:
+                im = im.convert("RGB")
+                if max(im.size) > max_side:
+                    im.thumbnail((max_side, max_side))
+                out = BytesIO()
+                im.save(out, format="JPEG", quality=85)
+                return out.getvalue()
+        except Exception:
+            return raw_bytes
+
     def _save_render(self, png_bytes: bytes, prefix: str = "card") -> str:
         out_dir = self.home_dir / "gacha_renders"
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -1779,7 +1796,7 @@ class GachaService:
         filt: str = "all",
     ) -> dict[str, Any]:
         enforce_organic_deck_lifecycle(self, group_id, now=_now())
-        page_size = 16
+        page_size = 12
         filt_norm = str(filt or "all").strip().lower()
         if filt_norm in ("缺", "未拥有", "差", "missing"):
             filt_norm = "missing"
@@ -1921,9 +1938,47 @@ class GachaService:
         filt_cmd_part = {"missing": " 缺", "owned": " 已有", "upgradable": " 可升星"}.get(filt_norm, "")
         if total_pages > 1:
             next_p = page + 1 if page < total_pages else 1
-            footer_hint = f"第 {page}/{total_pages} 页 · 发 /图鉴 {next_cmd_target}{filt_cmd_part} {next_p} 翻页 · /卡 <编号> 看实体卡面"
+            footer_hint = f"发 /图鉴 {next_cmd_target}{filt_cmd_part} {next_p} 翻下册页 · /卡 <编号> 看实体卡面"
         else:
-            footer_hint = "发 /卡 <编号> 查看实体卡面 · /图鉴 缺 只看未收集 · /图鉴 可升星 看可养成卡"
+            footer_hint = "发 /卡 <编号> 看实体卡面 · /图鉴 缺 看空槽 · /图鉴 可升星 看可养成"
+
+        # Prepare lightweight thumbnails for owned cards on this spread (art -> avatar medallion)
+        card_thumbs: dict[str, dict[str, bytes]] = {}
+        for card in page_pool:
+            if card.card_id not in have_all:
+                continue
+            t_entry: dict[str, bytes] = {}
+            art_b = self._resolve_art_bytes(card)
+            if art_b:
+                t_entry["art"] = self._make_thumb_jpeg(art_b, max_side=320)
+            else:
+                if card.effective_type == KIND_DUO and len(card.related_ids) >= 2:
+                    av_a = await self._fetch_avatar_by_uid(card.related_ids[0])
+                    av_b = await self._fetch_avatar_by_uid(card.related_ids[1])
+                    if av_a:
+                        t_entry["avatar"] = self._make_thumb_jpeg(av_a, max_side=160)
+                    if av_b:
+                        t_entry["avatar_b"] = self._make_thumb_jpeg(av_b, max_side=160)
+                else:
+                    av = await self._fetch_avatar(card)
+                    if av:
+                        t_entry["avatar"] = self._make_thumb_jpeg(av, max_side=180)
+            if t_entry:
+                card_thumbs[card.card_id] = t_entry
+
+        # Build right-edge die-cut index tabs from group's decks
+        group_decks = self.store.decks(group_id, include_warming=False)
+        tab_short = {"core": "常驻", "bots": "BOT", "liaozhai": "志异", "s0": "S0"}
+        cur_deck_id = target_deck.deck_id if (target_deck and not person_query) else ""
+        binder_tabs: list[tuple[str, bool]] = []
+        for d_item in group_decks:
+            lbl = tab_short.get((d_item.slug or "").lower(), d_item.name[:3])
+            binder_tabs.append((lbl, d_item.deck_id == cur_deck_id))
+        if len(binder_tabs) > 5:
+            # Always keep the active deck tab visible
+            act_tabs = [t for t in binder_tabs if t[1]]
+            other_tabs = [t for t in binder_tabs if not t[1]]
+            binder_tabs = (act_tabs + other_tabs)[:5]
 
         png = await render_collection_v2(
             owner_name=speaker,
@@ -1944,6 +1999,8 @@ class GachaService:
             upgradable_ids=upgradable_ids,
             awakenable_ids=awakenable_ids,
             footer_hint=footer_hint,
+            card_thumbs=card_thumbs,
+            binder_tabs=binder_tabs,
             cache_dir=self.data_dir / "render_cache",
         )
         rel = self._save_render(png, prefix="collection")
@@ -3039,7 +3096,7 @@ TOOLS: list[dict[str, Any]] = [
                 "scope": {"type": "string", "enum": ["open", "all"], "description": "deck_list：'open'看当前开放卡池方格概率图(默认)，'all'看全部含已封箱与S0典藏"},
                 "draw_weight": {"type": "number", "description": "deck_create / deck_rates：该卡组在统一开放大池中的基础抽中权重（正数，默认 core=30/bots=20/liaozhai=15/organic=25/curated=30）"},
                 "rarity_rates": {"type": "object", "description": "deck_create / deck_rates：该卡组自定义稀有度出率（如 {\"R\": 50, \"SR\": 35, \"SSR\": 12, \"UR\": 3}，缺档自动按比例归一；传 null 或 {} 恢复默认 60/30/8/2）"},
-                "page": {"type": "integer", "description": "collection / deck_list 分页页码（默认 1，图鉴每页 16 张）"},
+                "page": {"type": "integer", "description": "collection / deck_list 分页页码（默认 1，图鉴双页卡册每册页 12 张）"},
                 "filter": {"type": "string", "enum": ["all", "missing", "owned", "upgradable"], "description": "collection 筛选：all(全部)/missing(缺卡)/owned(已拥有)/upgradable(可升星或可觉醒)"},
                 "query": {"type": "string", "description": "card_search 关键词（人名、称号、标签、或稀有度如 SSR）"},
                 "only_owned": {"type": "boolean", "description": "card_search 是否仅查自己已拥有的卡"},
