@@ -46,7 +46,10 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from mcp.gacha.store import BUILTIN_PERMANENT_STYLES  # noqa: E402
+try:
+    from gacha_pkg.store import BUILTIN_PERMANENT_STYLES, GachaStore  # noqa: E402
+except ImportError:
+    from mcp.gacha.store import BUILTIN_PERMANENT_STYLES, GachaStore  # noqa: E402
 
 _SCHEMA_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
@@ -1119,8 +1122,6 @@ def main(argv: list[str] | None = None) -> int:
                     print("VERIFICATION PASSED: 100% parity confirmed.")
 
                 if args.migrate_v2 and not args.verify_only:
-                    from mcp.gacha.store import GachaStore
-
                     pg_store = GachaStore(dsn=dsn, pg_schema=schema, init_schema=False)
                     try:
                         now_iso = datetime.now(timezone.utc).isoformat()
