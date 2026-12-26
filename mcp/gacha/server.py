@@ -44,6 +44,7 @@ from .curator import (
     check_warming_decks,
     create_and_warm_deck,
     enforce_organic_deck_lifecycle,
+    generate_checked_image,
     organic_deck_beat,
     paint_deck_art,
     resolve_card_art_refs,
@@ -174,6 +175,7 @@ AMKR_BASE_URL = os.environ.get("ALBEDO_AMKR_BASE_URL", "").strip()
 AMKR_API_KEY = os.environ.get("ALBEDO_AMKR_API_KEY", "").strip()
 AMKR_CHAT_TASK = os.environ.get("GACHA_CHAT_TASK", "response_generate").strip()
 AMKR_IMAGE_TASK = os.environ.get("GACHA_IMAGE_TASK", "image_generate").strip()
+AMKR_VISION_TASK = os.environ.get("GACHA_VISION_TASK", "image_caption").strip()
 
 WEBHOOK_URL = os.environ.get("GACHA_WEBHOOK_URL", "http://127.0.0.1:8930/event").strip()
 WEBHOOK_SECRET = os.environ.get("ALBEDO_WEBHOOK_SECRET", "").strip()
@@ -292,6 +294,7 @@ class GachaService:
             api_key=AMKR_API_KEY,
             chat_task=AMKR_CHAT_TASK,
             image_task=AMKR_IMAGE_TASK,
+            vision_task=AMKR_VISION_TASK,
             soul_path=soul_path,
             portraits_dir=portraits_dir,
         )
@@ -724,6 +727,8 @@ class GachaService:
             return self._act_style_save(group_id, args, can_manage=(is_master or is_sensor_self))
         if action == "card_update":
             return await self._act_card_update(group_id, args, can_manage=(is_master or is_sensor_self))
+        if action == "art_redraw":
+            return await self._act_art_redraw(group_id, args, can_manage=(is_master or is_sensor_self))
         if action == "help":
             return await self._act_help(group_id)
         if action == "deck_list" and not has_valid_qq:
@@ -1239,6 +1244,80 @@ class GachaService:
             f"【单卡样式微调已入库】{refreshed.label}「{refreshed.title}」\n"
             f"当前覆盖参数：{json.dumps(refreshed.style_override, ensure_ascii=False)}\n"
             f"预览图路径：{rel}"
+        )
+
+    async def _act_art_redraw(
+        self,
+        group_id: str,
+        args: dict[str, Any],
+        *,
+        can_manage: bool,
+    ) -> dict[str, Any]:
+        if not can_manage:
+            return _ok("重绘卡片插画目前仅限临雀或月白操作哦。")
+        q = str(args.get("card") or "").strip()
+        deck_q = str(args.get("deck") or "").strip()
+        if not q:
+            return _ok("请指定要重绘插画的卡片编号、组内序号或名字（card）。")
+        pool: list[Card]
+        if deck_q:
+            d = self.store.find_deck(group_id, deck_q, include_warming=True)
+            if d is None:
+                return _ok(f"未找到卡组「{deck_q}」。")
+            pool = self.store.cards(group_id, deck_id=d.deck_id)
+        else:
+            pool = self.store.cards(group_id)
+
+        stripped = q.lstrip("#＃号").rstrip("号").strip()
+        target: Card | None = None
+        if stripped.isdigit():
+            num = int(stripped)
+            if deck_q:
+                target = next((c for c in pool if c.deck_seq == num or c.no == num), None)
+            else:
+                target = next((c for c in pool if c.no == num), None)
+        if target is None:
+            target = next((c for c in pool if c.card_id == q or card_matches(c, q)), None)
+        if target is None:
+            return _ok(f"未找到匹配「{q}」的卡片。")
+
+        scene_override = str(args.get("scene") or "").strip()
+        fix_hint = str(args.get("fix_hint") or args.get("note") or "").strip()
+        if scene_override:
+            self.store.set_art_prompt(target.card_id, scene_override)
+
+        old_art = target.art
+        ok = False
+        async with self._art_lock:
+            ok = await paint_deck_art(
+                self,
+                {"group_id": group_id, "card_id": target.card_id, "kind": KIND_DECK_ART},
+                force_redraw=True,
+                scene_override=scene_override,
+                fix_hint=fix_hint,
+            )
+        if not ok:
+            return _ok(f"重绘 {target.label}「{target.title}」插画未通过质检或生图失败，已保留原图，请稍后重试或补充 fix_hint。")
+
+        # Clean up replaced art file only after new art succeeded
+        if old_art:
+            old_p = self.data_dir / "art" / Path(old_art).name
+            with contextlib.suppress(OSError):
+                if old_p.is_file():
+                    old_p.unlink()
+
+        refreshed = self.store.card(group_id, target.card_id) or target
+        qc_info = (refreshed.art_meta or {}).get("qc") or {}
+        rel = await self._render_card_to_home(refreshed, None, prefix="redraw")
+        qc_line = (
+            f" | 质检评分={qc_info.get('score')}/10（第 {qc_info.get('attempts', 1)} 稿通过）"
+            if qc_info.get("score")
+            else ""
+        )
+        return _ok(
+            f"【插画重绘完成】{refreshed.label} {refreshed.rarity}「{refreshed.title}」{qc_line}\n"
+            f"图片路径：{rel}\n"
+            f"请调用 send_message(images=[\"{rel}\"]) 把重绘后的新版卡面展示给群友！"
         )
 
     async def _act_deck_create(
@@ -2712,9 +2791,14 @@ class GachaService:
             avatar_names=plan["avatar_names"],
             is_relic=plan["is_relic"],
         )
-        art_bytes = await self.amkr.generate_image(
-            prompt_final,
+        art_bytes, qc_meta = await generate_checked_image(
+            self,
+            prompt=prompt_final,
+            scene=aw.scene,
             reference_paths=plan["refs"],
+            card_label=base.label,
+            card_title=aw.title,
+            is_relic=plan["is_relic"],
         )
         if not art_bytes:
             return False
@@ -2759,6 +2843,7 @@ class GachaService:
                 "is_relic": bool(plan["is_relic"]),
                 "scene": aw.scene[:300],
                 "prompt_final": prompt_final[:600],
+                "qc": qc_meta,
                 "painted_at": now_iso,
             },
         )
@@ -2810,9 +2895,14 @@ class GachaService:
             avatar_names=plan["avatar_names"],
             is_relic=False,
         )
-        art_bytes = await self.amkr.generate_image(
-            prompt_final,
+        art_bytes, qc_meta = await generate_checked_image(
+            self,
+            prompt=prompt_final,
+            scene=scene,
             reference_paths=plan["refs"],
+            card_label=card.label,
+            card_title=card.title,
+            is_relic=False,
         )
         if not art_bytes:
             return False
@@ -2833,6 +2923,7 @@ class GachaService:
                 "is_relic": False,
                 "scene": scene[:300],
                 "prompt_final": prompt_final[:600],
+                "qc": qc_meta,
                 "painted_at": _now().isoformat(),
             },
         )
@@ -2914,6 +3005,7 @@ TOOLS: list[dict[str, Any]] = [
                         "style_list",
                         "style_save",
                         "card_update",
+                        "art_redraw",
                         "view",
                         "mine",
                         "fans",
@@ -2937,7 +3029,7 @@ TOOLS: list[dict[str, Any]] = [
                         "操作类型：draw(从全部开放卡池统一抽一张，不需要传 deck)/charges(查剩余抽卡次数与恢复倒计时)/collection(分页看卡组图鉴或某人跨卡组全卡集)/"
                         "card_search(按人名/稀有度/标签/卡组检索卡片列表)/deck_list(默认 scope='open' 生成开放卡池方格套方格概率图；scope='all' 看全部含封箱与S0)/"
                         "deck_rates(调整卡组基础权重 draw_weight 与组内稀有度概率 rarity_rates)/deck_inspect_topics(查近期群聊热梗素材)/deck_create(策展并创建主题卡组，样式入库)/"
-                        "style_list(查数据库 card_styles 卡面样式)/style_save(新增或热更新卡面样式/CSS/HTML模板并可绑定卡组)/card_update(热更新单卡裁切与局部样式覆盖)/"
+                        "style_list(查数据库 card_styles 卡面样式)/style_save(新增或热更新卡面样式/CSS/HTML模板并可绑定卡组)/card_update(热更新单卡裁切与局部样式覆盖)/art_redraw(带视觉质检重绘某张卡的插画)/"
                         "deck_seal(封箱)/deck_open(开池)/mint_special(收录共创画作特典卡，或传 deck='liaozhai' 收录聊斋志异 SR+ 小事件卡)/view(看某张实体卡面，支持卡组+组内序号)/"
                         "mine(看画自己的卡)/fans(看收藏家)/gift(送卡)/trade(提议换卡)/accept(同意交换)/reject(拒绝交换)/"
                         "star(升星)/awaken(满星觉醒SSR)/remint(重铸新版卡)/bonds(群友羁绊)/help(玩法卡)/opt_out/opt_in/likeness_on/likeness_off"
@@ -2952,7 +3044,9 @@ TOOLS: list[dict[str, Any]] = [
                 "query": {"type": "string", "description": "card_search 关键词（人名、称号、标签、或稀有度如 SSR）"},
                 "only_owned": {"type": "boolean", "description": "card_search 是否仅查自己已拥有的卡"},
                 "ttl_days": {"type": "integer", "description": "deck_create 可选：限时开放天数（自动卡组默认 15 天，手动主题卡组默认永久开放直到封箱）"},
-                "card": {"type": "string", "description": "卡编号（如 '3'）、组内序号或群友名/称号（view/gift/star/awaken/trade/card_update 时必填）"},
+                "card": {"type": "string", "description": "卡编号（如 '3'）、组内序号或群友名/称号（view/gift/star/awaken/trade/card_update/art_redraw 时必填）"},
+                "scene": {"type": "string", "description": "art_redraw 可选：覆盖重绘使用的画面描述"},
+                "fix_hint": {"type": "string", "description": "art_redraw 可选：针对上一稿瑕疵的专项修正指令（如 '只画一只单头猫，手自然连在身上'）"},
                 "target": {"type": "string", "description": "对方群友昵称或 QQ 号（gift/trade 时必填）"},
                 "want_card": {"type": "string", "description": "想要换取的对方的卡编号或名字（trade 时必填）"},
                 "note": {"type": "string", "description": "可选：升星(star)悄悄话，或 mint_special 时的卡角批注"},

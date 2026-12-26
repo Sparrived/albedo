@@ -66,6 +66,10 @@ CORE_MIN_INTERACTIONS = max(1, int(os.environ.get("GACHA_CORE_MIN_INTERACTIONS",
 LIAOZHAI_COOLDOWN_DAYS = max(1, int(os.environ.get("GACHA_LIAOZHAI_COOLDOWN_DAYS", "3")))
 BOT_FAMILIAR_MIN_MESSAGES = max(5, int(os.environ.get("GACHA_BOT_MIN_MESSAGES", "25")))
 BOT_FAMILIAR_MIN_LINES = max(3, int(os.environ.get("GACHA_BOT_MIN_LINES", "10")))
+ART_QC_ENABLED = os.environ.get("GACHA_ART_QC_ENABLED", "1").strip().lower() not in ("0", "false", "no")
+ART_QC_MAX_ATTEMPTS = max(1, min(4, int(os.environ.get("GACHA_ART_QC_MAX_ATTEMPTS", "3"))))
+ART_QC_MIN_PASS_SCORE = max(1, min(10, int(os.environ.get("GACHA_ART_QC_MIN_PASS_SCORE", "6"))))
+ART_QC_MIN_FALLBACK_SCORE = max(1, min(10, int(os.environ.get("GACHA_ART_QC_MIN_FALLBACK_SCORE", "5"))))
 _SLUG_RE = re.compile(r"[^a-z0-9-]+")
 _DEV_PAREN_RE = re.compile(r"[（(][^()（）]*开发[^()（）]*[）)]")
 
@@ -1267,18 +1271,170 @@ async def resolve_card_art_refs(
     }
 
 
-async def paint_deck_art(service: Any, job: dict[str, Any]) -> bool:
-    """Paint one themed-deck / bots / liaozhai illustration (`kind='deck_art'`) using unified deck style & subject refs."""
+async def generate_checked_image(
+    service: Any,
+    *,
+    prompt: str,
+    scene: str,
+    reference_paths: list[Path] | None = None,
+    card_label: str = "",
+    card_title: str = "",
+    is_relic: bool = False,
+    extra_fix_hint: str = "",
+    max_attempts: int | None = None,
+) -> tuple[bytes | None, dict[str, Any]]:
+    """Generate a card illustration with automatic vision QC and feedback-guided redraw on glaring defects.
+
+    - Fail-open if vision QC is disabled, unconfigured, or transiently unavailable.
+    - Rejects severe anatomical/artifact defects (e.g. multi-headed animals, disembodied limbs, gibberish text)
+      and retries with targeted corrective instructions up to `ART_QC_MAX_ATTEMPTS` times.
+    - Returns `(None, qc_meta)` if every attempt produces a catastrophic defect (`score < ART_QC_MIN_FALLBACK_SCORE`),
+      allowing `art_beat` to retry cleanly rather than permanently locking in a broken illustration.
+    """
+    qc_enabled = bool(getattr(service, "art_qc_enabled", ART_QC_ENABLED))
+    attempts_cap = max(1, int(max_attempts or getattr(service, "art_qc_max_attempts", ART_QC_MAX_ATTEMPTS)))
+    review_fn = getattr(service.amkr, "review_image", None)
+    can_qc = qc_enabled and callable(review_fn)
+
+    cur_prompt = prompt
+    if extra_fix_hint.strip():
+        cur_prompt = (
+            f"{prompt}\n【重绘专项修正】{extra_fix_hint.strip()}。"
+            "确保所有人物与动物解剖结构正常完整，绝不出现多头畸变、多余或悬空断肢、乱码文字。"
+        )
+
+    best_bytes: bytes | None = None
+    best_score = -1
+    best_qc: dict[str, Any] = {}
+    history: list[dict[str, Any]] = []
+
+    for attempt in range(1, attempts_cap + 1):
+        img_bytes = await service.amkr.generate_image(cur_prompt, reference_paths=reference_paths)
+        if not img_bytes:
+            history.append({"attempt": attempt, "error": "generate_failed"})
+            continue
+
+        if not can_qc:
+            return img_bytes, {"enabled": False, "attempts": attempt, "passed": True}
+
+        qc = await review_fn(
+            img_bytes,
+            expected_scene=scene,
+            card_title=card_title,
+            is_relic=is_relic,
+        )
+        if not isinstance(qc, dict):
+            return img_bytes, {
+                "enabled": True,
+                "skipped": True,
+                "attempts": attempt,
+                "passed": True,
+                "history": history,
+            }
+
+        score = int(qc.get("score") or 0)
+        issues = list(qc.get("issues") or [])
+        fix_hint = str(qc.get("fix_hint") or "").strip()
+        passed = bool(qc.get("ok")) and score >= ART_QC_MIN_PASS_SCORE
+        history.append({"attempt": attempt, "ok": bool(qc.get("ok")), "score": score, "issues": issues})
+
+        if score > best_score:
+            best_score = score
+            best_bytes = img_bytes
+            best_qc = qc
+
+        if passed:
+            if attempt > 1:
+                log.info(
+                    "art QC passed on redraw attempt %d/%d for %s (%s) score=%d",
+                    attempt,
+                    attempts_cap,
+                    card_label or "card",
+                    card_title,
+                    score,
+                )
+            return img_bytes, {
+                "enabled": True,
+                "passed": True,
+                "attempts": attempt,
+                "score": score,
+                "issues": issues,
+                "history": history,
+            }
+
+        log.warning(
+            "art QC rejected attempt %d/%d for %s (%s) score=%d issues=%s",
+            attempt,
+            attempts_cap,
+            card_label or "card",
+            card_title,
+            score,
+            issues,
+        )
+        if attempt < attempts_cap:
+            issue_txt = "；".join(issues[:3]) if issues else "画面存在明显结构或构图畸变"
+            fix_txt = fix_hint or "请重新干净构图，确保所有人物与动物仅有一个正常头部和自然连接的四肢"
+            cur_prompt = (
+                f"{prompt}\n"
+                f"【画面质检重绘修正（必须严格避免）】上一稿存在明显缺陷：{issue_txt}。"
+                f"请重新构图绘制：{fix_txt}。"
+                "严禁出现多头/双头畸变、凭空悬空的不连身手臂或多余肢体、扭曲五官及意外文字。"
+            )
+
+    if best_bytes is not None and best_score >= ART_QC_MIN_FALLBACK_SCORE:
+        log.warning(
+            "art QC keeping best fallback candidate for %s (%s) after %d attempts (best_score=%d)",
+            card_label or "card",
+            card_title,
+            attempts_cap,
+            best_score,
+        )
+        return best_bytes, {
+            "enabled": True,
+            "passed": False,
+            "fallback_best": True,
+            "attempts": attempts_cap,
+            "score": best_score,
+            "issues": list(best_qc.get("issues") or []),
+            "history": history,
+        }
+
+    log.warning(
+        "art QC aborted %s (%s): all %d attempts had severe defects (best_score=%d)",
+        card_label or "card",
+        card_title,
+        attempts_cap,
+        best_score,
+    )
+    return None, {
+        "enabled": True,
+        "passed": False,
+        "attempts": attempts_cap,
+        "score": best_score,
+        "issues": list(best_qc.get("issues") or []),
+        "history": history,
+    }
+
+
+async def paint_deck_art(
+    service: Any,
+    job: dict[str, Any],
+    *,
+    force_redraw: bool = False,
+    scene_override: str = "",
+    fix_hint: str = "",
+) -> bool:
+    """Paint one themed-deck / bots / liaozhai illustration (`kind='deck_art'`) with unified style, subject refs & vision QC."""
     group_id = str(job["group_id"])
     card = service.store.card(group_id, str(job["card_id"]))
-    if card is None or (card.art or "").strip():
+    if card is None or ((card.art or "").strip() and not force_redraw):
         return True
 
     plan = await resolve_card_art_refs(service, group_id, card, allow_avatar_fallback=True)
     deck = plan["deck"]
     art_style = plan["art_style"]
 
-    scene = (card.art_prompt or "").strip()
+    scene = (scene_override or card.art_prompt or "").strip()
     if not scene:
         scene = f"以《{deck.name if deck else '群友图鉴'}》为主题，围绕「{card.title}」与「{card.skill_name}」创作一幅极具故事感的收藏卡主图。"
 
@@ -1291,7 +1447,16 @@ async def paint_deck_art(service: Any, job: dict[str, Any]) -> bool:
         avatar_names=plan["avatar_names"],
         is_relic=plan["is_relic"],
     )
-    art_bytes = await service.amkr.generate_image(prompt, reference_paths=plan["refs"])
+    art_bytes, qc_meta = await generate_checked_image(
+        service,
+        prompt=prompt,
+        scene=scene,
+        reference_paths=plan["refs"],
+        card_label=card.label,
+        card_title=card.title,
+        is_relic=plan["is_relic"],
+        extra_fix_hint=fix_hint,
+    )
     if not art_bytes:
         return False
 
@@ -1308,6 +1473,7 @@ async def paint_deck_art(service: Any, job: dict[str, Any]) -> bool:
         "is_relic": bool(plan["is_relic"]),
         "scene": scene[:300],
         "prompt_final": prompt[:600],
+        "qc": qc_meta,
         "painted_at": datetime.now(timezone.utc).isoformat(),
     }
     service.store.set_art(
@@ -1316,7 +1482,14 @@ async def paint_deck_art(service: Any, job: dict[str, Any]) -> bool:
         likeness=bool(plan["portrait_names"] or plan["avatar_names"]),
         art_meta=art_meta,
     )
-    log.info("painted deck_art for %s (%s) in group %s", card.label, card.title, group_id)
+    log.info(
+        "painted deck_art for %s (%s) in group %s (qc_score=%s attempts=%s)",
+        card.label,
+        card.title,
+        group_id,
+        qc_meta.get("score", "n/a"),
+        qc_meta.get("attempts", 1),
+    )
     return True
 
 

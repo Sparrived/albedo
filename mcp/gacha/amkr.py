@@ -278,6 +278,7 @@ class AMKRClient:
         api_key: str,
         chat_task: str = "response_generate",
         image_task: str = "image_generate",
+        vision_task: str = "image_caption",
         soul_path: Path | None = None,
         portraits_dir: Path | None = None,
     ) -> None:
@@ -285,6 +286,7 @@ class AMKRClient:
         self.api_key = api_key.strip()
         self.chat_task = chat_task.strip() or "response_generate"
         self.image_task = image_task.strip() or "image_generate"
+        self.vision_task = vision_task.strip() or "image_caption"
         self.soul_path = soul_path
         self.portraits_dir = portraits_dir
 
@@ -525,4 +527,127 @@ class AMKRClient:
             return None
         except Exception as exc:
             log.warning("AMKR generate_image failed: %s", exc)
+            return None
+
+    async def review_image(
+        self,
+        image_bytes: bytes,
+        *,
+        expected_scene: str,
+        card_title: str = "",
+        is_relic: bool = False,
+        timeout: float = 45.0,
+    ) -> dict[str, Any] | None:
+        """Vision quality check for a generated card illustration.
+
+        Returns `{"ok": bool, "score": int(1..10), "issues": list[str], "fix_hint": str}`,
+        or `None` when vision QC is unavailable/transiently fails (fail-open).
+        """
+        if not self.configured or not self.vision_task or not image_bytes:
+            return None
+
+        # Downscale preview to lightweight JPEG (~50-80 KB) so vision QC stays fast and cheap
+        mime = "image/png"
+        encoded_bytes = image_bytes
+        try:
+            from io import BytesIO
+            from PIL import Image
+
+            with Image.open(BytesIO(image_bytes)) as im:
+                im = im.convert("RGB")
+                if max(im.size) > 768:
+                    im.thumbnail((768, 768))
+                out = BytesIO()
+                im.save(out, format="JPEG", quality=82)
+                encoded_bytes = out.getvalue()
+                mime = "image/jpeg"
+        except Exception:
+            pass
+
+        b64 = base64.b64encode(encoded_bytes).decode("ascii")
+        data_uri = f"data:{mime};base64,{b64}"
+        relic_rule = (
+            "本卡是器物/静物特写卡，若画面出现明显无关路人或怪异人脸应判为不通过。"
+            if is_relic
+            else "检查所有人物与动物的身体结构是否自然完整。"
+        )
+        system_prompt = (
+            "你是收藏卡插画质检员。请严格但务实地检查这张刚生成的 AI 插画是否存在【一眼出戏的明显硬伤】。\n"
+            "仅在存在以下明显缺陷时判 ok=false（并给 <=5 分）：\n"
+            "1. 解剖或生物结构严重畸变：双头/多头动物或人物、多余四肢/手臂/尾巴、凭空悬空不连着任何身体的断手/断臂、严重扭曲崩坏的五官或明显多指畸形；\n"
+            "2. 画面污染：意外生成的乱码文字、水印、拼贴头像方框、莫名分格裂图；\n"
+            "3. 严重跑题或坏图：整图糊成废片/纯色/严重违背场景描述。" + relic_rule + "\n"
+            "注意：正常画风夸张、光影氛围或轻微细节差异请放行（ok=true，给 6-10 分），不要吹毛求疵。\n"
+            "只输出一个 JSON 对象，不要任何多余文字：\n"
+            '{"ok": true, "score": 8, "issues": [], "fix_hint": ""}\n'
+            "若 ok=false，请在 issues 里用简短中文列清具体硬伤（如「猫咪长了两个头」「右上角出现凭空悬空的手臂」），"
+            "并在 fix_hint 里给出 1 句可直接追加进重绘提示词的明确修正要求。"
+        )
+        user_text = (
+            f"卡片标题：{card_title or '未命名'}\n"
+            f"期望画面：{expected_scene[:320]}\n"
+            "请仔细检查附带插画是否存在上述明显硬伤并输出 JSON。"
+        )
+        payload = json.dumps(
+            {
+                "model": self.vision_task,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": user_text},
+                            {"type": "image_url", "image_url": {"url": data_uri}},
+                        ],
+                    },
+                ],
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
+        try:
+            status, raw = await asyncio.to_thread(
+                _http_post_sync,
+                f"{self.base_url}/v1/chat/completions",
+                body=payload,
+                headers=headers,
+                timeout=timeout,
+            )
+            if status >= 400:
+                log.warning("AMKR review_image HTTP %d: %s", status, raw[:200])
+                return None
+            data = json.loads(raw.decode("utf-8", errors="replace"))
+            choices = data.get("choices") or []
+            if not choices:
+                return None
+            content = str((choices[0].get("message") or {}).get("content") or "").strip()
+            start = content.find("{")
+            end = content.rfind("}")
+            if start < 0 or end <= start:
+                return None
+            parsed = json.loads(content[start : end + 1])
+            if not isinstance(parsed, dict):
+                return None
+            raw_issues = parsed.get("issues")
+            issues = (
+                [str(x).strip() for x in raw_issues if str(x).strip()][:5]
+                if isinstance(raw_issues, list)
+                else ([str(raw_issues).strip()] if raw_issues else [])
+            )
+            try:
+                score = max(1, min(10, int(parsed.get("score") or (8 if parsed.get("ok") else 3))))
+            except (TypeError, ValueError):
+                score = 8 if parsed.get("ok") else 3
+            ok_val = bool(parsed.get("ok"))
+            return {
+                "ok": ok_val,
+                "score": score,
+                "issues": issues,
+                "fix_hint": str(parsed.get("fix_hint") or "").strip()[:240],
+            }
+        except Exception as exc:
+            log.warning("AMKR review_image failed: %s", exc)
             return None

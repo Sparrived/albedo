@@ -1951,6 +1951,13 @@ class GachaStore:
                 return item.card
         return None
 
+    def set_art_prompt(self, card_id: str, art_prompt: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE cards SET art_prompt = ? WHERE card_id = ?",
+                (str(art_prompt or ""), card_id),
+            )
+
     def set_art(
         self,
         card_id: str,

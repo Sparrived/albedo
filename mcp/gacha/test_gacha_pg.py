@@ -1071,6 +1071,106 @@ class TestGachaPGAndDBStyles(unittest.TestCase):
             self.assertIsNone(captured.get("portrait"), "R card must NEVER receive raw portrait bytes")
             self.assertIsNotNone(captured.get("avatar"), "R card should fall back cleanly to QQ avatar medallion")
 
+    def test_art_vision_qc_auto_redraw_and_manual_art_redraw(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            buf1 = BytesIO()
+            Image.new("RGB", (64, 64), (200, 60, 60)).save(buf1, format="PNG")
+            bad_png = buf1.getvalue()
+            buf2 = BytesIO()
+            Image.new("RGB", (64, 64), (60, 180, 120)).save(buf2, format="PNG")
+            good_png = buf2.getvalue()
+
+            class _QCStubAMKR:
+                configured = True
+
+                def __init__(self, reviews: list[dict[str, Any]]) -> None:
+                    self.prompts: list[str] = []
+                    self.reviews = list(reviews)
+                    self.idx = 0
+
+                def find_portrait(self, name: str):
+                    return None
+
+                async def generate_image(self, prompt: str, reference_paths=None) -> bytes:
+                    self.prompts.append(prompt)
+                    i = self.idx
+                    self.idx += 1
+                    return bad_png if i == 0 else good_png
+
+                async def review_image(self, image_bytes: bytes, **kwargs: Any) -> dict[str, Any]:
+                    return self.reviews[min(self.idx - 1, len(self.reviews) - 1)]
+
+            now_iso = datetime(2026, 12, 26, 16, 10, tzinfo=timezone.utc).isoformat()
+            gid = "1057020972"
+
+            # Case 1: Attempt 1 rejected (2-headed cat) -> attempt 2 redraws with fix_hint and passes
+            amkr_ok = _QCStubAMKR(
+                [
+                    {"ok": False, "score": 2, "issues": ["猫咪长了两个头", "右上角悬空断臂"], "fix_hint": "只画一只单头橘猫，不要悬空手臂"},
+                    {"ok": True, "score": 9, "issues": [], "fix_hint": ""},
+                ]
+            )
+            svc = server.GachaService(
+                data_dir=root / "gacha",
+                home_dir=root / "home",
+                state_db=root / "state.db",
+                portraits_dir=root / "portraits",
+                amkr=amkr_ok,
+            )
+            _, _, lz = svc.store.ensure_permanent_decks(gid, now_iso)
+            card = svc.store.add_card(
+                group_id=gid, subject_id="qq_1419825488", subject_name="无妄生欢", subject_uid="1419825488",
+                rarity="SSR", title="猫咪免打扰模式", skill_name="逆向抚摸", skill_text="撸猫。", note="喵",
+                stats={}, now=now_iso, kind="moment", deck_id=lz.deck_id, art_prompt="女孩给橘猫逆向撸毛",
+            )
+            jid = svc.store.add_art_job(group_id=gid, kind="deck_art", card_id=card.card_id, now=now_iso)
+            ok = asyncio.run(curator.paint_deck_art(svc, {"group_id": gid, "card_id": card.card_id, "kind": "deck_art"}))
+            self.assertTrue(ok)
+            self.assertEqual(len(amkr_ok.prompts), 2)
+            self.assertIn("只画一只单头橘猫", amkr_ok.prompts[1])
+            refreshed = svc.store.card(gid, card.card_id)
+            assert refreshed is not None
+            self.assertEqual((root / "gacha" / "art" / refreshed.art).read_bytes(), good_png)
+            self.assertEqual(refreshed.art_meta["qc"]["attempts"], 2)
+            self.assertEqual(refreshed.art_meta["qc"]["score"], 9)
+            self.assertTrue(refreshed.art_meta["qc"]["passed"])
+            old_art_file = root / "gacha" / "art" / refreshed.art
+            svc.store.finish_art_job(jid, "done")
+
+            # Case 2: Manual `art_redraw` replaces old art file cleanly with custom fix_hint
+            svc.amkr = _QCStubAMKR([{"ok": True, "score": 10, "issues": [], "fix_hint": ""}])
+            res_redraw = asyncio.run(
+                svc.handle_action(
+                    {"action": "art_redraw", "card": "1", "fix_hint": "让猫咪表情更委屈可爱"},
+                    channel=f"qq:group:{gid}",
+                    actor_id="2388389247",
+                    actor_name="临雀",
+                    is_master=True,
+                )
+            )
+            self.assertIn("插画重绘完成", res_redraw["content"][0]["text"])
+            self.assertIn("质检评分=10/10", res_redraw["content"][0]["text"])
+            self.assertIn("让猫咪表情更委屈可爱", svc.amkr.prompts[0])
+            self.assertFalse(old_art_file.exists(), "old replaced art file should be cleaned up")
+
+            # Case 3: Catastrophic defects across ALL attempts abort instead of locking in broken art
+            svc.amkr = _QCStubAMKR(
+                [
+                    {"ok": False, "score": 2, "issues": ["双头畸变"], "fix_hint": "重画"},
+                    {"ok": False, "score": 3, "issues": ["断手"], "fix_hint": "重画"},
+                    {"ok": False, "score": 2, "issues": ["依然畸变"], "fix_hint": "重画"},
+                ]
+            )
+            bad_card = svc.store.add_card(
+                group_id=gid, subject_id="qq_1419825488", subject_name="无妄生欢", subject_uid="1419825488",
+                rarity="SR", title="废片拦截测试", skill_name="测试", skill_text="测试。", note="喵",
+                stats={}, now=now_iso, kind="relic", deck_id=lz.deck_id, art_prompt="测试场景",
+            )
+            ok_bad = asyncio.run(curator.paint_deck_art(svc, {"group_id": gid, "card_id": bad_card.card_id, "kind": "deck_art"}))
+            self.assertFalse(ok_bad)
+            self.assertEqual((svc.store.card(gid, bad_card.card_id)).art, "")
+
 
 if __name__ == "__main__":
     unittest.main()
