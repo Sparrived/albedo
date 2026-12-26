@@ -201,3 +201,68 @@ func TestSlashFastPathDoesNotBlockBehindLongTurn(t *testing.T) {
 	}
 	close(prov.release)
 }
+
+func TestSlashFastPathForwardsMentions(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.DataDir = dir
+	cfg.HomeDir = filepath.Join(dir, "home")
+	ws, err := memory.NewWorkspace(cfg.DataDir, cfg.HomeDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := memory.OpenStore(cfg.DataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"handled":  true,
+			"text":     "【换卡提议已发出】请确认。",
+			"mentions": []string{"2337065837"},
+		})
+	}))
+	defer srv.Close()
+
+	being := NewBeing(cfg, nil, ws, store, nil)
+	ch := &slashFakeChannel{}
+	being.RegisterChannel(ch)
+	being.RegisterSlashRoute([]string{"/交换"}, srv.URL, nil)
+
+	being.ProcessBatch(context.Background(), []Event{{
+		ID:              "ev-trade-1",
+		Source:          "qq",
+		Channel:         "qq:group:1057020972",
+		Actor:           Actor{ID: "1703967297", Name: "Alice"},
+		Kind:            "message",
+		Content:         "/交换 COPY 29 11",
+		PlatformMsgID:   "msg-trade-1",
+		AddressedToSelf: true,
+	}})
+
+	if len(ch.sent) != 1 {
+		t.Fatalf("expected 1 sent message, got %d", len(ch.sent))
+	}
+	if len(ch.sent[0].MentionIDs) != 1 || ch.sent[0].MentionIDs[0] != "2337065837" {
+		t.Fatalf("expected MentionIDs=[2337065837], got %+v", ch.sent[0].MentionIDs)
+	}
+}
+
+func TestSlashFastPathNoSpaceTolerance(t *testing.T) {
+	cfg := config.Default()
+	being := NewBeing(cfg, nil, nil, nil, nil)
+	being.RegisterSlashRoute([]string{"/升星", "/觉醒", "/卡", "/卡组"}, "http://127.0.0.1:8935/slash", nil)
+
+	for _, cmd := range []string{"/升星16", "/升星013", "/升星#16", "/觉醒6", "/卡44", "/卡组2", "/卡组 2"} {
+		if _, ok := being.matchSlashRoute(cmd); !ok {
+			t.Fatalf("expected %q to match slash route", cmd)
+		}
+	}
+	for _, nonCmd := range []string{"/卡片", "/卡池", "/升星吗", "/抽图"} {
+		if _, ok := being.matchSlashRoute(nonCmd); ok {
+			t.Fatalf("did not expect %q to match slash route", nonCmd)
+		}
+	}
+}

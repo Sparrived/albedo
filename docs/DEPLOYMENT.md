@@ -194,7 +194,7 @@ napcat:
   allowed_groups: ["100000000"]    # 允许交互的 QQ 群号白名单
   allowed_private: ["9876543210"]  # 允许私聊的 QQ 号白名单
   allow_all_private: false
-  command_prefixes: ["/抽卡", "/图鉴", "/卡", "/送卡", "/交换", "/同意交换", "/拒绝交换", "/升星", "/觉醒", "/我的卡", "/羁绊", "/重铸"]
+  command_prefixes: ["/抽卡", "/次数", "/卡组", "/图鉴", "/卡", "/送卡", "/交换", "/换卡", "/同意交换", "/拒绝交换", "/升星", "/觉醒", "/我的卡", "/羁绊", "/重铸"]
 
 # 渐进式工具披露：MCP 默认 eager=false（懒加载，不占日常 Prompt Token），
 # 需要常驻的 MCP 可显式设置 eager: true
@@ -218,7 +218,7 @@ mcp:
   - name: "gacha"
     url: "http://127.0.0.1:8935/mcp"
     slash_url: "http://127.0.0.1:8935/slash"
-    slash_prefixes: ["/抽卡", "/图鉴", "/卡", "/送卡", "/交换", "/同意交换", "/拒绝交换", "/升星", "/觉醒", "/我的卡", "/羁绊", "/重铸"]
+    slash_prefixes: ["/抽卡", "/次数", "/抽卡次数", "/我的次数", "/卡组", "/图鉴", "/卡", "/送卡", "/交换", "/换卡", "/同意交换", "/拒绝交换", "/升星", "/觉醒", "/我的卡", "/羁绊", "/重铸"]
     headers:
       Authorization: "Bearer ${ALBEDO_GACHA_MCP_TOKEN}"
   # 注：civ（白银纪元）已归档至 archive/civ/（docker-compose profiles: ["archived"]），如需恢复见 archive/civ/README.md
@@ -346,6 +346,22 @@ go run ./cmd/albedo run -config data/yuebai/config.yaml
 - 除 MCP 接口（`:8935/mcp`）外，还暴露零 LLM 快捷接口 `:8935/slash`；`/抽卡`、`/图鉴`、`/升星` 等命令在 `albedo` 入口直接异步路由到此接口，**不经过主循环与 LLM**。
 - **中文字体**：建议将圆润中文字体（如 `LXGWWenKai-Medium.ttf`、`ZCOOLKuaiLe-Regular.ttf`）放入服务器 `/root/albedo/mcp/gacha/assets/`，避免卡片渲染中特殊字符或生僻字变方框。
 - **后台画图回调**：SSR 觉醒卡与 UR 名场面卡绘制完成后，自动通过 `GACHA_WEBHOOK_URL=http://127.0.0.1:8930/event`（携带 `ALBEDO_WEBHOOK_SECRET`）唤醒 `albedo` 发群公告。
+- **PostgreSQL 存储与 SQLite 平滑迁移**：默认使用本地 SQLite（`data/gacha/gacha.db`）；如需统一迁移至 PostgreSQL（推荐复用 `albedo` 库内独立隔离的 `gacha` schema，建角色与权限语句见 [scripts/pg/002_gacha_init.sql](../scripts/pg/002_gacha_init.sql)）：
+  1. 在宿主机准备独立凭据文件 `pg-gacha.env`（`chmod 600`，勿写入共享 `.env`）：
+     ```dotenv
+     GACHA_DB_DSN=postgresql://albedo_gacha:PASSWORD@127.0.0.1:5432/albedo
+     GACHA_PG_SCHEMA=gacha
+     # 若运行角色仅授予 DML（不授予建表 DDL），可加：GACHA_DB_INIT_SCHEMA=0
+     ```
+  2. 先在切流前完成迁移校验（**先迁库再启动 PG 版 `gacha-mcp`**，避免空库先生成新 `deck_id` 冲突；内置 SQLite online backup API，无需停服即可预跑，正式切流前停 `albedo-gacha` 再幂等重跑一次即可保证零增量遗漏；若是从一期 V1 老库升级，可加 `--migrate-v2` 在校验通过后自动完成 S0 绝版归档、清理无人持有老卡与创建三大常驻卡组）：
+     ```bash
+     python3 scripts/pg/migrate_gacha_sqlite_to_pg.py \
+       --gacha-db /root/albedo/data/gacha/gacha.db \
+       --dsn "$GACHA_DB_DSN" \
+       --schema gacha \
+       --init-schema --verify --migrate-v2
+     ```
+  3. 确认输出 `VERIFICATION PASSED: 100% parity confirmed.` 后，在 `docker-compose.yml` 的 `gacha-mcp.env_file` 取消注释 `- pg-gacha.env` 并重建启动 `gacha-mcp`（日志将输出 `gacha store ready (backend=postgres, schema=gacha)`；本地 `data/gacha/art/`、`avatars/` 与 `render_cache/` 仍留在挂载目录）。
 
 ### 7.4 `hermes-mcp`（宿主机运维协作桥）
 `mcp/hermes_mcp.py` 仅使用 Python 3 标准库，运行在宿主机（不进容器，无需给容器挂 `docker.sock`），推荐使用 `systemd` 托管：

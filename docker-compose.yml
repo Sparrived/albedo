@@ -46,6 +46,8 @@ services:
       - .env
       # 切 PG 只读后取消注释（chmod 600，仅含 albedo_ro 只读 DSN）：
       # - pg-ro.env
+      # 图鉴自身切 PostgreSQL 存储后取消注释（chmod 600，仅含 GACHA_DB_DSN / GACHA_PG_SCHEMA）：
+      # - pg-gacha.env
     environment:
       - GACHA_MCP_HOST=127.0.0.1
       - GACHA_MCP_PORT=8935

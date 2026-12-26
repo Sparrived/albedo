@@ -27,6 +27,7 @@ type slashResponse struct {
 	Handled        bool     `json:"handled"`
 	Text           string   `json:"text"`
 	Images         []string `json:"images"`
+	Mentions       []string `json:"mentions,omitempty"`
 	HistorySummary string   `json:"history_summary"`
 }
 
@@ -74,7 +75,8 @@ func (b *Being) matchSlashRoute(content string) (slashRoute, bool) {
 			}
 			if strings.HasPrefix(lower, pfx) {
 				rest := lower[len(pfx):]
-				if len(rest) > 0 && (rest[0] == ' ' || rest[0] == '\t' || rest[0] == '\n') {
+				if len(rest) > 0 && (rest[0] == ' ' || rest[0] == '\t' || rest[0] == '\n' ||
+					(pfx[len(pfx)-1] >= 0x80 && ((rest[0] >= '0' && rest[0] <= '9') || rest[0] == '#'))) {
 					return rt, true
 				}
 			}
@@ -245,6 +247,7 @@ func (b *Being) tryHandleSlash(ctx context.Context, ev Event) bool {
 		Text:       text,
 		ImagePaths: resolvedImages,
 		ReplyToID:  ev.PlatformMsgID,
+		MentionIDs: out.Mentions,
 	}); err != nil {
 		b.Logger.Warn("slash fast-path send failed", "channel", ev.Channel, "err", err)
 		endedAt := time.Now().UTC()
