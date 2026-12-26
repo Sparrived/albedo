@@ -117,7 +117,7 @@ async def render_card_v2(
         scale=2,
         omit_background=True,
         cache_dir=cache_dir,
-        cache_tag=f"card_v2_db:{card.card_id}:{stars}:{style_hash}",
+        cache_tag=f"card_v2_db2:{card.card_id}:{stars}:{style_hash}",
     )
     if png:
         return png

@@ -982,6 +982,95 @@ class TestGachaPGAndDBStyles(unittest.TestCase):
                 with psycopg.connect(dsn, autocommit=True) as cleanup_conn:
                     cleanup_conn.execute(f'DROP SCHEMA IF EXISTS "{test_schema}" CASCADE')
 
+    def test_unpainted_art_cards_gated_and_r_cards_never_paste_raw_portrait(self) -> None:
+        now_iso = datetime(2026, 12, 26, 16, 0, tzinfo=timezone.utc).isoformat()
+        gid = "1057020972"
+
+        # 1) Verify unpainted deck_art gating on BOTH SQLite and strict PG stores
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sq_store = GachaStore(root / "sq.db")
+            pg_store, _ = _make_pg_store(pg_schema="gacha")
+            try:
+                for st in (sq_store, pg_store):
+                    core, bots, _ = st.ensure_permanent_decks(gid, now_iso)
+                    r_card = st.add_card(
+                        group_id=gid, subject_id="qq_2388389247", subject_name="临雀", subject_uid="2388389247",
+                        rarity="R", title="日常卡", skill_name="冒泡", skill_text="常驻R卡。", note="喵",
+                        stats={}, now=now_iso, deck_id=core.deck_id,
+                    )
+                    sr_bot = st.add_card(
+                        group_id=gid, subject_id="qq_3580583831", subject_name="Yuki", subject_uid="3580583831",
+                        rarity="SR", title="限流豁免", skill_name="开闸", skill_text="SR插画卡。", note="喵",
+                        stats={}, now=now_iso, deck_id=bots.deck_id, art_prompt="赛博插画",
+                    )
+                    jid_sr = st.add_art_job(group_id=gid, kind="deck_art", card_id=sr_bot.card_id, now=now_iso)
+                    # An awakening job on base r_card must NOT hide r_card itself!
+                    st.add_art_job(
+                        group_id=gid, kind="awakened", card_id=r_card.card_id,
+                        owner_id="qq_2388389247", owner_name="临雀", now=now_iso,
+                    )
+
+                    # While SR deck_art is pending: sr_bot is excluded from drawable_cards & visible_cards; r_card stays visible/drawable
+                    draw_ids = {c.card_id for c in st.drawable_cards(gid)}
+                    vis_ids = {c.card_id for c in st.visible_cards(gid, "qq_9999")}
+                    self.assertIn(r_card.card_id, draw_ids)
+                    self.assertNotIn(sr_bot.card_id, draw_ids)
+                    self.assertNotIn(sr_bot.card_id, vis_ids)
+
+                    # Even if art_job fails without art, sr_bot stays gated out
+                    st.finish_art_job(jid_sr, "failed")
+                    self.assertNotIn(sr_bot.card_id, {c.card_id for c in st.drawable_cards(gid)})
+
+                    # Once art is painted and saved, sr_bot immediately enters drawable & visible pools
+                    st.set_art(sr_bot.card_id, "deck_yuki_sr.png", likeness=True)
+                    st.finish_art_job(jid_sr, "done")
+                    self.assertIn(sr_bot.card_id, {c.card_id for c in st.drawable_cards(gid)})
+                    self.assertIn(sr_bot.card_id, {c.card_id for c in st.visible_cards(gid, "qq_9999")})
+            finally:
+                pg_store.close()
+
+            # 2) Even when a registered character portrait exists, R cards NEVER paste raw portrait bytes onto the card face
+            portraits_dir = root / "portraits"
+            portraits_dir.mkdir(parents=True, exist_ok=True)
+            p_buf = BytesIO()
+            Image.new("RGB", (128, 128), (240, 20, 20)).save(p_buf, format="PNG")
+            (portraits_dir / "临雀.png").write_bytes(p_buf.getvalue())
+
+            av_dir = root / "gacha" / "avatars"
+            av_dir.mkdir(parents=True, exist_ok=True)
+            a_buf = BytesIO()
+            Image.new("RGB", (128, 128), (20, 120, 240)).save(a_buf, format="JPEG", quality=95)
+            (av_dir / "2388389247.jpg").write_bytes(a_buf.getvalue())
+
+            svc = server.GachaService(
+                data_dir=root / "gacha",
+                home_dir=root / "home",
+                state_db=root / "state.db",
+                portraits_dir=portraits_dir,
+            )
+            core, _, _ = svc.store.ensure_permanent_decks(gid, now_iso)
+            r_card = svc.store.add_card(
+                group_id=gid, subject_id="qq_2388389247", subject_name="临雀", subject_uid="2388389247",
+                rarity="R", title="养猫日常", skill_name="吸猫", skill_text="常驻R卡只用头像徽章。", note="喵",
+                stats={}, now=now_iso, deck_id=core.deck_id,
+            )
+            captured: dict[str, Any] = {}
+            orig_render = server.render_card_v2
+
+            async def _spy_render(*args: Any, **kwargs: Any) -> bytes:
+                captured.update(kwargs)
+                return await orig_render(*args, **kwargs)
+
+            server.render_card_v2 = _spy_render  # type: ignore[assignment]
+            try:
+                asyncio.run(svc._render_card_to_home(r_card, None))
+            finally:
+                server.render_card_v2 = orig_render  # type: ignore[assignment]
+
+            self.assertIsNone(captured.get("portrait"), "R card must NEVER receive raw portrait bytes")
+            self.assertIsNotNone(captured.get("avatar"), "R card should fall back cleanly to QQ avatar medallion")
+
 
 if __name__ == "__main__":
     unittest.main()

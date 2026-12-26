@@ -1918,15 +1918,30 @@ class GachaStore:
                 (_json_dumps(override or {}), card_id),
             )
 
+    def unpainted_art_card_ids(self, group_id: str) -> set[str]:
+        """Cards whose own background illustration job (`deck_art`/`moment`) has not finished painting yet."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """SELECT DISTINCT aj.card_id
+                FROM art_jobs aj
+                JOIN cards c ON c.card_id = aj.card_id
+                WHERE aj.group_id = ? AND aj.kind != ? AND aj.status IN ('pending', 'failed')
+                  AND c.art = ''""",
+                (group_id, KIND_AWAKENED),
+            ).fetchall()
+        return {str(r[0]) for r in rows if r[0]}
+
     def visible_cards(self, group_id: str, viewer_id: str, *, deck_id: str = "") -> list[Card]:
-        """某人在图鉴里看得到的卡：别人专属的觉醒卡与未持有的休眠卡不算进他的收集目标。"""
+        """某人在图鉴里看得到的卡：别人专属的觉醒卡、未持有的休眠卡与尚未画完插画的卡不算进收集目标。"""
         mine = {item.card.card_id for item in self.collection(group_id, viewer_id)}
+        unpainted = self.unpainted_art_card_ids(group_id)
         pool = self.cards(group_id, deck_id=deck_id)
         return [
             card
             for card in pool
             if (card.kind != KIND_AWAKENED or card.card_id in mine)
             and (not card.dormant or card.card_id in mine)
+            and (card.card_id not in unpainted or card.card_id in mine)
         ]
 
     def awakened_from(self, group_id: str, owner_id: str, base_card: str) -> Card | None:
@@ -2228,7 +2243,12 @@ class GachaStore:
             }
             raw = [c for c in self.cards(group_id) if not c.deck_id or c.deck_id not in blocked_decks]
 
-        base = [card for card in raw if card.kind != KIND_AWAKENED and not card.dormant]
+        unpainted = self.unpainted_art_card_ids(group_id)
+        base = [
+            card
+            for card in raw
+            if card.kind != KIND_AWAKENED and not card.dormant and card.card_id not in unpainted
+        ]
         if not exclude_owned_limited_for or not base:
             return base
         owned_ids = {

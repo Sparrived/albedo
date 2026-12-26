@@ -486,11 +486,11 @@ class GachaService:
                 if c.kind != KIND_AWAKENED and not c.dormant
             )
         art = self._resolve_art_bytes(card)
-        is_legacy = deck is not None and deck.style == "legacy_classic"
-        portrait = None if (art is not None or is_legacy) else self._resolve_portrait_bytes(card)
+        # Portraits are strictly AI-art references (resolve_card_art_refs), NEVER pasted raw onto card faces.
+        portrait = None
         avatar = None
         avatar_b = None
-        if art is None and portrait is None:
+        if art is None:
             if card.effective_type == KIND_DUO and len(card.related_ids) >= 2:
                 avatar = await self._fetch_avatar_by_uid(card.related_ids[0])
                 avatar_b = await self._fetch_avatar_by_uid(card.related_ids[1])
@@ -888,6 +888,7 @@ class GachaService:
         )
         prob_by_deck = {e.deck.deck_id: e.deck_prob for e in pool_odds.entries} if pool_odds else {}
 
+        unpainted_ids = set() if owner_id else self.store.unpainted_art_card_ids(group_id)
         owned_counts: dict[str, tuple[int, int]] = {}
         for d in all_decks:
             vis = (
@@ -895,7 +896,7 @@ class GachaService:
                 if owner_id
                 else [
                     c for c in self.store.cards(group_id, deck_id=d.deck_id)
-                    if c.kind != KIND_AWAKENED and not c.dormant
+                    if c.kind != KIND_AWAKENED and not c.dormant and c.card_id not in unpainted_ids
                 ]
             )
             got = sum(1 for c in vis if c.card_id in owned_ids)
