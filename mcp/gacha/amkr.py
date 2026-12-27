@@ -464,52 +464,68 @@ class AMKRClient:
         prompt: str,
         *,
         reference_paths: list[Path] | None = None,
+        size: str = "1024x1536",
         timeout: float = 150.0,
     ) -> bytes | None:
         if not self.configured:
             return None
         refs = [p for p in (reference_paths or []) if p and p.is_file()]
         auth = {"Authorization": f"Bearer {self.api_key}"}
-        try:
+        req_size = (size or "").strip()
+
+        async def _call_once(use_size: str) -> tuple[int, bytes]:
             if not refs:
-                body = json.dumps({"model": self.image_task, "prompt": prompt}, ensure_ascii=False).encode("utf-8")
-                status, raw = await asyncio.to_thread(
+                payload_obj: dict[str, Any] = {"model": self.image_task, "prompt": prompt}
+                if use_size:
+                    payload_obj["size"] = use_size
+                body = json.dumps(payload_obj, ensure_ascii=False).encode("utf-8")
+                return await asyncio.to_thread(
                     _http_post_sync,
                     f"{self.base_url}/v1/images/generations",
                     body=body,
                     headers={**auth, "Content-Type": "application/json"},
                     timeout=timeout,
                 )
-            else:
-                file_parts = []
-                for p in refs:
-                    mime = mimetypes.guess_type(p.name)[0] or "image/png"
-                    file_parts.append(("image", p.name, p.read_bytes(), mime))
-                mp_body, mp_ct = _build_multipart({"model": self.image_task, "prompt": prompt}, file_parts)
-                status, raw = await asyncio.to_thread(
+            file_parts = []
+            for p in refs:
+                mime = mimetypes.guess_type(p.name)[0] or "image/png"
+                file_parts.append(("image", p.name, p.read_bytes(), mime))
+            fields: dict[str, str] = {"model": self.image_task, "prompt": prompt}
+            if use_size:
+                fields["size"] = use_size
+            mp_body, mp_ct = _build_multipart(fields, file_parts)
+            st, rw = await asyncio.to_thread(
+                _http_post_sync,
+                f"{self.base_url}/v1/images/edits",
+                body=mp_body,
+                headers={**auth, "Content-Type": mp_ct},
+                timeout=timeout,
+            )
+            if 400 <= st < 500 and st not in (401, 403, 408, 429):
+                b64_refs = [
+                    f"data:{mimetypes.guess_type(p.name)[0] or 'image/png'};base64,"
+                    + base64.b64encode(p.read_bytes()).decode("ascii")
+                    for p in refs
+                ]
+                jobj: dict[str, Any] = {"model": self.image_task, "prompt": prompt, "image": b64_refs}
+                if use_size:
+                    jobj["size"] = use_size
+                jbody = json.dumps(jobj, ensure_ascii=False).encode("utf-8")
+                st, rw = await asyncio.to_thread(
                     _http_post_sync,
                     f"{self.base_url}/v1/images/edits",
-                    body=mp_body,
-                    headers={**auth, "Content-Type": mp_ct},
+                    body=jbody,
+                    headers={**auth, "Content-Type": "application/json"},
                     timeout=timeout,
                 )
-                if 400 <= status < 500 and status not in (401, 403, 408, 429):
-                    b64_refs = [
-                        f"data:{mimetypes.guess_type(p.name)[0] or 'image/png'};base64,"
-                        + base64.b64encode(p.read_bytes()).decode("ascii")
-                        for p in refs
-                    ]
-                    jbody = json.dumps(
-                        {"model": self.image_task, "prompt": prompt, "image": b64_refs},
-                        ensure_ascii=False,
-                    ).encode("utf-8")
-                    status, raw = await asyncio.to_thread(
-                        _http_post_sync,
-                        f"{self.base_url}/v1/images/edits",
-                        body=jbody,
-                        headers={**auth, "Content-Type": "application/json"},
-                        timeout=timeout,
-                    )
+            return st, rw
+
+        try:
+            status, raw = await _call_once(req_size)
+            # If upstream rejects optional `size` (HTTP 400/422), retry cleanly with default params
+            if req_size and status in (400, 422):
+                log.info("AMKR generate_image retrying without size=%s after HTTP %d", req_size, status)
+                status, raw = await _call_once("")
             if status >= 400:
                 log.warning("AMKR generate_image HTTP %d: %s", status, raw[:200])
                 return None
@@ -546,14 +562,18 @@ class AMKRClient:
         if not self.configured or not self.vision_task or not image_bytes:
             return None
 
-        # Downscale preview to lightweight JPEG (~50-80 KB) so vision QC stays fast and cheap
+        # Downscale preview to lightweight JPEG (~50-80 KB) and inspect aspect ratio
         mime = "image/png"
         encoded_bytes = image_bytes
+        aspect_issue = ""
         try:
             from io import BytesIO
             from PIL import Image
 
             with Image.open(BytesIO(image_bytes)) as im:
+                orig_w, orig_h = im.size
+                if max(orig_w, orig_h) >= 512 and (orig_w / max(1, orig_h)) > 0.88:
+                    aspect_issue = f"画面比例偏方/偏横（{orig_w}x{orig_h}，非 2:3 竖幅满构图），放进竖版卡槽会裁切主体"
                 im = im.convert("RGB")
                 if max(im.size) > 768:
                     im.thumbnail((768, 768))
@@ -569,18 +589,20 @@ class AMKRClient:
         relic_rule = (
             "本卡是器物/静物特写卡，若画面出现明显无关路人或怪异人脸应判为不通过。"
             if is_relic
-            else "检查所有人物与动物的身体结构是否自然完整。"
+            else "检查所有人物与动物的身体结构、四肢衣袖连接及左右手方向是否自然完整。"
         )
         system_prompt = (
             "你是收藏卡插画质检员。请严格但务实地检查这张刚生成的 AI 插画是否存在【一眼出戏的明显硬伤】。\n"
             "仅在存在以下明显缺陷时判 ok=false（并给 <=5 分）：\n"
-            "1. 解剖或生物结构严重畸变：双头/多头动物或人物、多余四肢/手臂/尾巴、凭空悬空不连着任何身体的断手/断臂、严重扭曲崩坏的五官或明显多指畸形；\n"
-            "2. 画面污染：意外生成的乱码文字、水印、拼贴头像方框、莫名分格裂图；\n"
-            "3. 严重跑题或坏图：整图糊成废片/纯色/严重违背场景描述。" + relic_rule + "\n"
+            "1. 解剖或衣物结构严重畸变：双头/多头动物或人物、多余四肢/手臂/尾巴、凭空悬空不连着任何身体的断手/断臂、"
+            "衣袖凭空断开或长出多余袖口、左右手反长（拇指朝向错位）、严重扭曲崩坏的五官或明显多指畸形；\n"
+            "2. 内置画框与画面污染：图片四周自带金色花纹画框/卡片外框/装饰边框、意外生成的乱码文字或伪汉字牌匾、"
+            "水印、拼贴头像方框、莫名分格裂图；\n"
+            "3. 严重跑题或坏图：整图糊成废片/纯色、核心人物遗漏或明显违背场景描述。" + relic_rule + "\n"
             "注意：正常画风夸张、光影氛围或轻微细节差异请放行（ok=true，给 6-10 分），不要吹毛求疵。\n"
             "只输出一个 JSON 对象，不要任何多余文字：\n"
             '{"ok": true, "score": 8, "issues": [], "fix_hint": ""}\n'
-            "若 ok=false，请在 issues 里用简短中文列清具体硬伤（如「猫咪长了两个头」「右上角出现凭空悬空的手臂」），"
+            "若 ok=false，请在 issues 里用简短中文列清具体硬伤（如「猫咪长了两个头」「图片四周自带金色装饰画框」「衣袖断开且左右手反长」），"
             "并在 fix_hint 里给出 1 句可直接追加进重绘提示词的明确修正要求。"
         )
         user_text = (
@@ -642,11 +664,18 @@ class AMKRClient:
             except (TypeError, ValueError):
                 score = 8 if parsed.get("ok") else 3
             ok_val = bool(parsed.get("ok"))
+            fix_hint_val = str(parsed.get("fix_hint") or "").strip()[:240]
+            if aspect_issue:
+                issues = [aspect_issue, *issues][:5]
+                ok_val = False
+                score = min(score, 5)
+                if "竖幅" not in fix_hint_val:
+                    fix_hint_val = ("必须严格使用竖幅 2:3 全出血构图，画面直抵四角，不要方图或留框。" + fix_hint_val)[:240]
             return {
                 "ok": ok_val,
                 "score": score,
                 "issues": issues,
-                "fix_hint": str(parsed.get("fix_hint") or "").strip()[:240],
+                "fix_hint": fix_hint_val,
             }
         except Exception as exc:
             log.warning("AMKR review_image failed: %s", exc)

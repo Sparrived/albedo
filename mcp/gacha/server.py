@@ -743,7 +743,13 @@ class GachaService:
         if action == "style_save":
             return self._act_style_save(group_id, args, can_manage=(is_master or is_sensor_self))
         if action == "card_update":
-            return await self._act_card_update(group_id, args, can_manage=(is_master or is_sensor_self))
+            return await self._act_card_update(
+                group_id,
+                args,
+                can_edit=(not from_slash),
+                is_master=is_master,
+                actor_id=actor_id,
+            )
         if action == "art_redraw":
             return await self._act_art_redraw(group_id, args, can_manage=(is_master or is_sensor_self))
         if action == "help":
@@ -1208,14 +1214,16 @@ class GachaService:
         group_id: str,
         args: dict[str, Any],
         *,
-        can_manage: bool,
+        can_edit: bool,
+        is_master: bool = False,
+        actor_id: str = "",
     ) -> dict[str, Any]:
-        if not can_manage:
-            return _ok("单卡样式微调目前仅限临雀或月白操作哦。")
+        if not can_edit:
+            return _ok("单卡编辑仅限月白或临雀通过工具操作哦。")
         q = str(args.get("card") or "").strip()
         deck_q = str(args.get("deck") or "").strip()
         if not q:
-            return _ok("请指定要微调的卡片编号、组内序号或名字（card）。")
+            return _ok("请指定要编辑的卡片编号、组内序号或名字（card）。")
         pool: list[Card]
         if deck_q:
             d = self.store.find_deck(group_id, deck_q, include_warming=True)
@@ -1225,7 +1233,7 @@ class GachaService:
         else:
             pool = self.store.cards(group_id)
 
-        stripped = q.lstrip("#＃号").rstrip("号").strip()
+        stripped = re.sub(r"^(?:no\.?|#|＃|号)+", "", q, flags=re.IGNORECASE).rstrip("号").strip()
         target: Card | None = None
         if stripped.isdigit():
             num = int(stripped)
@@ -1234,34 +1242,163 @@ class GachaService:
             else:
                 target = next((c for c in pool if c.no == num), None)
         if target is None:
-            target = next((c for c in pool if c.card_id == q or card_matches(c, q)), None)
+            matches = [c for c in pool if c.card_id == q or card_matches(c, q)]
+            if len(matches) == 1:
+                target = matches[0]
+            elif len(matches) > 1:
+                decks_by_id = {dk.deck_id: dk for dk in self.store.decks(group_id, include_warming=True)}
+                # Prefer active (non-archived) V2 cards when user didn't specify deck or exact No.
+                active_matches = [
+                    c for c in matches
+                    if not (c.deck_id in decks_by_id and decks_by_id[c.deck_id].archived)
+                ]
+                if len(active_matches) == 1:
+                    target = active_matches[0]
+                else:
+                    show_list = active_matches or matches
+                    opts = "\n".join(
+                        f"- {c.label} [{decks_by_id[c.deck_id].name if c.deck_id in decks_by_id else '未分组'}] {c.rarity} {c.subject_name}「{c.title}」"
+                        for c in show_list[:8]
+                    )
+                    return _ok(f"匹配到多张叫「{q}」的卡，请传具体编号（如 card=\"{show_list[0].no}\"）来避免改错：\n{opts}")
         if target is None:
             return _ok(f"未找到匹配「{q}」的卡片。")
 
-        raw_ovr = args.get("style_override")
-        if raw_ovr is None:
-            return _ok("请提供 `style_override` 对象（可含 object_position / accent / accent_secondary / frame_material / badge / custom_css / html_template，传 {} 可清空微调）。")
-        if not isinstance(raw_ovr, dict):
-            return _ok("`style_override` 必须是 JSON 对象。")
+        target_deck = self.store.deck(group_id, target.deck_id) if target.deck_id else None
+        if target_deck is not None and target_deck.archived and not is_master:
+            return _ok(
+                f"{target.label}「{target.title}」属于《{target_deck.name}》绝版典藏老卡，默认锁定保持原样，仅限临雀本人授权修改哦。"
+            )
 
-        if not raw_ovr:
-            merged_ovr: dict[str, Any] = {}
-        else:
-            merged_ovr = dict(target.style_override or {})
-            for k, v in raw_ovr.items():
-                if v is None or v == "":
-                    merged_ovr.pop(k, None)
-                else:
-                    merged_ovr[k] = v
+        patch: dict[str, Any] = {}
+        changed_fields: list[str] = []
+        notes_extra: list[str] = []
 
-        self.store.set_card_style_override(target.card_id, merged_ovr)
-        refreshed = self.store.card(group_id, target.card_id) or target
-        rel = await self._render_card_to_home(refreshed, None, prefix="card_ovr")
-        return _ok(
-            f"【单卡样式微调已入库】{refreshed.label}「{refreshed.title}」\n"
-            f"当前覆盖参数：{json.dumps(refreshed.style_override, ensure_ascii=False)}\n"
-            f"预览图路径：{rel}"
+        # 1) Editorial copy fields
+        non_empty_text_limits = (
+            ("subject_name", "卡名", 24),
+            ("title", "标题", 32),
+            ("skill_name", "技能名", 20),
+            ("skill_text", "技能文案", 160),
         )
+        for key, label, maxlen in non_empty_text_limits:
+            if key in args and args[key] is not None:
+                val = str(args[key]).strip()
+                if not val:
+                    return _ok(f"`{key}`（{label}）不能为空哦。")
+                patch[key] = val[:maxlen]
+                changed_fields.append(label)
+
+        if "note" in args and args["note"] is not None:
+            val = str(args["note"]).strip()
+            if not val:
+                return _ok(
+                    f"`note`（{self.persona_name}写在卡面底部的话）不能清空成空白，否则卡面底部「—— {self.persona_name}：」会空掉哦！"
+                    f"想撤掉旧批注时，请顺手用你自己的语气重写一句新的简短批注（10–35 字），或者不传 note 保留原句。"
+                )
+            patch["note"] = val[:160]
+            changed_fields.append("卡角批注")
+
+        if "quote" in args and args["quote"] is not None:
+            val = str(args["quote"]).strip()
+            patch["quote"] = val[:140]
+            changed_fields.append("原话")
+
+        if "tags" in args and args["tags"] is not None:
+            raw_tags = args["tags"]
+            if isinstance(raw_tags, str):
+                parts = [p.strip() for p in re.split(r"[,，、/|\s]+", raw_tags) if p.strip()]
+            elif isinstance(raw_tags, list):
+                parts = [str(p).strip() for p in raw_tags if str(p).strip()]
+            else:
+                return _ok("`tags` 必须是字符串数组（例如 [\"跨城预警\", \"地震雷达\"]，传 [] 可清空）。")
+            patch["tags"] = [p[:16] for p in parts[:4]]
+            changed_fields.append("梗标签")
+
+        # 2) Optional per-card visual style_override (full backwards compatibility)
+        style_touched = False
+        if "style_override" in args and args["style_override"] is not None:
+            raw_ovr = args["style_override"]
+            if not isinstance(raw_ovr, dict):
+                return _ok("`style_override` 必须是 JSON 对象。")
+            if not raw_ovr:
+                merged_ovr: dict[str, Any] = {}
+            else:
+                merged_ovr = dict(target.style_override or {})
+                for k, v in raw_ovr.items():
+                    if v is None or v == "":
+                        merged_ovr.pop(k, None)
+                    else:
+                        merged_ovr[k] = v
+            patch["style_override"] = merged_ovr
+            changed_fields.append("单卡样式")
+            style_touched = True
+
+        # 3) Optional cleanup of old star-up whispers stored on owned rows
+        want_clear_whispers = bool(args.get("clear_owned_notes", False))
+        whisper_kw = str(args.get("clear_owned_notes_keyword") or "").strip()
+        if whisper_kw:
+            want_clear_whispers = True
+
+        if not patch and not want_clear_whispers:
+            return _ok(
+                "请至少提供一项要修改的内容：文案字段（title / subject_name / skill_name / skill_text / note / quote / tags）、"
+                "单卡样式（style_override），或 clear_owned_notes=true（清理旧升星悄悄话）。"
+            )
+
+        req_rar = str(args.get("rarity") or "").strip().upper()
+        if req_rar and req_rar != target.rarity:
+            notes_extra.append("注：单卡编辑不改动稀有度、限量与持有数。")
+
+        refreshed = self.store.edit_card_fields(group_id, target.card_id, patch=patch) or target
+        cleared_whispers = 0
+        if want_clear_whispers:
+            cleared_whispers = self.store.clear_card_owned_notes(
+                group_id, target.card_id, keyword=whisper_kw
+            )
+            changed_fields.append("升星悄悄话清理")
+
+        log.info(
+            "card_update group=%s card=%s id=%s actor_id=%s is_master=%s fields=%s cleared_whispers=%d",
+            group_id,
+            refreshed.label,
+            refreshed.card_id,
+            actor_id,
+            is_master,
+            ",".join(changed_fields),
+            cleared_whispers,
+        )
+
+        prefix = "card_ovr" if (style_touched and len(patch) == 1 and not want_clear_whispers) else "card_edit"
+        rel = await self._render_card_to_home(refreshed, None, prefix=prefix)
+
+        if style_touched and len(patch) == 1 and not want_clear_whispers:
+            return _ok(
+                f"【单卡样式微调已入库】{refreshed.label}「{refreshed.title}」\n"
+                f"当前覆盖参数：{json.dumps(refreshed.style_override, ensure_ascii=False)}\n"
+                f"预览图路径：{rel}\n"
+                f"图片路径：{rel}\n"
+                f"请调用 send_message(images=[\"{rel}\"]) 把微调后的新版卡面展示给群友！"
+            )
+
+        out_lines = [
+            f"【单卡编辑已入库】{refreshed.label}「{refreshed.title}」（已更新：{'、'.join(changed_fields)}）",
+            self._card_summary(refreshed),
+        ]
+        if style_touched:
+            out_lines.append(f"当前样式覆盖：{json.dumps(refreshed.style_override, ensure_ascii=False)}")
+        if want_clear_whispers:
+            out_lines.append(
+                f"升星悄悄话清理：已清理 {cleared_whispers} 位持有人的匹配悄悄话"
+                if cleared_whispers > 0
+                else "升星悄悄话清理：当前没有需要清理的旧悄悄话"
+            )
+        out_lines.extend(notes_extra)
+        out_lines.append(f"图片路径：{rel}")
+        out_lines.append(
+            f"请调用 send_message(images=[\"{rel}\"]) 把改好的新版卡面发到群里给群友过目！"
+        )
+        return _ok("\n".join(out_lines))
 
     async def _act_art_redraw(
         self,
@@ -1300,6 +1437,12 @@ class GachaService:
 
         scene_override = str(args.get("scene") or "").strip()
         fix_hint = str(args.get("fix_hint") or args.get("note") or "").strip()
+        raw_refs = args.get("ref_names")
+        extra_ref_names = (
+            [str(x).strip() for x in raw_refs if str(x).strip()]
+            if isinstance(raw_refs, list)
+            else ([str(raw_refs).strip()] if isinstance(raw_refs, str) and raw_refs.strip() else None)
+        )
         if scene_override:
             self.store.set_art_prompt(target.card_id, scene_override)
 
@@ -1312,6 +1455,7 @@ class GachaService:
                 force_redraw=True,
                 scene_override=scene_override,
                 fix_hint=fix_hint,
+                extra_ref_names=extra_ref_names,
             )
         if not ok:
             return _ok(f"重绘 {target.label}「{target.title}」插画未通过质检或生图失败，已保留原图，请稍后重试或补充 fix_hint。")
@@ -3035,10 +3179,11 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "gacha",
         "description": (
-            "群友图鉴 V2（统一开放大池两阶段概率/多卡组独立画风/数据库驱动卡面样式/抽卡/收藏/交换/升星/觉醒/月白自主策展）统一入口：仅限 QQ 群聊。"
+            "群友图鉴 V2（统一开放大池两阶段概率/多卡组独立画风/数据库驱动卡面样式/抽卡/收藏/交换/升星/觉醒/月白自主策展与单卡编辑）统一入口：仅限 QQ 群聊。"
             "支持 /抽卡、/卡组（开放卡池方格概率图）、/图鉴、/卡、/送卡、/交换、/同意交换、/拒绝交换、/升星、/觉醒、/我的卡、/羁绊 及口语请求；"
-            "同时开放给月白和临雀：deck_inspect_topics(看近期群聊热梗/黑话素材)、deck_create(策展并入库原创风格主题卡组，支持 draw_weight/rarity_rates)、"
-            "deck_rates(调整各卡组基础抽中权重与组内稀有度分布)、style_list/style_save(查看与热更新数据库 card_styles 样式/CSS/HTML模板)、card_update(单卡样式与裁切热微调)、"
+            "月白可直接调用 card_update 编辑任意活跃 V2 卡片的标题/卡名/技能/批注/原话/梗标签/单卡样式微调并清理旧升星悄悄话（不可改稀有度/限量/持有数，S0 绝版老卡默认锁定需临雀授权）；"
+            "同时开放给临雀与月白巡检：deck_inspect_topics(看近期群聊热梗/黑话素材)、deck_create(策展并入库原创风格主题卡组，支持 draw_weight/rarity_rates)、"
+            "deck_rates(调整各卡组基础抽中权重与组内稀有度分布)、style_list/style_save(查看与热更新数据库 card_styles 样式/CSS/HTML模板)、art_redraw(带视觉质检重绘插画)、"
             "deck_seal/deck_open(封箱/开池)、mint_special(把群里共创的好画收录为特典 SSR/UR 卡)。"
         ),
         "inputSchema": {
@@ -3086,7 +3231,9 @@ TOOLS: list[dict[str, Any]] = [
                         "操作类型：draw(从全部开放卡池统一抽一张，不需要传 deck)/charges(查剩余抽卡次数与恢复倒计时)/collection(分页看卡组图鉴或某人跨卡组全卡集)/"
                         "card_search(按人名/稀有度/标签/卡组检索卡片列表)/deck_list(默认 scope='open' 生成开放卡池方格套方格概率图；scope='all' 看全部含封箱与S0)/"
                         "deck_rates(调整卡组基础权重 draw_weight 与组内稀有度概率 rarity_rates)/deck_inspect_topics(查近期群聊热梗素材)/deck_create(策展并创建主题卡组，样式入库)/"
-                        "style_list(查数据库 card_styles 卡面样式)/style_save(新增或热更新卡面样式/CSS/HTML模板并可绑定卡组)/card_update(热更新单卡裁切与局部样式覆盖)/art_redraw(带视觉质检重绘某张卡的插画)/"
+                        "style_list(查数据库 card_styles 卡面样式)/style_save(新增或热更新卡面样式/CSS/HTML模板并可绑定卡组)/"
+                        "card_update(月白可直接编辑活跃卡的标题/卡名/技能/批注/原话/梗标签/单卡样式，并可选清理旧升星悄悄话；自动返回新卡面预览)/"
+                        "art_redraw(带视觉质检重绘某张卡的插画)/"
                         "deck_seal(封箱)/deck_open(开池)/mint_special(收录共创画作特典卡，或传 deck='liaozhai' 收录聊斋志异 SR+ 小事件卡)/view(看某张实体卡面，支持卡组+组内序号)/"
                         "mine(看画自己的卡)/fans(看收藏家)/gift(送卡)/trade(提议换卡)/accept(同意交换)/reject(拒绝交换)/"
                         "star(升星)/awaken(满星觉醒SSR)/remint(重铸新版卡)/bonds(群友羁绊)/help(玩法卡)/opt_out/opt_in/likeness_on/likeness_off"
@@ -3101,12 +3248,13 @@ TOOLS: list[dict[str, Any]] = [
                 "query": {"type": "string", "description": "card_search 关键词（人名、称号、标签、或稀有度如 SSR）"},
                 "only_owned": {"type": "boolean", "description": "card_search 是否仅查自己已拥有的卡"},
                 "ttl_days": {"type": "integer", "description": "deck_create 可选：限时开放天数（自动卡组默认 15 天，手动主题卡组默认永久开放直到封箱）"},
-                "card": {"type": "string", "description": "卡编号（如 '3'）、组内序号或群友名/称号（view/gift/star/awaken/trade/card_update/art_redraw 时必填）"},
+                "card": {"type": "string", "description": "卡编号（如 '118' 或 'No.118'）、组内序号或群友名/称号（view/gift/star/awaken/trade/card_update/art_redraw 时必填）"},
                 "scene": {"type": "string", "description": "art_redraw 可选：覆盖重绘使用的画面描述"},
                 "fix_hint": {"type": "string", "description": "art_redraw 可选：针对上一稿瑕疵的专项修正指令（如 '只画一只单头猫，手自然连在身上'）"},
                 "target": {"type": "string", "description": "对方群友昵称或 QQ 号（gift/trade 时必填）"},
                 "want_card": {"type": "string", "description": "想要换取的对方的卡编号或名字（trade 时必填）"},
-                "note": {"type": "string", "description": "可选：升星(star)悄悄话，或 mint_special 时的卡角批注"},
+                "subject_name": {"type": "string", "description": "card_update 可选：修改卡面展示的人物/卡名"},
+                "note": {"type": "string", "description": "可选：card_update 修改月白写在卡面底部「—— 月白：」后面的那句话（不可传空串 ''，想删旧批注请重写一句新的月白点评）；或升星(star)悄悄话 / mint_special 卡角批注"},
                 "name": {"type": "string", "description": "deck_create / style_save：卡组名称或样式名称"},
                 "subtitle": {"type": "string", "description": "deck_create：副标题"},
                 "theme": {"type": "string", "description": "deck_create：卡组主题说明"},
@@ -3126,20 +3274,22 @@ TOOLS: list[dict[str, Any]] = [
                 "html_template": {"type": "string", "description": "deck_create / style_save：可选，存入数据库的自定义 540×810 卡面 HTML 模板（支持 {{display_name}} / {{hero_html}} / {{skill_name}} 等占位符）"},
                 "style_override": {
                     "type": "object",
-                    "description": "card_update：单卡级覆盖参数 {object_position, accent, accent_secondary, frame_material, badge, custom_css, html_template}，传 {} 清空覆盖",
+                    "description": "card_update 可选：单卡级样式覆盖参数 {object_position, accent, accent_secondary, frame_material, badge, custom_css, html_template}，传 {} 清空覆盖",
                 },
+                "clear_owned_notes": {"type": "boolean", "description": "card_update 可选：传 true 时清理该卡持有人旧的升星悄悄话（配合 clear_owned_notes_keyword 可仅清理含关键词的条）"},
+                "clear_owned_notes_keyword": {"type": "string", "description": "card_update 可选：仅清理包含该关键词的旧升星悄悄话"},
                 "include_archived": {"type": "boolean", "description": "style_list：是否包含已归档样式"},
                 "archived": {"type": "boolean", "description": "style_save：是否将目标样式标记为归档"},
                 "art_style": {"type": "string", "description": "deck_create / style_save：可选，自定义本卡组统一 AI 插画画风词"},
                 "cards": {"type": "array", "description": "deck_create：可选，直接指定选题列表（留空则自动根据群聊记录策展）"},
                 "target_cards": {"type": "integer", "description": "deck_create：目标卡数（默认 10）"},
                 "days": {"type": "integer", "description": "deck_inspect_topics / deck_create：回溯聊天记录天数（默认 21）"},
-                "title": {"type": "string", "description": "mint_special：特典卡标题"},
-                "skill_name": {"type": "string", "description": "mint_special：技能名"},
-                "skill_text": {"type": "string", "description": "mint_special：技能效果"},
-                "rarity": {"type": "string", "description": "mint_special：稀有度（SR/SSR/UR，默认 SSR）"},
-                "quote": {"type": "string", "description": "mint_special：可选原话"},
-                "tags": {"type": "array", "description": "mint_special：可选 2-3 个梗标签"},
+                "title": {"type": "string", "description": "card_update / mint_special：卡片标题/称号"},
+                "skill_name": {"type": "string", "description": "card_update / mint_special：技能名"},
+                "skill_text": {"type": "string", "description": "card_update / mint_special：技能效果文案"},
+                "rarity": {"type": "string", "description": "mint_special：稀有度（SR/SSR/UR，默认 SSR；card_update 不可修改稀有度）"},
+                "quote": {"type": "string", "description": "card_update / mint_special：可选原话（card_update 传 '' 清空）"},
+                "tags": {"type": "array", "description": "card_update / mint_special：可选 2-3 个梗标签（card_update 传 [] 清空）"},
                 "related_ids": {"type": "array", "description": "mint_special：关联群友 QQ 号列表"},
                 "related_names": {"type": "array", "description": "mint_special：关联群友名字列表"},
                 "image_path": {"type": "string", "description": "mint_special：已生成的本地图片路径（如 ~/generated_images/...png）"},

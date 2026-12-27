@@ -528,10 +528,16 @@ def build_image_prompt_v2(
     """
     style = (art_style or "精致的日系插画，细腻光影与柔和氛围，适合做收藏卡的竖幅主图。").strip()
     style_prefix = f"【本卡组统一画风（必须严格遵循）】{style}\n"
+    frame_guard = (
+        "\n【构图与无边框硬性约束】严格竖幅 2:3 满出血构图（画面直抵四角边缘），"
+        "严禁在图片四周绘制任何装饰性花纹画框、金边外框、卡片外框、暗角边框、水印、牌匾书法、乱码文字或参考图色卡；"
+        "确保所有人物与动物的头部、四肢、五指及衣袖连接自然完整。"
+    )
     if is_relic:
         return (
             f"{scene}\n{style_prefix}"
             "画面聚焦于这件极具故事感的主题物品与氛围道具，精致特写构图，不要出现任何无关人物、真实人脸、文字、号码或链接。"
+            f"{frame_guard}"
         )
 
     parts: list[str] = []
@@ -550,12 +556,13 @@ def build_image_prompt_v2(
 
     if parts:
         ref_clause = "；".join(parts) + "。只绘制上述与本卡直接相关的角色，严禁加入任何其他无关人物，也不要出现文字、号码或链接。"
-        return f"{scene}\n{style_prefix}{ref_clause}"
+        return f"{scene}\n{style_prefix}{ref_clause}{frame_guard}"
 
     return (
         f"{scene}\n{style_prefix}"
         "以与本卡直接相关的象征物、动物、器物或叙事场景作为唯一画面主体，严禁出现任何无关人物或画师本人，"
         "画面中不要出现任何文字、真实人物的脸、号码或链接。"
+        f"{frame_guard}"
     )
 
 

@@ -1186,6 +1186,8 @@ async def resolve_card_art_refs(
     card: Card,
     *,
     allow_avatar_fallback: bool = True,
+    extra_ref_names: list[str] | None = None,
+    scene_hint: str = "",
 ) -> dict[str, Any]:
     """Resolve subject-only art reference images & unified deck art style for ANY illustrated card.
 
@@ -1194,6 +1196,9 @@ async def resolve_card_art_refs(
     2. Only characters directly related to this card appear (never uninvited persona/strangers).
     3. Per related character: prefer registered portrait first; if absent, fall back to QQ avatar.
        Respects `opted_out` and `likeness_denied` privacy flags strictly.
+    4. Pure `relic` cards default to still-life props (`refs=[]`), UNLESS `extra_ref_names` is passed
+       or `scene_hint` explicitly names one of `related_names` (so character-featuring relics like
+       `No.116` still receive their true character portrait instead of hallucinating!).
     """
     deck = service.store.deck(group_id, card.deck_id) if card.deck_id else None
     if deck is None and card.base_card:
@@ -1203,67 +1208,85 @@ async def resolve_card_art_refs(
     style_meta = deck_style_meta(deck, STYLE_CATALOG)
     art_style = str(style_meta["art_style"])
 
-    is_relic = card.effective_type == KIND_RELIC
+    raw_is_relic = card.effective_type == KIND_RELIC
     refs: list[Path] = []
     portrait_names: list[str] = []
     avatar_names: list[str] = []
     has_self_ref = False
 
-    if not is_relic:
-        opted_out = service.store.opted_out(group_id)
-        participants: list[tuple[str, str]] = []
-        seen_ids: set[str] = set()
+    opted_out = service.store.opted_out(group_id)
+    participants: list[tuple[str, str]] = []
+    seen_ids: set[str] = set()
+    scene_low = (scene_hint or card.art_prompt or "").lower()
 
-        rel_ids = list(card.related_ids or ())
-        rel_names = list(card.related_names or ())
+    rel_ids = list(card.related_ids or ())
+    rel_names = list(card.related_names or ())
+    if not raw_is_relic:
         if not rel_ids and card.subject_id:
             rel_ids = [card.subject_id]
             rel_names = [card.subject_name] if card.subject_name else []
         elif not rel_ids and card.cast_ids:
             rel_ids = list(card.cast_ids)
 
-        for idx, raw_id in enumerate(rel_ids):
-            cid = canonical_user_id(raw_id)
-            if not cid or cid in seen_ids:
+    for idx, raw_id in enumerate(rel_ids):
+        cid = canonical_user_id(raw_id)
+        if not cid or cid in seen_ids:
+            continue
+        seen_ids.add(cid)
+        cname = (
+            clean_display_name(rel_names[idx])
+            if idx < len(rel_names) and clean_display_name(rel_names[idx])
+            else (clean_display_name(card.subject_name) if idx == 0 else cid)
+        )
+        if raw_is_relic:
+            # On relic cards, only pull a related character ref if the scene explicitly mentions them
+            core_tok = _DEV_PAREN_RE.sub("", cname)
+            core_tok = re.sub(r"^(?:BOT|BUG)\s*", "", core_tok, flags=re.I).strip().lower()
+            if not core_tok or len(core_tok) < 2 or core_tok not in scene_low:
                 continue
-            seen_ids.add(cid)
-            cname = (
-                clean_display_name(rel_names[idx])
-                if idx < len(rel_names) and clean_display_name(rel_names[idx])
-                else (clean_display_name(card.subject_name) if idx == 0 else cid)
-            )
-            participants.append((cid, cname))
-            if len(participants) >= 2:
-                break
+        participants.append((cid, cname))
+        if len(participants) >= 2:
+            break
 
-        for cid, cname in participants:
-            if cid in opted_out or service.store.likeness_denied(group_id, cid):
-                continue
-            if cid.lower() in {"bot_yuebai", "self"} or cname.strip().lower() == (service.persona_name or "").strip().lower():
-                continue
-            portrait_p = service._find_portrait(cname, uid=cid)
-            if portrait_p is not None and portrait_p.is_file():
-                if portrait_p not in refs:
-                    refs.append(portrait_p)
-                    portrait_names.append(cname)
-                continue
-            if allow_avatar_fallback and hasattr(service, "_find_avatar_path"):
-                av_p = await service._find_avatar_path(cid)
-                if av_p is not None and av_p.is_file() and av_p not in refs:
-                    refs.append(av_p)
-                    avatar_names.append(cname)
+    for cid, cname in participants:
+        if cid in opted_out or service.store.likeness_denied(group_id, cid):
+            continue
+        if cid.lower() in {"bot_yuebai", "self"} or cname.strip().lower() == (service.persona_name or "").strip().lower():
+            continue
+        portrait_p = service._find_portrait(cname, uid=cid)
+        if portrait_p is not None and portrait_p.is_file():
+            if portrait_p not in refs:
+                refs.append(portrait_p)
+                portrait_names.append(cname)
+            continue
+        if allow_avatar_fallback and hasattr(service, "_find_avatar_path"):
+            av_p = await service._find_avatar_path(cid)
+            if av_p is not None and av_p.is_file() and av_p not in refs:
+                refs.append(av_p)
+                avatar_names.append(cname)
 
-        # Attach persona portrait ONLY when persona (月白) herself is genuinely a subject of this card
-        if card_features_persona(card, service.persona_name):
-            self_portrait = service.amkr.find_portrait(service.persona_name)
-            if self_portrait and self_portrait.is_file() and self_portrait not in refs:
-                refs.append(self_portrait)
-                has_self_ref = True
+    # Optional explicit character ref names (used by `art_redraw` on legacy cards missing related_ids)
+    for raw_name in (extra_ref_names or []):
+        cname = clean_display_name(str(raw_name or "").strip())
+        if not cname or len(refs) >= 3:
+            continue
+        portrait_p = service._find_portrait(cname)
+        if portrait_p is not None and portrait_p.is_file() and portrait_p not in refs:
+            refs.append(portrait_p)
+            portrait_names.append(cname)
+
+    # Attach persona portrait ONLY when persona (月白) herself is genuinely a subject of this card
+    if not raw_is_relic and card_features_persona(card, service.persona_name):
+        self_portrait = service.amkr.find_portrait(service.persona_name)
+        if self_portrait and self_portrait.is_file() and self_portrait not in refs:
+            refs.append(self_portrait)
+            has_self_ref = True
 
     return {
         "deck": deck,
         "art_style": art_style,
-        "is_relic": is_relic,
+        "is_relic": raw_is_relic,
+        "use_relic_prompt": raw_is_relic and not refs,
         "refs": refs,
         "portrait_names": portrait_names,
         "avatar_names": avatar_names,
@@ -1423,6 +1446,7 @@ async def paint_deck_art(
     force_redraw: bool = False,
     scene_override: str = "",
     fix_hint: str = "",
+    extra_ref_names: list[str] | None = None,
 ) -> bool:
     """Paint one themed-deck / bots / liaozhai illustration (`kind='deck_art'`) with unified style, subject refs & vision QC."""
     group_id = str(job["group_id"])
@@ -1430,14 +1454,22 @@ async def paint_deck_art(
     if card is None or ((card.art or "").strip() and not force_redraw):
         return True
 
-    plan = await resolve_card_art_refs(service, group_id, card, allow_avatar_fallback=True)
+    scene = (scene_override or card.art_prompt or "").strip()
+    plan = await resolve_card_art_refs(
+        service,
+        group_id,
+        card,
+        allow_avatar_fallback=True,
+        extra_ref_names=extra_ref_names,
+        scene_hint=scene,
+    )
     deck = plan["deck"]
     art_style = plan["art_style"]
 
-    scene = (scene_override or card.art_prompt or "").strip()
     if not scene:
         scene = f"以《{deck.name if deck else '群友图鉴'}》为主题，围绕「{card.title}」与「{card.skill_name}」创作一幅极具故事感的收藏卡主图。"
 
+    use_relic_prompt = bool(plan.get("use_relic_prompt", plan["is_relic"]))
     prompt = build_image_prompt_v2(
         scene,
         art_style=art_style,
@@ -1445,7 +1477,7 @@ async def paint_deck_art(
         has_self_ref=plan["has_self_ref"],
         likeness_names=plan["portrait_names"],
         avatar_names=plan["avatar_names"],
-        is_relic=plan["is_relic"],
+        is_relic=use_relic_prompt,
     )
     art_bytes, qc_meta = await generate_checked_image(
         service,
@@ -1454,7 +1486,7 @@ async def paint_deck_art(
         reference_paths=plan["refs"],
         card_label=card.label,
         card_title=card.title,
-        is_relic=plan["is_relic"],
+        is_relic=use_relic_prompt,
         extra_fix_hint=fix_hint,
     )
     if not art_bytes:
