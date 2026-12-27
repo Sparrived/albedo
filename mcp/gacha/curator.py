@@ -7,6 +7,7 @@ Supports BOTH:
 
 from __future__ import annotations
 
+import inspect
 import logging
 import os
 import re
@@ -33,7 +34,14 @@ from .members import (
     recent_lines,
     user_interaction_counts,
 )
-from .renderer import ACTIVE_LAYOUTS, STYLE_CATALOG, deck_style_meta, extract_hue, resolve_deck_style_config
+from .renderer import (
+    ACTIVE_LAYOUTS,
+    STYLE_CATALOG,
+    deck_style_meta,
+    extract_hue,
+    resolve_art_canvas,
+    resolve_deck_style_config,
+)
 from .store import (
     DECK_KIND_CORE,
     DECK_KIND_THEMED,
@@ -555,6 +563,7 @@ async def sync_bots_pool(
                 break
             needs_art = rarity in ("SR", "SSR")
             bots_art_style = str(deck_style_meta(bots_deck, STYLE_CATALOG)["art_style"])
+            bots_canvas = resolve_art_canvas(bots_deck, card_kind=KIND_MEMBER)
             sys_p, usr_p = build_card_prompt_v2(
                 deck_name=bots_deck.name,
                 deck_theme=bots_deck.theme,
@@ -571,6 +580,7 @@ async def sync_bots_pool(
                 likeness=has_likeness,
                 ref_mode="portrait" if has_likeness else "symbolic",
                 art_style=bots_art_style,
+                art_canvas=bots_canvas if needs_art else None,
             )
             raw = await service.amkr.chat(sys_p, usr_p)
             parsed = parse_card_text_v2(raw, source_lines=bot.lines)
@@ -1086,6 +1096,7 @@ async def create_and_warm_deck(
                     ref_mode = "portrait"
                 elif bare_qq_uid(primary_id):
                     ref_mode = "avatar"
+            deck_canvas = resolve_art_canvas(deck, card_kind=card_type)
             sys_p, usr_p = build_card_prompt_v2(
                 deck_name=deck.name,
                 deck_theme=deck.theme or deck.name,
@@ -1099,6 +1110,7 @@ async def create_and_warm_deck(
                 likeness=has_likeness,
                 ref_mode=ref_mode,
                 art_style=style_meta["art_style"],
+                art_canvas=deck_canvas if needs_art else None,
             )
             parsed = parse_card_text_v2(await service.amkr.chat(sys_p, usr_p), source_lines=sample_lines)
             if parsed is None:
@@ -1282,9 +1294,11 @@ async def resolve_card_art_refs(
             refs.append(self_portrait)
             has_self_ref = True
 
+    art_canvas = resolve_art_canvas(deck, card)
     return {
         "deck": deck,
         "art_style": art_style,
+        "art_canvas": art_canvas,
         "is_relic": raw_is_relic,
         "use_relic_prompt": raw_is_relic and not refs,
         "refs": refs,
@@ -1292,6 +1306,16 @@ async def resolve_card_art_refs(
         "avatar_names": avatar_names,
         "has_self_ref": has_self_ref,
     }
+
+
+def _supports_kwarg(fn: Any, kw: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return kw in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
 
 
 async def generate_checked_image(
@@ -1303,16 +1327,16 @@ async def generate_checked_image(
     card_label: str = "",
     card_title: str = "",
     is_relic: bool = False,
+    art_canvas: dict[str, Any] | None = None,
     extra_fix_hint: str = "",
     max_attempts: int | None = None,
 ) -> tuple[bytes | None, dict[str, Any]]:
-    """Generate a card illustration with automatic vision QC and feedback-guided redraw on glaring defects.
+    """Generate a card illustration with slot-matched aspect size, automatic vision QC, and feedback-guided redraw.
 
+    - Passes `size` matching `art_canvas` (`1536x1024` landscape / `1024x1024` square / `1024x1536` portrait)
+      so generated art fits the card layout's actual display box without heavy cropping.
     - Fail-open if vision QC is disabled, unconfigured, or transiently unavailable.
-    - Rejects severe anatomical/artifact defects (e.g. multi-headed animals, disembodied limbs, gibberish text)
-      and retries with targeted corrective instructions up to `ART_QC_MAX_ATTEMPTS` times.
-    - Returns `(None, qc_meta)` if every attempt produces a catastrophic defect (`score < ART_QC_MIN_FALLBACK_SCORE`),
-      allowing `art_beat` to retry cleanly rather than permanently locking in a broken illustration.
+    - Rejects severe anatomical/artifact/aspect defects and retries with targeted corrective instructions.
     """
     qc_enabled = bool(getattr(service, "art_qc_enabled", ART_QC_ENABLED))
     attempts_cap = max(1, int(max_attempts or getattr(service, "art_qc_max_attempts", ART_QC_MAX_ATTEMPTS)))
@@ -1331,8 +1355,16 @@ async def generate_checked_image(
     best_qc: dict[str, Any] = {}
     history: list[dict[str, Any]] = []
 
+    gen_fn = service.amkr.generate_image
+    canvas_size = str((art_canvas or {}).get("size") or "").strip()
+    gen_accepts_size = bool(canvas_size) and _supports_kwarg(gen_fn, "size")
+    review_accepts_canvas = bool(art_canvas) and can_qc and _supports_kwarg(review_fn, "art_canvas")
+
     for attempt in range(1, attempts_cap + 1):
-        img_bytes = await service.amkr.generate_image(cur_prompt, reference_paths=reference_paths)
+        gen_kwargs: dict[str, Any] = {"reference_paths": reference_paths}
+        if gen_accepts_size:
+            gen_kwargs["size"] = canvas_size
+        img_bytes = await gen_fn(cur_prompt, **gen_kwargs)
         if not img_bytes:
             history.append({"attempt": attempt, "error": "generate_failed"})
             continue
@@ -1340,12 +1372,14 @@ async def generate_checked_image(
         if not can_qc:
             return img_bytes, {"enabled": False, "attempts": attempt, "passed": True}
 
-        qc = await review_fn(
-            img_bytes,
-            expected_scene=scene,
-            card_title=card_title,
-            is_relic=is_relic,
-        )
+        rev_kwargs: dict[str, Any] = {
+            "expected_scene": scene,
+            "card_title": card_title,
+            "is_relic": is_relic,
+        }
+        if review_accepts_canvas:
+            rev_kwargs["art_canvas"] = art_canvas
+        qc = await review_fn(img_bytes, **rev_kwargs)
         if not isinstance(qc, dict):
             return img_bytes, {
                 "enabled": True,
@@ -1470,6 +1504,7 @@ async def paint_deck_art(
         scene = f"以《{deck.name if deck else '群友图鉴'}》为主题，围绕「{card.title}」与「{card.skill_name}」创作一幅极具故事感的收藏卡主图。"
 
     use_relic_prompt = bool(plan.get("use_relic_prompt", plan["is_relic"]))
+    art_canvas = plan.get("art_canvas") or resolve_art_canvas(deck, card)
     prompt = build_image_prompt_v2(
         scene,
         art_style=art_style,
@@ -1478,6 +1513,7 @@ async def paint_deck_art(
         likeness_names=plan["portrait_names"],
         avatar_names=plan["avatar_names"],
         is_relic=use_relic_prompt,
+        art_canvas=art_canvas,
     )
     art_bytes, qc_meta = await generate_checked_image(
         service,
@@ -1487,6 +1523,7 @@ async def paint_deck_art(
         card_label=card.label,
         card_title=card.title,
         is_relic=use_relic_prompt,
+        art_canvas=art_canvas,
         extra_fix_hint=fix_hint,
     )
     if not art_bytes:
@@ -1499,6 +1536,8 @@ async def paint_deck_art(
         "deck_id": deck.deck_id if deck else "",
         "deck_style_id": deck.style_id if deck else "",
         "art_style": art_style,
+        "art_aspect": art_canvas.get("aspect", ""),
+        "art_size": art_canvas.get("size", ""),
         "portrait_names": list(plan["portrait_names"]),
         "avatar_names": list(plan["avatar_names"]),
         "has_self_ref": bool(plan["has_self_ref"]),

@@ -2966,6 +2966,7 @@ class GachaService:
         )
         uses_likeness = bool(plan["portrait_names"] or plan["avatar_names"])
 
+        art_canvas = plan.get("art_canvas")
         raw = await self.amkr.chat(
             build_awaken_prompt(
                 owner=owner_name,
@@ -2976,6 +2977,7 @@ class GachaService:
                 likeness=bool(plan["portrait_names"]),
                 ref_mode=ref_mode,
                 art_style=plan["art_style"],
+                art_canvas=art_canvas,
             ),
             "（请输出觉醒卡 JSON）",
         )
@@ -2991,6 +2993,7 @@ class GachaService:
             likeness_names=plan["portrait_names"],
             avatar_names=plan["avatar_names"],
             is_relic=plan["is_relic"],
+            art_canvas=art_canvas,
         )
         art_bytes, qc_meta = await generate_checked_image(
             self,
@@ -3000,6 +3003,7 @@ class GachaService:
             card_label=base.label,
             card_title=aw.title,
             is_relic=plan["is_relic"],
+            art_canvas=art_canvas,
         )
         if not art_bytes:
             return False
@@ -3038,6 +3042,8 @@ class GachaService:
                 "deck_id": base.deck_id,
                 "deck_style_id": plan["deck"].style_id if plan.get("deck") else "",
                 "art_style": plan["art_style"],
+                "art_aspect": (art_canvas or {}).get("aspect", ""),
+                "art_size": (art_canvas or {}).get("size", ""),
                 "portrait_names": list(plan["portrait_names"]),
                 "avatar_names": list(plan["avatar_names"]),
                 "has_self_ref": bool(plan["has_self_ref"]),
@@ -3073,6 +3079,7 @@ class GachaService:
         if card is None or (card.art or "").strip():
             return True
         plan = await resolve_card_art_refs(self, group_id, card, allow_avatar_fallback=True)
+        art_canvas = plan.get("art_canvas")
         scene = parse_scene(
             await self.amkr.chat(
                 build_scene_prompt(
@@ -3081,6 +3088,7 @@ class GachaService:
                     cast=len(card.cast_ids) or len(card.related_ids) or 3,
                     art_style=plan["art_style"],
                     related_names=list(card.related_names),
+                    art_canvas=art_canvas,
                 ),
                 "（请输出画面描述）",
             )
@@ -3095,6 +3103,7 @@ class GachaService:
             likeness_names=plan["portrait_names"],
             avatar_names=plan["avatar_names"],
             is_relic=False,
+            art_canvas=art_canvas,
         )
         art_bytes, qc_meta = await generate_checked_image(
             self,
@@ -3104,6 +3113,7 @@ class GachaService:
             card_label=card.label,
             card_title=card.title,
             is_relic=False,
+            art_canvas=art_canvas,
         )
         if not art_bytes:
             return False
@@ -3118,6 +3128,8 @@ class GachaService:
                 "deck_id": card.deck_id,
                 "deck_style_id": plan["deck"].style_id if plan.get("deck") else "",
                 "art_style": plan["art_style"],
+                "art_aspect": (art_canvas or {}).get("aspect", ""),
+                "art_size": (art_canvas or {}).get("size", ""),
                 "portrait_names": list(plan["portrait_names"]),
                 "avatar_names": list(plan["avatar_names"]),
                 "has_self_ref": bool(plan["has_self_ref"]),

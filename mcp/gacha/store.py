@@ -47,6 +47,8 @@ KIND_AWAKENED = "awakened"
 KIND_DUO = "duo"
 KIND_RELIC = "relic"
 KIND_SPECIAL = "special"
+KIND_PERSONAL_SP = "personal_sp"
+KIND_SSP_UPGRADE = "ssp_upgrade"
 
 DECK_KIND_LEGACY = "legacy"
 DECK_KIND_CORE = "core"
@@ -517,7 +519,8 @@ BUILTIN_PERMANENT_STYLES: tuple[dict[str, Any], ...] = (
             "emblem": "",
             "swatch": "linear-gradient(135deg, #10193a, #243b7a, #f2c86b)",
             "swatch_fg": "#ffffff",
-            "art_style": "精致日系插画，深邃夜色与鎏金月光的柔和冷暖光晕，精致细节，竖幅收藏卡主图",
+            "art_style": "精致日系插画，深邃夜色与鎏金月光的柔和冷暖光晕，精致细节，横幅收藏卡主图",
+            "art_aspect": "landscape_3_2",
         },
         "custom_css": "",
         "html_template": "",
@@ -541,7 +544,8 @@ BUILTIN_PERMANENT_STYLES: tuple[dict[str, Any], ...] = (
             "emblem": "◈",
             "swatch": "linear-gradient(135deg, #070f1f, #112442, #38bdf8)",
             "swatch_fg": "#ffffff",
-            "art_style": "精致赛博机能日系插画，霓虹青紫与电光星辉、干净利落的科技幻想光影，竖幅收藏卡主图",
+            "art_style": "精致赛博机能日系插画，霓虹青紫与电光星辉、干净利落的科技幻想光影，横幅收藏卡主图",
+            "art_aspect": "landscape_3_2",
         },
         "custom_css": "",
         "html_template": "",
@@ -565,7 +569,8 @@ BUILTIN_PERMANENT_STYLES: tuple[dict[str, Any], ...] = (
             "emblem": "❖",
             "swatch": "linear-gradient(135deg, #091b1d, #153638, #f0c66c)",
             "swatch_fg": "#ffffff",
-            "art_style": "新中式奇谭志异厚涂插画，青灯墨韵、幽微金光与电影感叙事氛围，复古画卷收藏卡主图",
+            "art_style": "新中式奇谭志异厚涂插画，青灯墨韵、幽微金光与电影感叙事氛围，横幅复古画卷收藏卡主图",
+            "art_aspect": "landscape_3_2",
         },
         "custom_css": "",
         "html_template": "",
@@ -1925,14 +1930,14 @@ class GachaStore:
                 """SELECT DISTINCT aj.card_id
                 FROM art_jobs aj
                 JOIN cards c ON c.card_id = aj.card_id
-                WHERE aj.group_id = ? AND aj.kind != ? AND aj.status IN ('pending', 'failed')
+                WHERE aj.group_id = ? AND aj.kind NOT IN (?, ?) AND aj.status IN ('pending', 'failed')
                   AND c.art = ''""",
-                (group_id, KIND_AWAKENED),
+                (group_id, KIND_AWAKENED, KIND_SSP_UPGRADE),
             ).fetchall()
         return {str(r[0]) for r in rows if r[0]}
 
     def visible_cards(self, group_id: str, viewer_id: str, *, deck_id: str = "") -> list[Card]:
-        """某人在图鉴里看得到的卡：别人专属的觉醒卡、未持有的休眠卡与尚未画完插画的卡不算进收集目标。"""
+        """某人在图鉴里看得到的卡：别人专属的觉醒卡/个人SP卡、未持有的休眠卡与尚未画完插画的卡不算进收集目标。"""
         mine = {item.card.card_id for item in self.collection(group_id, viewer_id)}
         unpainted = self.unpainted_art_card_ids(group_id)
         pool = self.cards(group_id, deck_id=deck_id)
@@ -1940,6 +1945,7 @@ class GachaStore:
             card
             for card in pool
             if (card.kind != KIND_AWAKENED or card.card_id in mine)
+            and (card.kind != KIND_PERSONAL_SP or card.subject_id == viewer_id or card.card_id in mine)
             and (not card.dormant or card.card_id in mine)
             and (card.card_id not in unpainted or card.card_id in mine)
         ]
@@ -2076,6 +2082,110 @@ class GachaStore:
                         card_id,
                     ),
                 )
+
+    _EDITABLE_CARD_COLUMNS: dict[str, bool] = {
+        "subject_name": False,
+        "title": False,
+        "skill_name": False,
+        "skill_text": False,
+        "note": False,
+        "quote": False,
+        "tags": True,
+        "style_override": True,
+    }
+
+    def edit_card_fields(
+        self,
+        group_id: str,
+        card_id: str,
+        *,
+        patch: dict[str, Any],
+    ) -> Card | None:
+        """Edit whitelisted editorial/visual fields of an existing card in place (preserving no, rarity, supply, copies, stars)."""
+        assignments: list[str] = []
+        values: list[Any] = []
+        for col, is_json in self._EDITABLE_CARD_COLUMNS.items():
+            if col not in patch:
+                continue
+            assignments.append(f"{col} = ?")
+            values.append(_json_dumps(patch[col]) if is_json else patch[col])
+        if not assignments:
+            return self.card(group_id, card_id)
+        values.extend([group_id, card_id])
+        with self._connect() as conn:
+            conn.execute(
+                f"UPDATE cards SET {', '.join(assignments)} WHERE group_id = ? AND card_id = ?",
+                tuple(values),
+            )
+        return self.card(group_id, card_id)
+
+    def clear_card_owned_notes(
+        self,
+        group_id: str,
+        card_id: str,
+        *,
+        keyword: str = "",
+    ) -> int:
+        """Clear (all or keyword-matching) star-up whispers stored on holders' owned rows for a card."""
+        kw = str(keyword or "").strip().lower()
+        updated = 0
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT owner_id, notes FROM owned WHERE group_id = ? AND card_id = ?",
+                (group_id, card_id),
+            ).fetchall()
+            for r in rows:
+                cur_notes = _json_list(r["notes"])
+                if not cur_notes:
+                    continue
+                if kw:
+                    new_notes = [n for n in cur_notes if kw not in str(n).lower()]
+                else:
+                    new_notes = []
+                if new_notes != cur_notes:
+                    conn.execute(
+                        "UPDATE owned SET notes = ? WHERE group_id = ? AND owner_id = ? AND card_id = ?",
+                        (_json_dumps(new_notes), group_id, str(r["owner_id"]), card_id),
+                    )
+                    updated += 1
+        return updated
+
+    def personal_sp_card(self, group_id: str, deck_id: str, subject_id: str) -> Card | None:
+        """查询某玩家在指定卡组中唯一的个人专属 SP/SSP 卡。"""
+        with self._connect() as conn:
+            row = conn.execute(
+                """SELECT * FROM cards
+                WHERE group_id = ? AND deck_id = ? AND subject_id = ? AND kind = ?
+                ORDER BY no ASC LIMIT 1""",
+                (group_id, deck_id, subject_id, KIND_PERSONAL_SP),
+            ).fetchone()
+        return Card.from_row(row) if row else None
+
+    def upgrade_card_rarity(
+        self,
+        group_id: str,
+        card_id: str,
+        *,
+        rarity: str,
+        title: str | None = None,
+        tags: list[str] | None = None,
+    ) -> Card | None:
+        """原地升级卡片稀有度（例如满 3★ 的元旦专属 SP 卡自动进阶为 SSP），保留编号、星级、份数与悄悄话。"""
+        assignments = ["rarity = ?"]
+        values: list[Any] = [str(rarity).strip().upper()]
+        if title is not None and title.strip():
+            assignments.append("title = ?")
+            values.append(title.strip()[:32])
+        if tags is not None:
+            assignments.append("tags = ?")
+            values.append(_json_dumps([str(t).strip()[:16] for t in tags if str(t).strip()][:4]))
+        values.extend([group_id, card_id])
+        with self._connect() as conn:
+            conn.execute(
+                f"UPDATE cards SET {', '.join(assignments)} WHERE group_id = ? AND card_id = ?",
+                tuple(values),
+            )
+        return self.card(group_id, card_id)
 
     def upsert_bond(
         self,
@@ -2254,7 +2364,9 @@ class GachaStore:
         base = [
             card
             for card in raw
-            if card.kind != KIND_AWAKENED and not card.dormant and card.card_id not in unpainted
+            if card.kind not in {KIND_AWAKENED, KIND_PERSONAL_SP}
+            and not card.dormant
+            and card.card_id not in unpainted
         ]
         if not exclude_owned_limited_for or not base:
             return base

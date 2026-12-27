@@ -464,7 +464,7 @@ class AMKRClient:
         prompt: str,
         *,
         reference_paths: list[Path] | None = None,
-        size: str = "1024x1536",
+        size: str = "1536x1024",
         timeout: float = 150.0,
     ) -> bytes | None:
         if not self.configured:
@@ -552,6 +552,7 @@ class AMKRClient:
         expected_scene: str,
         card_title: str = "",
         is_relic: bool = False,
+        art_canvas: dict[str, Any] | None = None,
         timeout: float = 45.0,
     ) -> dict[str, Any] | None:
         """Vision quality check for a generated card illustration.
@@ -562,18 +563,30 @@ class AMKRClient:
         if not self.configured or not self.vision_task or not image_bytes:
             return None
 
-        # Downscale preview to lightweight JPEG (~50-80 KB) and inspect aspect ratio
+        # Downscale preview to lightweight JPEG (~50-80 KB) and validate aspect ratio against card's real slot
         mime = "image/png"
         encoded_bytes = image_bytes
         aspect_issue = ""
+        aspect_fix = ""
+        canvas = art_canvas or {}
+        min_r = float(canvas.get("min_ratio") or 0.0)
+        max_r = float(canvas.get("max_ratio") or 0.0)
+        canvas_label = str(canvas.get("label") or "")
+        canvas_framing = str(canvas.get("prompt_framing") or "")
         try:
             from io import BytesIO
             from PIL import Image
 
             with Image.open(BytesIO(image_bytes)) as im:
                 orig_w, orig_h = im.size
-                if max(orig_w, orig_h) >= 512 and (orig_w / max(1, orig_h)) > 0.88:
-                    aspect_issue = f"画面比例偏方/偏横（{orig_w}x{orig_h}，非 2:3 竖幅满构图），放进竖版卡槽会裁切主体"
+                if max(orig_w, orig_h) >= 512 and min_r > 0 and max_r > 0:
+                    ratio = orig_w / max(1, orig_h)
+                    if ratio < min_r or ratio > max_r:
+                        aspect_issue = (
+                            f"画面比例与卡面插画区不匹配（实际 {orig_w}x{orig_h}，比例 {ratio:.2f}；"
+                            f"本卡需要 {canvas_label or f'{min_r:.2f}~{max_r:.2f}'}），进框会严重裁切主体"
+                        )
+                        aspect_fix = canvas_framing or f"必须严格按照 {canvas_label} 构图并铺满画布。"
                 im = im.convert("RGB")
                 if max(im.size) > 768:
                     im.thumbnail((768, 768))
@@ -669,8 +682,8 @@ class AMKRClient:
                 issues = [aspect_issue, *issues][:5]
                 ok_val = False
                 score = min(score, 5)
-                if "竖幅" not in fix_hint_val:
-                    fix_hint_val = ("必须严格使用竖幅 2:3 全出血构图，画面直抵四角，不要方图或留框。" + fix_hint_val)[:240]
+                if aspect_fix and aspect_fix[:10] not in fix_hint_val:
+                    fix_hint_val = (aspect_fix + " " + fix_hint_val).strip()[:240]
             return {
                 "ok": ok_val,
                 "score": score,

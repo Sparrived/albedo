@@ -254,8 +254,9 @@ def build_awaken_prompt(
     likeness: bool = False,
     ref_mode: str = "",
     art_style: str = "",
+    art_canvas: dict[str, Any] | None = None,
 ) -> str:
-    """觉醒卡的卡面与画面。支持 portrait / avatar / symbolic 三档参考模式并锁定所属卡组画风。"""
+    """觉醒卡的卡面与画面。支持 portrait / avatar / symbolic 三档参考模式，锁定所属卡组画风与实际插画槽比例。"""
     mode = ref_mode or ("portrait" if likeness else "symbolic")
     bounds = (
         _LIKENESS_BOUNDS
@@ -263,11 +264,17 @@ def build_awaken_prompt(
         else (_AVATAR_REF_BOUNDS if mode == "avatar" else _ART_BOUNDS)
     )
     style_hint = f"本卡所属卡组统一画风：{art_style}（scene 的氛围与色调必须贴合该画风）。\n" if art_style else ""
+    canvas_hint = (
+        f"本卡插画展示区构图要求：{art_canvas['scene_hint']}。\n"
+        if art_canvas and art_canvas.get("scene_hint")
+        else ""
+    )
     return (
         "【觉醒】\n"
         f"群友「{owner}」把你画的卡 {card_name}「{title}」收集到了三星，现在要让它觉醒成一张 SSR 超级卡。"
         "这张觉醒卡只属于他一个人，你会专门为它画一张插画。" + _HER_VOICE
         + style_hint
+        + canvas_hint
         + "要写：\n"
         f"- title：觉醒后的称号，{MAX_TITLE} 字以内，从原来的「{title}」升华而来；\n"
         f"- skill_name：觉醒技能名，{MAX_SKILL_NAME} 字以内；原技能是「{skill}」；\n"
@@ -297,14 +304,28 @@ def parse_awaken(text: str) -> AwakenText | None:
     )
 
 
-def build_scene_prompt(*, title: str, quote: str, cast: int, art_style: str = "", related_names: list[str] | None = None) -> str:
+def build_scene_prompt(
+    *,
+    title: str,
+    quote: str,
+    cast: int,
+    art_style: str = "",
+    related_names: list[str] | None = None,
+    art_canvas: dict[str, Any] | None = None,
+) -> str:
     style_hint = f"本卡所属卡组统一画风：{art_style}（色调与氛围必须与该画风一致）。\n" if art_style else ""
     cast_hint = f"关联角色：{'、'.join(related_names[:3])}（只画与本事件直接相关的角色或象征物，严禁加入无关人物或月白）。\n" if related_names else ""
+    canvas_hint = (
+        f"本卡插画展示区构图要求：{art_canvas['scene_hint']}。\n"
+        if art_canvas and art_canvas.get("scene_hint")
+        else ""
+    )
     return (
         "【给名场面画插画】\n"
         f"群里的名场面「{title}」，名场面里最有代表性的一句话是「{quote}」，一共有 {cast} 个人在接梗。"
         + style_hint
         + cast_hint
+        + canvas_hint
         + f"你要为这张 UR 名场面卡画一张插画。写出这张插画画什么，{MAX_SCENE} 字以内，"
         "写清楚场景、构图、光线和氛围，要让在场的人一眼认出是那天的事。\n" + _ART_BOUNDS + "只输出画面描述本身，不要引号、不要解释。\n\n" + _SAFETY
     )
@@ -323,7 +344,7 @@ def image_prompt(
     避免附带无关参考图导致生图主体被月白覆盖。
     """
     her = f"画面中的「{persona_name}」严格按她本人的人物参考图绘制；" if has_reference else ""
-    style = "画风：精致的日系插画，夜色与月光的冷色调，柔和的光晕，适合做收藏卡的竖幅主图。"
+    style = "画风：精致的日系插画，夜色与月光的冷色调，柔和的光晕，适合做收藏卡的横幅主图。"
     if likeness_name:
         return (
             f"{scene}\n{style}{her}画面主角「{likeness_name}」严格按附带的人物参考图绘制；"
@@ -406,6 +427,7 @@ def build_card_prompt_v2(
     likeness: bool = False,
     ref_mode: str = "",
     art_style: str = "",
+    art_canvas: dict[str, Any] | None = None,
 ) -> tuple[str, str]:
     """V2 theme-aware card prompt supporting member / duo / relic / moment / special cards."""
     type_guide = {
@@ -426,9 +448,15 @@ def build_card_prompt_v2(
             else (_AVATAR_REF_BOUNDS if mode == "avatar" else _ART_BOUNDS)
         )
         style_line = f"本卡组统一插画画风：{art_style}（scene 必须贴合此统一画风）。\n" if art_style else ""
+        canvas_line = (
+            f"本卡插画展示区构图要求：{art_canvas['scene_hint']}。\n"
+            if art_canvas and art_canvas.get("scene_hint")
+            else ""
+        )
         scene_field = (
             f"- scene：为这张 {rarity} 卡专门画一张主题插画的画面描述，{MAX_SCENE} 字以内，写清场景、构图、光线与氛围。\n"
             + style_line
+            + canvas_line
             + art_bounds
         )
         scene_json = ', "scene": ""'
@@ -520,16 +548,39 @@ def build_image_prompt_v2(
     likeness_names: list[str] | None = None,
     avatar_names: list[str] | None = None,
     is_relic: bool = False,
+    art_canvas: dict[str, Any] | None = None,
 ) -> str:
-    """Universal deck-aware image generation prompt enforcing all 3 art rules:
+    """Universal deck-aware image generation prompt enforcing all art rules + exact slot aspect ratio:
     1. Unified per-deck `art_style`.
     2. Only card-related characters appear (never uninvited persona/strangers).
     3. Portrait references first; QQ avatar references cleanly re-illustrated into the deck's unified art style.
+    4. Framing & aspect ratio strictly matched to the card layout's actual illustration window (`art_canvas`).
     """
-    style = (art_style or "精致的日系插画，细腻光影与柔和氛围，适合做收藏卡的竖幅主图。").strip()
+    canvas = art_canvas or {}
+    aspect = str(canvas.get("aspect") or "landscape_3_2")
+    framing = str(
+        canvas.get("prompt_framing")
+        or "严格横幅 3:2（宽大于高）满出血构图（画面直抵四角边缘），核心人物与关键道具沿水平中段舒展排布，严禁画成细长竖图导致上下被裁切"
+    )
+    default_style = (
+        "精致的日系插画，细腻光影与柔和氛围，适合做收藏卡的竖幅主图。"
+        if aspect == "portrait_2_3"
+        else (
+            "精致的日系插画，细腻光影与柔和氛围，适合做收藏卡的方形画窗主图。"
+            if aspect == "square_1_1"
+            else "精致的日系插画，细腻光影与柔和氛围，适合做收藏卡的横幅主图。"
+        )
+    )
+    style = (art_style or default_style).strip()
+    # Prevent legacy DB `art_style` strings containing "竖幅" from contradicting a landscape/square slot
+    if aspect == "square_1_1":
+        style = style.replace("竖幅满版", "方形画窗").replace("竖幅", "方形")
+    elif aspect != "portrait_2_3":
+        style = style.replace("竖幅满版", "横幅").replace("竖幅", "横幅")
+
     style_prefix = f"【本卡组统一画风（必须严格遵循）】{style}\n"
     frame_guard = (
-        "\n【构图与无边框硬性约束】严格竖幅 2:3 满出血构图（画面直抵四角边缘），"
+        f"\n【构图与无边框硬性约束】{framing}；"
         "严禁在图片四周绘制任何装饰性花纹画框、金边外框、卡片外框、暗角边框、水印、牌匾书法、乱码文字或参考图色卡；"
         "确保所有人物与动物的头部、四肢、五指及衣袖连接自然完整。"
     )
@@ -650,7 +701,7 @@ def build_liaozhai_event_prompt(
         "严格规则：\n"
         "1. 稀有度必须 **SR 起步**（只能选 `SR` / `SSR` / `UR`，严禁出现 `R`）：普通妙趣事件给 `SR`，反转高能或双卡高潮配 `SSR`，罕见载入群史的爆笑名场面可给 `UR`；\n"
         "2. 卡型可选 `moment`（事件名场面）/ `relic`（事件衍生梗物）/ `duo`（双人爆笑对线），每张卡必须绑定至少 1 位真实参与群友的 `related_ids`（原样用 `qq_xxx`）和 `related_names`；\n"
-        "3. 每张卡都必须写出完整的 `title`(<=12字)、`quote`(事件原话金句,<=50字)、`tags`(2-3个极简标签)、`skill_name`(<=8字)、`skill_text`(<=46字)、`note`(卡角批注,<=34字) 和 `scene`(主题插画画面描述,<=140字，不要文字/号码/链接)。\n"
+        "3. 每张卡都必须写出完整的 `title`(<=12字)、`quote`(事件原话金句,<=50字)、`tags`(2-3个极简标签)、`skill_name`(<=8字)、`skill_text`(<=46字)、`note`(卡角批注,<=34字) 和 `scene`(主题插画画面描述,<=140字，按横幅 3:2/4:3 宽画框构图让人物与道具横向舒展，不要文字/号码/链接)。\n"
         "只输出一个 JSON 对象，不要任何多余文字：\n"
         '{"worthy": true, "burst_index": 0, "event_summary": "20字以内事件概要", '
         '"cards": [{"card_type": "moment|relic|duo", "rarity": "SR|SSR|UR", '

@@ -1171,6 +1171,137 @@ class TestGachaPGAndDBStyles(unittest.TestCase):
             self.assertFalse(ok_bad)
             self.assertEqual((svc.store.card(gid, bad_card.card_id)).art, "")
 
+    def test_layout_driven_art_canvas_sizing_prompt_and_qc(self) -> None:
+        from io import BytesIO
+        from PIL import Image
+        from unittest.mock import patch
+        from mcp.gacha.renderer import resolve_art_canvas
+        from mcp.gacha import amkr as amkr_mod, writer
+
+        # 1) Every card layout resolves to its actual illustration display box aspect & native size
+        self.assertEqual(resolve_art_canvas(layout="starlight")["size"], "1536x1024")
+        self.assertEqual(resolve_art_canvas(layout="cyber_terminal")["size"], "1536x1024")
+        self.assertEqual(resolve_art_canvas(layout="museum_relic")["size"], "1536x1024")
+        self.assertEqual(resolve_art_canvas(layout="polaroid_zine")["size"], "1536x1024")
+        self.assertEqual(resolve_art_canvas(layout="festive_seal")["size"], "1024x1024")
+        self.assertEqual(resolve_art_canvas(layout="magazine_full")["size"], "1024x1536")
+        self.assertEqual(resolve_art_canvas(layout="legacy_classic", card_kind="moment")["aspect"], "landscape_16_9")
+        self.assertEqual(resolve_art_canvas(layout="legacy_classic", card_kind="awakened")["aspect"], "landscape_3_2")
+        self.assertEqual(
+            resolve_art_canvas(layout="custom", style_config={"art_aspect": "square"})["size"],
+            "1024x1024",
+        )
+        custom_sz = resolve_art_canvas(layout="custom", style_config={"art_size": "1200x1600"})
+        self.assertEqual(custom_sz["size"], "1200x1600")
+        self.assertEqual(custom_sz["aspect"], "portrait_2_3")
+
+        # 2) Prompt strips conflicting "竖幅" from legacy art_style when target slot is landscape/square
+        land_canvas = resolve_art_canvas(layout="cyber_terminal")
+        prompt_l = writer.build_image_prompt_v2(
+            "测试横幅场景",
+            art_style="精致赛博机能日系插画，竖幅收藏卡主图",
+            persona_name="月白",
+            has_self_ref=False,
+            art_canvas=land_canvas,
+        )
+        self.assertIn("横幅 3:2", prompt_l)
+        self.assertNotIn("竖幅收藏卡主图", prompt_l)
+
+        sq_canvas = resolve_art_canvas(layout="festive_seal")
+        prompt_sq = writer.build_image_prompt_v2(
+            "测试方框场景",
+            art_style="新国风厚涂，竖幅收藏卡主图",
+            persona_name="月白",
+            has_self_ref=False,
+            art_canvas=sq_canvas,
+        )
+        self.assertIn("1:1 方形", prompt_sq)
+        self.assertNotIn("竖幅收藏卡主图", prompt_sq)
+
+        # 3) AMKRClient.review_image enforces layout-matched aspect ratio (rejects portrait in landscape slot)
+        def _png_of(w: int, h: int) -> bytes:
+            b = BytesIO()
+            Image.new("RGB", (w, h), (40, 80, 120)).save(b, format="PNG")
+            return b.getvalue()
+
+        client = amkr_mod.AMKRClient(base_url="http://127.0.0.1:1", api_key="k", vision_task="image_caption")
+        ok_resp = (200, json.dumps({"choices": [{"message": {"content": '{"ok": true, "score": 9, "issues": [], "fix_hint": ""}'}}]}).encode("utf-8"))
+        with patch.object(amkr_mod, "_http_post_sync", return_value=ok_resp):
+            bad_orient = asyncio.run(
+                client.review_image(_png_of(1024, 1536), expected_scene="横幅", card_title="测试", art_canvas=land_canvas)
+            )
+            self.assertIsNotNone(bad_orient)
+            assert bad_orient is not None
+            self.assertFalse(bad_orient["ok"])
+            self.assertLessEqual(bad_orient["score"], 5)
+            self.assertTrue(any("不匹配" in s for s in bad_orient["issues"]))
+
+            good_orient = asyncio.run(
+                client.review_image(_png_of(1536, 1024), expected_scene="横幅", card_title="测试", art_canvas=land_canvas)
+            )
+            self.assertIsNotNone(good_orient)
+            assert good_orient is not None
+            self.assertTrue(good_orient["ok"])
+            self.assertEqual(good_orient["score"], 9)
+
+        # 4) End-to-end paint_deck_art forwards matched `size` to generate_image and saves art_aspect/art_size in art_meta
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            svc = server.GachaService(
+                data_dir=root / "gacha",
+                home_dir=root / "home",
+                state_db=root / "state.db",
+                persona_name="月白",
+            )
+            gid = "1057020972"
+            now_iso = datetime.now(timezone.utc).isoformat()
+            _, bots, _ = svc.store.ensure_permanent_decks(gid, now_iso)
+            card = svc.store.add_card(
+                group_id=gid,
+                subject_id="qq_3580583831",
+                subject_name="BOT yuki",
+                subject_uid="3580583831",
+                rarity="SR",
+                title="横幅测试卡",
+                skill_name="横幅技能",
+                skill_text="效果描述。",
+                note="批注。",
+                stats={},
+                now=now_iso,
+                kind="member",
+                deck_id=bots.deck_id,
+                art_prompt="横幅控制台场景",
+            )
+
+            seen_sizes: list[str] = []
+            seen_canvases: list[dict[str, Any]] = []
+            land_png = _png_of(1536, 1024)
+
+            class _CanvasStubAMKR:
+                configured = True
+
+                def find_portrait(self, name: str) -> Path | None:
+                    return None
+
+                async def generate_image(self, prompt: str, *, reference_paths=None, size: str = "") -> bytes:
+                    seen_sizes.append(size)
+                    return land_png
+
+                async def review_image(self, image_bytes: bytes, *, art_canvas=None, **kwargs: Any) -> dict[str, Any]:
+                    if art_canvas:
+                        seen_canvases.append(art_canvas)
+                    return {"ok": True, "score": 9, "issues": [], "fix_hint": ""}
+
+            svc.amkr = _CanvasStubAMKR()
+            ok = asyncio.run(curator.paint_deck_art(svc, {"group_id": gid, "card_id": card.card_id, "kind": "deck_art"}))
+            self.assertTrue(ok)
+            self.assertEqual(seen_sizes, ["1536x1024"])
+            self.assertEqual(seen_canvases[0]["aspect"], "landscape_3_2")
+            refreshed = svc.store.card(gid, card.card_id)
+            assert refreshed is not None
+            self.assertEqual(refreshed.art_meta.get("art_aspect"), "landscape_3_2")
+            self.assertEqual(refreshed.art_meta.get("art_size"), "1536x1024")
+
 
 if __name__ == "__main__":
     unittest.main()

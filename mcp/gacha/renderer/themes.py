@@ -71,21 +71,21 @@ STYLE_CATALOG: dict[str, dict[str, str]] = {
     "starlight": {
         "name": "月夜星轨",
         "desc": "常驻群友集内置风格：深空靛蓝磨砂卡纸、拉丝香槟金边与星盘浮雕",
-        "art_style": "精致日系插画，深邃夜色与鎏金月光的柔和冷暖光晕，精致细节，竖幅收藏卡主图",
+        "art_style": "精致日系插画，深邃夜色与鎏金月光的柔和冷暖光晕，精致细节，横幅收藏卡主图",
         "swatch": "linear-gradient(135deg, #10193a, #243b7a, #f2c86b)",
         "accent": "#f2c86b",
     },
     "cyber_terminal": {
         "name": "赛博机魂录",
         "desc": "常驻 BOT 集内置风格：拉丝钛合金金属卡框、芯片触点、切角HUD视窗与代码铭文",
-        "art_style": "精致赛博机能日系插画，霓虹青紫与电光星辉、干净利落的科技幻想光影，竖幅收藏卡主图",
+        "art_style": "精致赛博机能日系插画，霓虹青紫与电光星辉、干净利落的科技幻想光影，横幅收藏卡主图",
         "swatch": "linear-gradient(135deg, #070f1f, #112442, #38bdf8)",
         "accent": "#38bdf8",
     },
     "museum_relic": {
         "name": "青灯志异录",
         "desc": "聊斋志异内置风格：青墨丝绒卡底、拉丝古铜雕花画框与四铆钉金属铭牌",
-        "art_style": "新中式奇谭志异厚涂插画，青灯墨韵、幽微金光与电影感叙事氛围，复古画卷收藏卡主图",
+        "art_style": "新中式奇谭志异厚涂插画，青灯墨韵、幽微金光与电影感叙事氛围，横幅复古画卷收藏卡主图",
         "swatch": "linear-gradient(135deg, #091b1d, #153638, #f0c66c)",
         "accent": "#f0c66c",
     },
@@ -294,7 +294,10 @@ def _tags_html(card: Card, style: str) -> str:
 
 
 def _whispers_html(persona_name: str, note: str, extra_notes: list[str] | None) -> str:
-    parts = [f'<div class="note-main">—— {_esc(persona_name)}：{_esc(note)}</div>']
+    parts: list[str] = []
+    clean_note = _clean(note)
+    if clean_note:
+        parts.append(f'<div class="note-main">—— {_esc(persona_name)}：{_esc(clean_note)}</div>')
     for w in (extra_notes or [])[:1]:
         if _clean(w):
             parts.append(f'<div class="note-whisper">✦ 批注：{_esc(w)}</div>')

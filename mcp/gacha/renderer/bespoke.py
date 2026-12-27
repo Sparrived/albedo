@@ -130,6 +130,153 @@ FRAME_MATERIALS: dict[str, dict[str, str]] = {
 ACTIVE_LAYOUTS: tuple[str, ...] = ("starlight", "cyber_terminal", "museum_relic")
 ARCHIVED_LAYOUTS: tuple[str, ...] = ("polaroid_zine", "festive_seal", "magazine_full")
 _ALL_KNOWN_LAYOUTS: tuple[str, ...] = ACTIVE_LAYOUTS + ARCHIVED_LAYOUTS + ("custom",)
+
+# Single source of truth mapping each card layout's REAL illustration display slot to its
+# target generation aspect ratio, native AMKR/OpenAI image size, framing prompt, and Vision QC bounds.
+_ART_CANVAS_SPECS: dict[str, dict[str, Any]] = {
+    "landscape_3_2": {
+        "aspect": "landscape_3_2",
+        "label": "横幅 3:2（适配 4:3/3:2 横向画框）",
+        "size": "1536x1024",
+        "target_ratio": 1.50,
+        "min_ratio": 1.10,
+        "max_ratio": 1.90,
+        "prompt_framing": (
+            "严格横幅 3:2（宽大于高）满出血构图（画面直抵四角边缘），"
+            "核心人物与关键道具沿水平中段舒展排布，严禁画成细长竖图导致上下被裁切"
+        ),
+        "scene_hint": "横幅 3:2/4:3 宽画框构图（人物与场景左右横向展开，切勿上下堆叠以免进框被裁）",
+    },
+    "landscape_16_9": {
+        "aspect": "landscape_16_9",
+        "label": "宽横幅（适配经典名场面宽画框）",
+        "size": "1536x1024",
+        "target_ratio": 1.50,
+        "min_ratio": 1.15,
+        "max_ratio": 2.05,
+        "prompt_framing": (
+            "严格宽横幅（宽大于高）满出血构图（画面直抵四角边缘），"
+            "所有角色与关键道具横向平铺在画面中段水平视野内，切勿纵向堆叠以免上下裁切"
+        ),
+        "scene_hint": "宽横幅剧照构图（所有角色与道具横向展开在同一水平中景内，避免上下堆叠）",
+    },
+    "square_1_1": {
+        "aspect": "square_1_1",
+        "label": "方框 1:1（适配方形画窗）",
+        "size": "1024x1024",
+        "target_ratio": 1.00,
+        "min_ratio": 0.82,
+        "max_ratio": 1.24,
+        "prompt_framing": (
+            "严格 1:1 方形满出血构图（画面直抵四角边缘），"
+            "主体居中舒展完整入画，四周留白均衡，不要拉成长竖条或过扁长条"
+        ),
+        "scene_hint": "1:1 方形画窗构图（主体居中紧凑、四周均衡，完整落入方框）",
+    },
+    "portrait_2_3": {
+        "aspect": "portrait_2_3",
+        "label": "竖幅 2:3（适配满版画报整卡）",
+        "size": "1024x1536",
+        "target_ratio": 0.667,
+        "min_ratio": 0.50,
+        "max_ratio": 0.85,
+        "prompt_framing": (
+            "严格竖幅 2:3 满出血构图（画面直抵四角边缘），"
+            "视觉主体与人脸位于中上部，底部略留柔和氛围景深供卡面文字浮层阅读"
+        ),
+        "scene_hint": "竖幅 2:3 满版封面构图（人物与主视觉放中上部，下方留出适当景深）",
+    },
+}
+
+_LAYOUT_DEFAULT_ASPECT: dict[str, str] = {
+    "starlight": "landscape_3_2",       # .hero-wrap ~456x355 (1.28)
+    "cyber_terminal": "landscape_3_2",  # .hud-frame ~456x345 (1.32)
+    "museum_relic": "landscape_3_2",    # .gallery-inner ~438x335 (1.31)
+    "polaroid_zine": "landscape_3_2",   # .photo-box ~430x310 (1.39)
+    "festive_seal": "square_1_1",       # .art-window ~395x365 (1.08)
+    "magazine_full": "portrait_2_3",    # .bg-art 492x762 (0.65)
+    "legacy_classic": "landscape_3_2",  # SSR 516x364 (1.42); UR moment -> landscape_16_9 (516x288, 1.79)
+    "custom": "landscape_3_2",
+}
+
+_ASPECT_ALIASES: dict[str, str] = {
+    "landscape": "landscape_3_2",
+    "landscape_4_3": "landscape_3_2",
+    "landscape_3_2": "landscape_3_2",
+    "4:3": "landscape_3_2",
+    "3:2": "landscape_3_2",
+    "wide": "landscape_16_9",
+    "landscape_16_9": "landscape_16_9",
+    "16:9": "landscape_16_9",
+    "square": "square_1_1",
+    "square_1_1": "square_1_1",
+    "1:1": "square_1_1",
+    "portrait": "portrait_2_3",
+    "portrait_2_3": "portrait_2_3",
+    "2:3": "portrait_2_3",
+    "3:4": "portrait_2_3",
+    "vertical": "portrait_2_3",
+}
+
+_SIZE_RE = re.compile(r"^(\d{3,4})\s*[xX×]\s*(\d{3,4})$")
+
+
+def resolve_art_canvas(
+    deck: Deck | None = None,
+    card: Any | None = None,
+    *,
+    layout: str = "",
+    style_config: dict[str, Any] | None = None,
+    card_kind: str = "",
+) -> dict[str, Any]:
+    """Return exact target illustration canvas spec (`aspect`, `size`, `min_ratio`, `max_ratio`, framing prompts)
+    matched to the card's actual rendered illustration display box.
+
+    Precedence: card.style_override (art_aspect/art_size) -> deck.style_config (art_aspect/art_size)
+    -> layout default (with legacy_classic moment -> landscape_16_9).
+    """
+    lay = (layout or (deck.style if deck is not None else "") or "starlight").strip().lower()
+    cfg = style_config if style_config is not None else ((deck.style_config or {}) if deck is not None else {})
+    override = (getattr(card, "style_override", None) or {}) if card is not None else {}
+    kind = (card_kind or (getattr(card, "effective_type", "") if card is not None else "") or (getattr(card, "kind", "") if card is not None else "")).strip().lower()
+
+    raw_aspect = str(override.get("art_aspect") or cfg.get("art_aspect") or "").strip().lower()
+    raw_size = str(override.get("art_size") or cfg.get("art_size") or "").strip()
+
+    aspect_key = _ASPECT_ALIASES.get(raw_aspect, "")
+    if not aspect_key and raw_size:
+        m = _SIZE_RE.match(raw_size)
+        if m:
+            sw, sh = int(m.group(1)), int(m.group(2))
+            if sw > 0 and sh > 0:
+                r = sw / sh
+                if r >= 1.60:
+                    aspect_key = "landscape_16_9"
+                elif r >= 1.15:
+                    aspect_key = "landscape_3_2"
+                elif r <= 0.85:
+                    aspect_key = "portrait_2_3"
+                else:
+                    aspect_key = "square_1_1"
+
+    if not aspect_key:
+        if lay == "legacy_classic" and kind == "moment":
+            aspect_key = "landscape_16_9"
+        else:
+            aspect_key = _LAYOUT_DEFAULT_ASPECT.get(lay, "landscape_3_2")
+
+    spec = dict(_ART_CANVAS_SPECS[aspect_key])
+    if raw_size:
+        m = _SIZE_RE.match(raw_size)
+        if m:
+            sw, sh = int(m.group(1)), int(m.group(2))
+            if sw >= 256 and sh >= 256:
+                r = sw / sh
+                spec["size"] = f"{sw}x{sh}"
+                spec["target_ratio"] = round(r, 3)
+                spec["min_ratio"] = round(max(0.45, r * 0.78), 3)
+                spec["max_ratio"] = round(min(2.20, r * 1.28), 3)
+    return spec
 _EMBLEMS: tuple[str, ...] = ("✦", "◈", "❖", "✿", "☽", "❅", "⌘", "★", "♫", "◇")
 
 
@@ -407,10 +554,16 @@ def resolve_deck_style_config(
     if palette_key in used_pal:
         palette_key = f"{palette_key}_{digest % 997}"
 
+    default_canvas = resolve_art_canvas(layout=layout, style_config=spec)
+    orient_tag = (
+        "竖幅满版收藏卡主图"
+        if default_canvas["aspect"] == "portrait_2_3"
+        else ("方形画窗收藏卡主图" if default_canvas["aspect"] == "square_1_1" else "横幅收藏卡主图")
+    )
     resolved_art_style = (
         art_style
         or str(spec.get("art_style") or "")
-        or f"精致日系插画，契合「{deck_theme or deck_name or '群友主题'}」专属氛围光影与细腻质感，竖幅收藏卡主图"
+        or f"精致日系插画，契合「{deck_theme or deck_name or '群友主题'}」专属氛围光影与细腻质感，{orient_tag}"
     ).strip()
 
     swatch = f"linear-gradient(135deg, {bg1}, {bg2}, {acc})"
@@ -432,7 +585,10 @@ def resolve_deck_style_config(
         "swatch": swatch,
         "swatch_fg": swatch_fg,
         "art_style": resolved_art_style,
+        "art_aspect": default_canvas["aspect"],
     }
+    if spec.get("art_size"):
+        cfg["art_size"] = str(spec["art_size"]).strip()
     if custom_css:
         cfg["custom_css"] = custom_css[:6000]
     if tpl:
@@ -538,7 +694,11 @@ def build_bespoke_card_css(layout: str, style_config: dict[str, Any], rarity: st
 
     r = (rarity or "R").upper()
     slab_bg = frame["slab"]
-    if r == "UR" and layout == "magazine_full":
+    if r == "SSP":
+        slab_bg = "linear-gradient(135deg, #253659 0%, #8ceeff 22%, #ffe4a3 44%, #ff9fc8 66%, #b59cff 84%, #1e2a45 100%)"
+    elif r == "SP":
+        slab_bg = "linear-gradient(135deg, #26395c 0%, #b9ecff 26%, #fff5dc 48%, #d8b56c 72%, #3d5680 100%)"
+    elif r == "UR" and layout in ("magazine_full", "custom"):
         slab_bg = "linear-gradient(135deg, #2a213b 0%, #ff8fc2 22%, #ffe399 42%, #8af3ff 62%, #c792ff 82%, #201a2e 100%)"
 
     common = f"""

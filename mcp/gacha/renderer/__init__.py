@@ -19,6 +19,7 @@ from .bespoke import (
     TEXTURE_URIS,
     deck_style_meta,
     extract_hue,
+    resolve_art_canvas,
     resolve_deck_style_config,
 )
 from .browser import get_renderer, shutdown_renderer
@@ -39,6 +40,7 @@ __all__ = [
     "TEXTURE_URIS",
     "deck_style_meta",
     "extract_hue",
+    "resolve_art_canvas",
     "resolve_deck_style_config",
     "build_pool_html",
     "squarify",
