@@ -222,3 +222,29 @@ func TestClientExpandsInputVideoWithoutVideoImageURL(t *testing.T) {
 		}
 	}
 }
+
+func TestStatusToErrorAMKRQuotaHoldNotRetryable(t *testing.T) {
+	cases := []struct {
+		name      string
+		status    int
+		body      string
+		wantCode  string
+		wantRetry bool
+	}{
+		{"amkr_429_hold", http.StatusTooManyRequests, `{"error":"model_limit_hold"}`, "RATE_LIMITED", false},
+		{"plain_429", http.StatusTooManyRequests, `{"error":"rate limit"}`, "RATE_LIMITED", true},
+		{"amkr_503_pool", http.StatusServiceUnavailable, `{"error":"no_healthy_account"}`, "UPSTREAM_ERROR", false},
+		{"plain_503", http.StatusServiceUnavailable, `upstream unavailable`, "UPSTREAM_ERROR", true},
+	}
+	for _, tc := range cases {
+		err := statusToError(tc.status, tc.body)
+		llmErr, ok := err.(*Error)
+		if !ok {
+			t.Fatalf("%s: expected *Error, got %T", tc.name, err)
+		}
+		if llmErr.Code != tc.wantCode || llmErr.Retryable != tc.wantRetry {
+			t.Errorf("%s: got code=%q retryable=%v, want code=%q retryable=%v",
+				tc.name, llmErr.Code, llmErr.Retryable, tc.wantCode, tc.wantRetry)
+		}
+	}
+}

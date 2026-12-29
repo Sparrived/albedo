@@ -630,6 +630,12 @@ func buildEditJSON(req ImageRequest) ([]byte, error) {
 
 func statusToError(status int, body string) error {
 	retryable := status == http.StatusTooManyRequests || status == http.StatusRequestTimeout || status >= 500
+	lowerBody := strings.ToLower(body)
+	// Local AMKR quota holds / empty healthy pools explicitly warn that immediate retries keep failing.
+	if (status == http.StatusTooManyRequests && strings.Contains(lowerBody, "model_limit_hold")) ||
+		(status == http.StatusServiceUnavailable && strings.Contains(lowerBody, "no_healthy_account")) {
+		retryable = false
+	}
 	code := "UPSTREAM_ERROR"
 	if status == http.StatusUnauthorized || status == http.StatusForbidden {
 		code = "AUTH_ERROR"
