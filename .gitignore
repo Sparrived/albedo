@@ -13,4 +13,5 @@ third_party/
 site/node_modules/
 site/dist/
 site/public/fonts/
+.serena/
 
