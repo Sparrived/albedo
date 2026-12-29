@@ -118,12 +118,17 @@ func NewBeing(
 	if logger == nil {
 		logger = slog.Default()
 	}
+	if store != nil && cfg != nil {
+		store.SetLocation(cfg.Location())
+	}
 	var memeEngine *meme.Engine
 	if store != nil && (store.DB() != nil || store.PGPool() != nil) {
 		var merr error
 		memeEngine, merr = meme.NewEngine(cfg, provider, store, logger)
 		if merr != nil {
 			logger.Warn("meme engine init failed, continuing without meme learning", "err", merr)
+		} else if ws != nil {
+			memeEngine.SetWorkspace(ws)
 		}
 	}
 	return &Being{
@@ -484,54 +489,11 @@ func (b *Being) runWakeTicker(ctx context.Context) {
 			b.Logger.Error("claim due wakes failed", "err", err)
 		}
 		for _, w := range due {
-			ch := w.Channel
-			if ch == "" {
-				ch = "internal"
-			}
-			if _, direct, baseID, isJobRetry := parseJobDoneRetryID(w.ID); isJobRetry {
-				b.RecordAuditEventDetail(memory.AuditEvent{
-					Category:  "job",
-					Action:    "job_retry_fired",
-					Channel:   ch,
-					Target:    w.ID,
-					Status:    "ok",
-					Summary:   "job_done retry wake fired: " + baseID,
-					Timestamp: nowUTC,
-				}, map[string]any{"base_id": baseID, "direct": direct})
-				b.Submit(Event{
-					ID:          w.ID,
-					Source:      "job",
-					Channel:     ch,
-					Actor:       Actor{ID: "system", Name: inferJobRetryActorName(baseID)},
-					Kind:        "job_done",
-					Content:     w.Note,
-					DirectReply: direct,
-					Timestamp:   nowUTC,
-				})
-				continue
-			}
-			b.RecordAuditEventDetail(memory.AuditEvent{
-				Category:  "wake",
-				Action:    "wake_fired",
-				Channel:   ch,
-				Target:    w.ID,
-				Status:    "ok",
-				Summary:   truncate(w.Note, 160),
-				Timestamp: nowUTC,
-			}, map[string]any{"due_at": w.DueAt.Format(time.RFC3339)})
-			b.Submit(Event{
-				ID:        "wake:" + w.ID,
-				Source:    "wake",
-				Channel:   ch,
-				Actor:     Actor{ID: "self", Name: b.Config.Name},
-				Kind:      "wake_due",
-				Content:   w.Note,
-				Timestamp: nowUTC,
-			})
+			b.handleDueWake(ctx, w, nowUTC)
 		}
 
 		pending, _ := b.Store.ListPendingWakes()
-		if len(due) == 0 && len(pending) == 0 && wanderCooldown > 0 && b.isAwakeLocalHour(nowUTC) {
+		if len(due) == 0 && !hasImminentOneShotWake(pending, nowUTC, 30*time.Minute) && wanderCooldown > 0 && b.isAwakeLocalHour(nowUTC) {
 			if lastAct, lerr := b.Store.LastActivityTime(); lerr == nil && !lastAct.IsZero() && nowUTC.Sub(lastAct) >= wanderCooldown {
 				wanderCooldown = b.nextWanderDuration()
 				unread, _ := b.Store.CountUnreadFeed()
@@ -1449,10 +1411,28 @@ func (b *Being) buildTurnMessages(
 			if shown == 0 {
 				wb.WriteString("[待唤醒备忘]\n")
 			}
-			if shown >= 6 {
+			if shown >= 10 {
 				break
 			}
-			wb.WriteString(fmt.Sprintf("- [%s] %s：%s\n", w.ID, w.DueAt.In(now.Location()).Format("01-02 15:04"), w.Note))
+			var meta []string
+			if w.Channel != "" && w.Channel != "internal" {
+				meta = append(meta, "通道="+w.Channel)
+			}
+			if w.RecurRule != "" {
+				meta = append(meta, "周期="+w.RecurRule)
+			}
+			if w.ExecCmd != "" {
+				mode := w.ExecMode
+				if mode == "" {
+					mode = "attach"
+				}
+				meta = append(meta, "模式="+mode)
+			}
+			metaStr := ""
+			if len(meta) > 0 {
+				metaStr = " (" + strings.Join(meta, " | ") + ")"
+			}
+			wb.WriteString(fmt.Sprintf("- [%s] 下次 %s%s：%s\n", w.ID, w.DueAt.In(now.Location()).Format("01-02 15:04"), metaStr, w.Note))
 			shown++
 		}
 		if shown > 0 {

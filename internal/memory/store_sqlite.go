@@ -11,10 +11,14 @@ import (
 )
 
 type sqliteStore struct {
-	db *sql.DB
+	db  *sql.DB
+	loc *time.Location
 }
 
-func openSQLiteStore(dataDir string) (*sqliteStore, error) {
+func openSQLiteStore(dataDir string, loc *time.Location) (*sqliteStore, error) {
+	if loc == nil {
+		loc = time.UTC
+	}
 	dbPath := filepath.Join(dataDir, "state.db")
 	db, err := sql.Open("sqlite", dbPath+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)")
 	if err != nil {
@@ -61,7 +65,10 @@ CREATE TABLE IF NOT EXISTS wakes (
 	note       TEXT NOT NULL,
 	status     TEXT NOT NULL DEFAULT 'pending',
 	created_at TEXT NOT NULL,
-	fired_at   TEXT NOT NULL DEFAULT ''
+	fired_at   TEXT NOT NULL DEFAULT '',
+	recur_rule TEXT NOT NULL DEFAULT '',
+	exec_cmd   TEXT NOT NULL DEFAULT '',
+	exec_mode  TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_wakes_pending_due ON wakes(status, due_at);
 
@@ -190,7 +197,39 @@ CREATE INDEX IF NOT EXISTS idx_audit_logs_status ON audit_logs(status, ts DESC);
 		_ = db.Close()
 		return nil, fmt.Errorf("init schema: %w", err)
 	}
-	return &sqliteStore{db: db}, nil
+	if err := ensureSQLiteWakeColumns(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate wakes schema: %w", err)
+	}
+	return &sqliteStore{db: db, loc: loc}, nil
+}
+
+func ensureSQLiteWakeColumns(db *sql.DB) error {
+	rows, err := db.Query(`PRAGMA table_info(wakes)`)
+	if err != nil {
+		return err
+	}
+	existing := make(map[string]bool)
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err == nil {
+			existing[strings.ToLower(name)] = true
+		}
+	}
+	rows.Close()
+	for _, col := range []string{"recur_rule", "exec_cmd", "exec_mode"} {
+		if existing[col] {
+			continue
+		}
+		if _, err := db.Exec(`ALTER TABLE wakes ADD COLUMN ` + col + ` TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *sqliteStore) Close() error {
@@ -440,9 +479,25 @@ func (s *sqliteStore) ScheduleWake(w Wake) error {
 	if w.CreatedAt.IsZero() {
 		w.CreatedAt = time.Now().UTC()
 	}
+	firedStr := ""
+	if !w.FiredAt.IsZero() {
+		firedStr = w.FiredAt.UTC().Format(time.RFC3339Nano)
+	}
 	_, err := s.db.Exec(
-		`INSERT OR REPLACE INTO wakes (id, due_at, channel, note, status, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
-		w.ID, w.DueAt.UTC().Format(time.RFC3339Nano), w.Channel, w.Note, w.Status, w.CreatedAt.UTC().Format(time.RFC3339Nano),
+		`INSERT INTO wakes (id, due_at, channel, note, status, created_at, fired_at, recur_rule, exec_cmd, exec_mode)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(id) DO UPDATE SET
+		   due_at=excluded.due_at,
+		   channel=excluded.channel,
+		   note=excluded.note,
+		   status=excluded.status,
+		   fired_at=excluded.fired_at,
+		   recur_rule=excluded.recur_rule,
+		   exec_cmd=excluded.exec_cmd,
+		   exec_mode=excluded.exec_mode`,
+		w.ID, w.DueAt.UTC().Format(time.RFC3339Nano), w.Channel, w.Note, w.Status,
+		w.CreatedAt.UTC().Format(time.RFC3339Nano), firedStr,
+		strings.TrimSpace(w.RecurRule), strings.TrimSpace(w.ExecCmd), strings.TrimSpace(w.ExecMode),
 	)
 	return err
 }
@@ -458,7 +513,8 @@ func (s *sqliteStore) CancelWake(id string) (bool, error) {
 
 func (s *sqliteStore) ListPendingWakes() ([]Wake, error) {
 	rows, err := s.db.Query(
-		`SELECT id, due_at, channel, note, status, created_at FROM wakes WHERE status = 'pending' ORDER BY due_at ASC`,
+		`SELECT id, due_at, channel, note, status, created_at, fired_at, recur_rule, exec_cmd, exec_mode
+		 FROM wakes WHERE status = 'pending' ORDER BY due_at ASC`,
 	)
 	if err != nil {
 		return nil, err
@@ -467,19 +523,23 @@ func (s *sqliteStore) ListPendingWakes() ([]Wake, error) {
 	var out []Wake
 	for rows.Next() {
 		var w Wake
-		var dueStr, createdStr string
-		if err := rows.Scan(&w.ID, &dueStr, &w.Channel, &w.Note, &w.Status, &createdStr); err != nil {
+		var dueStr, createdStr, firedStr string
+		if err := rows.Scan(&w.ID, &dueStr, &w.Channel, &w.Note, &w.Status, &createdStr, &firedStr, &w.RecurRule, &w.ExecCmd, &w.ExecMode); err != nil {
 			return nil, err
 		}
 		w.DueAt = parseSQLiteTime(dueStr)
 		w.CreatedAt = parseSQLiteTime(createdStr)
+		if firedStr != "" {
+			w.FiredAt = parseSQLiteTime(firedStr)
+		}
 		out = append(out, w)
 	}
 	return out, rows.Err()
 }
 
 func (s *sqliteStore) ClaimDueWakes(now time.Time) ([]Wake, error) {
-	nowStr := now.UTC().Format(time.RFC3339Nano)
+	nowUTC := now.UTC()
+	nowStr := nowUTC.Format(time.RFC3339Nano)
 	tx, err := s.db.Begin()
 	if err != nil {
 		return nil, err
@@ -487,7 +547,8 @@ func (s *sqliteStore) ClaimDueWakes(now time.Time) ([]Wake, error) {
 	defer tx.Rollback()
 
 	rows, err := tx.Query(
-		`SELECT id, due_at, channel, note, status, created_at FROM wakes WHERE status = 'pending' AND due_at <= ? ORDER BY due_at ASC`,
+		`SELECT id, due_at, channel, note, status, created_at, recur_rule, exec_cmd, exec_mode
+		 FROM wakes WHERE status = 'pending' AND due_at <= ? ORDER BY due_at ASC`,
 		nowStr,
 	)
 	if err != nil {
@@ -497,7 +558,7 @@ func (s *sqliteStore) ClaimDueWakes(now time.Time) ([]Wake, error) {
 	for rows.Next() {
 		var w Wake
 		var dueStr, createdStr string
-		if err := rows.Scan(&w.ID, &dueStr, &w.Channel, &w.Note, &w.Status, &createdStr); err != nil {
+		if err := rows.Scan(&w.ID, &dueStr, &w.Channel, &w.Note, &w.Status, &createdStr, &w.RecurRule, &w.ExecCmd, &w.ExecMode); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -507,7 +568,21 @@ func (s *sqliteStore) ClaimDueWakes(now time.Time) ([]Wake, error) {
 	}
 	rows.Close()
 
-	for _, w := range due {
+	for i := range due {
+		w := &due[i]
+		w.FiredAt = nowUTC
+		if rule := strings.TrimSpace(w.RecurRule); rule != "" {
+			if nextDue, nerr := NextOccurrence(rule, nowUTC, s.loc); nerr == nil && !nextDue.IsZero() {
+				w.NextDueAt = nextDue.UTC()
+				if _, err := tx.Exec(
+					`UPDATE wakes SET due_at = ?, fired_at = ? WHERE id = ?`,
+					w.NextDueAt.Format(time.RFC3339Nano), nowStr, w.ID,
+				); err != nil {
+					return nil, err
+				}
+				continue
+			}
+		}
 		if _, err := tx.Exec(`UPDATE wakes SET status = 'fired', fired_at = ? WHERE id = ?`, nowStr, w.ID); err != nil {
 			return nil, err
 		}
@@ -534,6 +609,14 @@ func (s *sqliteStore) markWakesFired(ids []string, firedAt time.Time) error {
 		}
 	}
 	return tx.Commit()
+}
+
+func (s *sqliteStore) rescheduleWake(id string, nextDue, firedAt time.Time) error {
+	_, err := s.db.Exec(
+		`UPDATE wakes SET due_at = ?, fired_at = ?, status = 'pending' WHERE id = ?`,
+		nextDue.UTC().Format(time.RFC3339Nano), firedAt.UTC().Format(time.RFC3339Nano), id,
+	)
+	return err
 }
 
 func (s *sqliteStore) CountWakesSince(since time.Time) (int, error) {

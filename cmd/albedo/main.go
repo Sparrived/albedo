@@ -38,6 +38,8 @@ func main() {
 		memeCmd(os.Args[2:])
 	case "audit":
 		auditCmd(os.Args[2:])
+	case "fetch":
+		fetchCmd(os.Args[2:])
 	default:
 		printUsage()
 		os.Exit(1)
@@ -45,7 +47,7 @@ func main() {
 }
 
 func printUsage() {
-	fmt.Fprintf(os.Stderr, "Albedo — minimal event-driven autonomous companion runtime\n\nUsage:\n  albedo run   -config data/yuebai/config.yaml   Start the being with configured channels, MCP, and sensors\n  albedo chat  -config data/yuebai/config.yaml   Interactive local terminal chat (for testing without QQ)\n  albedo meme  <subcommand> [flags]              Inspect/teach/disable learned jargons\n  albedo audit <subcommand> [flags]              Query historical tool calls, turns, traces, and system audit logs\n")
+	fmt.Fprintf(os.Stderr, "Albedo — minimal event-driven autonomous companion runtime\n\nUsage:\n  albedo run   -config data/yuebai/config.yaml   Start the being with configured channels, MCP, and sensors\n  albedo chat  -config data/yuebai/config.yaml   Interactive local terminal chat (for testing without QQ)\n  albedo meme  <subcommand> [flags]              Inspect/teach/disable learned jargons\n  albedo audit <subcommand> [flags]              Query historical tool calls, turns, traces, and system audit logs\n  albedo fetch qqnews [flags]                    Fetch structured briefing JSON (e.g. Tencent News channels)\n")
 }
 
 func openMemoryStore(cfg *config.Config, logger *slog.Logger) (*memory.Store, error) {
@@ -56,6 +58,7 @@ func openMemoryStore(cfg *config.Config, logger *slog.Logger) (*memory.Store, er
 		MaxConns:          cfg.Storage.Postgres.MaxConns,
 		ConnectTimeoutSec: cfg.Storage.Postgres.ConnectTimeoutSec,
 		QueryTimeoutSec:   cfg.Storage.Postgres.QueryTimeoutSec,
+		Location:          cfg.Location(),
 		Logger:            logger,
 	})
 }
@@ -205,6 +208,19 @@ type cliChannel struct{}
 
 func (c *cliChannel) Name() string { return "cli" }
 func (c *cliChannel) Send(_ context.Context, msg channel.OutgoingMessage) (string, error) {
+	if msg.Briefing != nil && len(msg.Briefing.Items) > 0 {
+		fmt.Printf("\n[月白 快讯卡片] %s (%d 条)\n", msg.Briefing.Title, len(msg.Briefing.Items))
+		for i, it := range msg.Briefing.Items {
+			fmt.Printf("  %02d. %s", i+1, it.Title)
+			if it.Source != "" {
+				fmt.Printf(" — %s", it.Source)
+			}
+			if it.URL != "" {
+				fmt.Printf("\n      %s", it.URL)
+			}
+			fmt.Println()
+		}
+	}
 	if msg.Text != "" {
 		fmt.Printf("\n[月白] %s\n", msg.Text)
 	}

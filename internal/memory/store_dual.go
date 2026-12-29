@@ -10,6 +10,7 @@ type seqCapableBackend interface {
 	storeBackend
 	appendEventWithSeq(e HistoryEntry) (int64, bool, error)
 	markWakesFired(ids []string, firedAt time.Time) error
+	rescheduleWake(id string, nextDue, firedAt time.Time) error
 }
 
 // dualStore mirrors every write to both SQLite and PostgreSQL while serving reads from
@@ -139,11 +140,17 @@ func (d *dualStore) ClaimDueWakes(now time.Time) ([]Wake, error) {
 		return nil, err
 	}
 	if len(due) > 0 {
-		ids := make([]string, len(due))
-		for i, w := range due {
-			ids[i] = w.ID
+		var firedIDs []string
+		for _, w := range due {
+			if !w.NextDueAt.IsZero() {
+				d.warnSecondary("ClaimDueWakes.reschedule", d.secondary.rescheduleWake(w.ID, w.NextDueAt, now))
+			} else {
+				firedIDs = append(firedIDs, w.ID)
+			}
 		}
-		d.warnSecondary("ClaimDueWakes", d.secondary.markWakesFired(ids, now))
+		if len(firedIDs) > 0 {
+			d.warnSecondary("ClaimDueWakes", d.secondary.markWakesFired(firedIDs, now))
+		}
 	}
 	return due, nil
 }

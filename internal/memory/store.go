@@ -27,6 +27,8 @@ type HistoryEntry struct {
 }
 
 // Wake represents a self-scheduled future wake-up stored in the passive memory store.
+// When RecurRule is non-empty, ClaimDueWakes atomically advances DueAt to the next future
+// occurrence while keeping Status="pending", eliminating single-point chain drops.
 type Wake struct {
 	ID        string
 	DueAt     time.Time
@@ -34,6 +36,11 @@ type Wake struct {
 	Note      string
 	Status    string // "pending" | "fired" | "cancelled"
 	CreatedAt time.Time
+	FiredAt   time.Time
+	RecurRule string    // optional: daily@HH:MM,... | every:2h | 5-field cron
+	ExecCmd   string    // optional: shell command run automatically when due
+	ExecMode  string    // "" | "attach" | "direct_card"
+	NextDueAt time.Time // populated by ClaimDueWakes when recurring wake was rescheduled
 }
 
 // BackgroundJob tracks an async shell command or generation job.
@@ -67,6 +74,7 @@ type StoreOptions struct {
 	MaxConns          int32
 	ConnectTimeoutSec int
 	QueryTimeoutSec   int
+	Location          *time.Location // local timezone used to evaluate recurring wake rules
 	Logger            *slog.Logger
 }
 
@@ -148,9 +156,14 @@ func OpenStoreWithOptions(dataDir string, opts StoreOptions) (*Store, error) {
 		logger = slog.Default()
 	}
 
+	loc := opts.Location
+	if loc == nil {
+		loc = time.UTC
+	}
+
 	switch mode {
 	case "sqlite":
-		sq, err := openSQLiteStore(dataDir)
+		sq, err := openSQLiteStore(dataDir, loc)
 		if err != nil {
 			return nil, err
 		}
@@ -163,7 +176,7 @@ func OpenStoreWithOptions(dataDir string, opts StoreOptions) (*Store, error) {
 		}, nil
 
 	case "postgres":
-		pg, err := openPGStore(opts)
+		pg, err := openPGStore(opts, loc)
 		if err != nil {
 			return nil, err
 		}
@@ -176,11 +189,11 @@ func OpenStoreWithOptions(dataDir string, opts StoreOptions) (*Store, error) {
 		}, nil
 
 	case "dual":
-		sq, err := openSQLiteStore(dataDir)
+		sq, err := openSQLiteStore(dataDir, loc)
 		if err != nil {
 			return nil, err
 		}
-		pg, err := openPGStore(opts)
+		pg, err := openPGStore(opts, loc)
 		if err != nil {
 			_ = sq.Close()
 			return nil, err
@@ -197,6 +210,19 @@ func OpenStoreWithOptions(dataDir string, opts StoreOptions) (*Store, error) {
 
 	default:
 		return nil, fmt.Errorf("unsupported storage backend %q", mode)
+	}
+}
+
+// SetLocation sets the timezone used to evaluate recurring wake rules.
+func (s *Store) SetLocation(loc *time.Location) {
+	if s == nil || loc == nil {
+		return
+	}
+	if s.sqlite != nil {
+		s.sqlite.loc = loc
+	}
+	if s.pg != nil {
+		s.pg.loc = loc
 	}
 }
 

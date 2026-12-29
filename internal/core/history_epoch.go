@@ -30,7 +30,13 @@ type channelHistoryEpoch struct {
 
 func formatHistoryEntryLine(h memory.HistoryEntry, loc *time.Location, selfName string) string {
 	ts := h.Timestamp.In(loc).Format("01-02 15:04")
-	body := truncate(strings.ReplaceAll(strings.TrimSpace(h.Content), "\n", " "), 240)
+	var body string
+	if h.Kind == "briefing" {
+		// Preserve numbered titles + URLs intact so the being always knows every item she delivered.
+		body = truncate(strings.TrimSpace(h.Content), 2400)
+	} else {
+		body = truncate(strings.ReplaceAll(strings.TrimSpace(h.Content), "\n", " "), 240)
+	}
 	if mediaNote := formatHistoryMedia(h.MediaJSON); mediaNote != "" {
 		if body != "" {
 			body += " " + mediaNote

@@ -1565,6 +1565,47 @@ func (a *Adapter) Send(ctx context.Context, msg channel.OutgoingMessage) (string
 
 	var lastMsgID string
 
+	// 1b. Structured Briefing delivery -> bespoke Briefing Card PNG + link-bearing forward message.
+	if msg.Briefing != nil && len(msg.Briefing.Items) > 0 {
+		now := time.Now().In(a.being.Config.Location())
+		pngBytes, rerr := RenderBriefingCardPNG(ctx, a.being.Config.Name, *msg.Briefing, now)
+		if rerr == nil && len(pngBytes) > 0 {
+			var segs []map[string]any
+			if msg.ReplyToID != "" {
+				segs = append(segs, map[string]any{"type": "reply", "data": map[string]any{"id": msg.ReplyToID}})
+			}
+			if isGroup {
+				for _, uid := range msg.MentionIDs {
+					if uid = strings.TrimSpace(uid); uid != "" {
+						segs = append(segs, map[string]any{"type": "at", "data": map[string]any{"qq": uid}})
+					}
+				}
+			}
+			segs = append(segs, map[string]any{
+				"type": "image",
+				"data": map[string]any{"file": "base64://" + base64.StdEncoding.EncodeToString(pngBytes)},
+			})
+			mid, serr := a.sendSegments(ctx, isGroup, targetID, segs)
+			if serr != nil {
+				return lastMsgID, serr
+			}
+			if mid != "" {
+				lastMsgID = mid
+			}
+			if err := sleepCtx(ctx, 700*time.Millisecond); err != nil {
+				return lastMsgID, err
+			}
+		} else if rerr != nil {
+			a.logger.Warn("briefing card render failed, falling back to forward message only", "err", rerr)
+		}
+		nodes := BuildBriefingForwardNodes(*msg.Briefing, now)
+		if len(nodes) > 0 {
+			if err := a.sendForwardNodes(ctx, isGroup, targetID, nodes); err != nil {
+				return lastMsgID, err
+			}
+		}
+	}
+
 	// 2. Rich Markdown or long text -> Albedo Note Card PNG + copyable forward message.
 	sentTextAsCard := false
 	if strings.TrimSpace(msg.Text) != "" && ShouldRenderAsCard(msg.Text) {
@@ -1751,6 +1792,14 @@ func (a *Adapter) sendSegments(ctx context.Context, isGroup bool, targetID strin
 }
 
 func (a *Adapter) sendForwardText(ctx context.Context, isGroup bool, targetID, text string) error {
+	parts := SplitForwardNodes(text, forwardNodeMaxRunes)
+	return a.sendForwardNodes(ctx, isGroup, targetID, parts)
+}
+
+func (a *Adapter) sendForwardNodes(ctx context.Context, isGroup bool, targetID string, parts []string) error {
+	if len(parts) == 0 {
+		return nil
+	}
 	uin := a.resolveSelfID(nil)
 	if uin == "" {
 		uin = "10000"
@@ -1759,7 +1808,6 @@ func (a *Adapter) sendForwardText(ctx context.Context, isGroup bool, targetID, t
 	if nickname == "" {
 		nickname = "月白"
 	}
-	parts := SplitForwardNodes(text, forwardNodeMaxRunes)
 	nodes := make([]map[string]any, 0, len(parts))
 	for _, part := range parts {
 		nodes = append(nodes, map[string]any{
@@ -1787,7 +1835,11 @@ func (a *Adapter) sendForwardText(ctx context.Context, isGroup bool, targetID, t
 				"group_id": toIntOrString(gid),
 				"messages": nodes,
 			}
-			_, err = a.callAPI(ctx, action, retryParams)
+			if _, rerr := a.callAPI(ctx, action, retryParams); rerr == nil {
+				return nil
+			} else {
+				return rerr
+			}
 		}
 	}
 	return err

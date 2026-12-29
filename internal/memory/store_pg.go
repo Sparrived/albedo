@@ -33,9 +33,13 @@ func sanitizePGJSON(raw string) string {
 type pgStore struct {
 	pool         *pgxpool.Pool
 	queryTimeout time.Duration
+	loc          *time.Location
 }
 
-func openPGStore(opts StoreOptions) (*pgStore, error) {
+func openPGStore(opts StoreOptions, loc *time.Location) (*pgStore, error) {
+	if loc == nil {
+		loc = time.UTC
+	}
 	dsn := strings.TrimSpace(opts.PostgresDSN)
 	if dsn == "" {
 		return nil, fmt.Errorf("postgres dsn is required")
@@ -85,7 +89,7 @@ func openPGStore(opts StoreOptions) (*pgStore, error) {
 		return nil, fmt.Errorf("ping postgres: %w", err)
 	}
 
-	s := &pgStore{pool: pool, queryTimeout: queryTimeout}
+	s := &pgStore{pool: pool, queryTimeout: queryTimeout, loc: loc}
 	if err := s.initSchema(ctx); err != nil {
 		pool.Close()
 		return nil, err
@@ -126,8 +130,14 @@ CREATE TABLE IF NOT EXISTS wakes (
 	note       TEXT NOT NULL,
 	status     TEXT NOT NULL DEFAULT 'pending',
 	created_at TIMESTAMPTZ NOT NULL,
-	fired_at   TIMESTAMPTZ
+	fired_at   TIMESTAMPTZ,
+	recur_rule TEXT NOT NULL DEFAULT '',
+	exec_cmd   TEXT NOT NULL DEFAULT '',
+	exec_mode  TEXT NOT NULL DEFAULT ''
 );
+ALTER TABLE wakes ADD COLUMN IF NOT EXISTS recur_rule TEXT NOT NULL DEFAULT '';
+ALTER TABLE wakes ADD COLUMN IF NOT EXISTS exec_cmd   TEXT NOT NULL DEFAULT '';
+ALTER TABLE wakes ADD COLUMN IF NOT EXISTS exec_mode  TEXT NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS idx_wakes_pending_due ON wakes (due_at ASC) WHERE status = 'pending';
 CREATE INDEX IF NOT EXISTS idx_wakes_created_at ON wakes (created_at DESC);
 
@@ -558,20 +568,29 @@ func (s *pgStore) ScheduleWake(w Wake) error {
 	if w.CreatedAt.IsZero() {
 		w.CreatedAt = time.Now().UTC()
 	}
+	var firedPtr *time.Time
+	if !w.FiredAt.IsZero() {
+		t := w.FiredAt.UTC()
+		firedPtr = &t
+	}
 	ctx, cancel := s.ctx()
 	defer cancel()
 
 	_, err := s.pool.Exec(ctx,
-		`INSERT INTO wakes (id, due_at, channel, note, status, created_at)
-		 VALUES ($1, $2, $3, $4, $5, $6)
+		`INSERT INTO wakes (id, due_at, channel, note, status, created_at, fired_at, recur_rule, exec_cmd, exec_mode)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
 		 ON CONFLICT (id) DO UPDATE SET
 		   due_at = EXCLUDED.due_at,
 		   channel = EXCLUDED.channel,
 		   note = EXCLUDED.note,
 		   status = EXCLUDED.status,
-		   created_at = EXCLUDED.created_at,
-		   fired_at = NULL`,
-		sanitizePGText(w.ID), w.DueAt.UTC(), sanitizePGText(w.Channel), sanitizePGText(w.Note), sanitizePGText(w.Status), w.CreatedAt.UTC(),
+		   fired_at = EXCLUDED.fired_at,
+		   recur_rule = EXCLUDED.recur_rule,
+		   exec_cmd = EXCLUDED.exec_cmd,
+		   exec_mode = EXCLUDED.exec_mode`,
+		sanitizePGText(w.ID), w.DueAt.UTC(), sanitizePGText(w.Channel), sanitizePGText(w.Note),
+		sanitizePGText(w.Status), w.CreatedAt.UTC(), firedPtr,
+		sanitizePGText(strings.TrimSpace(w.RecurRule)), sanitizePGText(strings.TrimSpace(w.ExecCmd)), sanitizePGText(strings.TrimSpace(w.ExecMode)),
 	)
 	return err
 }
@@ -595,7 +614,8 @@ func (s *pgStore) ListPendingWakes() ([]Wake, error) {
 	defer cancel()
 
 	rows, err := s.pool.Query(ctx,
-		`SELECT id, due_at, channel, note, status, created_at FROM wakes WHERE status = 'pending' ORDER BY due_at ASC`,
+		`SELECT id, due_at, channel, note, status, created_at, fired_at, recur_rule, exec_cmd, exec_mode
+		 FROM wakes WHERE status = 'pending' ORDER BY due_at ASC`,
 	)
 	if err != nil {
 		return nil, err
@@ -605,11 +625,15 @@ func (s *pgStore) ListPendingWakes() ([]Wake, error) {
 	for rows.Next() {
 		var w Wake
 		var due, created time.Time
-		if err := rows.Scan(&w.ID, &due, &w.Channel, &w.Note, &w.Status, &created); err != nil {
+		var fired *time.Time
+		if err := rows.Scan(&w.ID, &due, &w.Channel, &w.Note, &w.Status, &created, &fired, &w.RecurRule, &w.ExecCmd, &w.ExecMode); err != nil {
 			return nil, err
 		}
 		w.DueAt = due.UTC()
 		w.CreatedAt = created.UTC()
+		if fired != nil {
+			w.FiredAt = fired.UTC()
+		}
 		out = append(out, w)
 	}
 	return out, rows.Err()
@@ -620,30 +644,29 @@ func (s *pgStore) ClaimDueWakes(now time.Time) ([]Wake, error) {
 	defer cancel()
 
 	nowUTC := now.UTC()
-	rows, err := s.pool.Query(ctx,
-		`WITH due AS (
-			SELECT id FROM wakes
-			WHERE status = 'pending' AND due_at <= $1
-			ORDER BY due_at ASC
-			FOR UPDATE SKIP LOCKED
-		)
-		UPDATE wakes w
-		SET status = 'fired', fired_at = $1
-		FROM due
-		WHERE w.id = due.id
-		RETURNING w.id, w.due_at, w.channel, w.note, 'pending'::text, w.created_at`,
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	rows, err := tx.Query(ctx,
+		`SELECT id, due_at, channel, note, status, created_at, recur_rule, exec_cmd, exec_mode
+		 FROM wakes
+		 WHERE status = 'pending' AND due_at <= $1
+		 ORDER BY due_at ASC
+		 FOR UPDATE SKIP LOCKED`,
 		nowUTC,
 	)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-
 	var out []Wake
 	for rows.Next() {
 		var w Wake
 		var due, created time.Time
-		if err := rows.Scan(&w.ID, &due, &w.Channel, &w.Note, &w.Status, &created); err != nil {
+		if err := rows.Scan(&w.ID, &due, &w.Channel, &w.Note, &w.Status, &created, &w.RecurRule, &w.ExecCmd, &w.ExecMode); err != nil {
+			rows.Close()
 			return nil, err
 		}
 		w.DueAt = due.UTC()
@@ -651,6 +674,34 @@ func (s *pgStore) ClaimDueWakes(now time.Time) ([]Wake, error) {
 		out = append(out, w)
 	}
 	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+
+	for i := range out {
+		w := &out[i]
+		w.FiredAt = nowUTC
+		if rule := strings.TrimSpace(w.RecurRule); rule != "" {
+			if nextDue, nerr := NextOccurrence(rule, nowUTC, s.loc); nerr == nil && !nextDue.IsZero() {
+				w.NextDueAt = nextDue.UTC()
+				if _, err := tx.Exec(ctx,
+					`UPDATE wakes SET due_at = $1, fired_at = $2 WHERE id = $3`,
+					w.NextDueAt, nowUTC, w.ID,
+				); err != nil {
+					return nil, err
+				}
+				continue
+			}
+		}
+		if _, err := tx.Exec(ctx,
+			`UPDATE wakes SET status = 'fired', fired_at = $1 WHERE id = $2`,
+			nowUTC, w.ID,
+		); err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].DueAt.Before(out[j].DueAt) })
@@ -667,6 +718,17 @@ func (s *pgStore) markWakesFired(ids []string, firedAt time.Time) error {
 	_, err := s.pool.Exec(ctx,
 		`UPDATE wakes SET status = 'fired', fired_at = $1 WHERE id = ANY($2)`,
 		firedAt.UTC(), ids,
+	)
+	return err
+}
+
+func (s *pgStore) rescheduleWake(id string, nextDue, firedAt time.Time) error {
+	ctx, cancel := s.ctx()
+	defer cancel()
+
+	_, err := s.pool.Exec(ctx,
+		`UPDATE wakes SET due_at = $1, fired_at = $2, status = 'pending' WHERE id = $3`,
+		nextDue.UTC(), firedAt.UTC(), id,
 	)
 	return err
 }

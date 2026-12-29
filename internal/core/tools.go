@@ -163,6 +163,14 @@ func (r *ToolRegistry) ResolveGroupNames(requested []string) (matched []string, 
 		"唤醒":    "world",
 		"自唤醒":   "world",
 		"备忘":    "world",
+		"定时":    "world",
+		"周期":    "world",
+		"提醒":    "world",
+		"新闻":    "world",
+		"腾讯新闻":  "world",
+		"快讯":    "world",
+		"news":  "world",
+		"briefing": "world",
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()

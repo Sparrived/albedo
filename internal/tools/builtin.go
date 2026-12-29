@@ -1,18 +1,16 @@
 package tools
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"time"
 
 	"github.com/Sparrived/albedo/internal/channel"
+	"github.com/Sparrived/albedo/internal/config"
 	"github.com/Sparrived/albedo/internal/core"
 	"github.com/Sparrived/albedo/internal/llm"
 	"github.com/Sparrived/albedo/internal/memory"
@@ -49,10 +47,11 @@ func RegisterBuiltin(b *core.Being) {
 	b.Tools.RegisterDeferred("media", mediaSummary, &readDocumentTool{})
 	b.Tools.RegisterDeferred("media", mediaSummary, &watchVideoTool{})
 
-	const worldSummary = "翻阅世界动态订阅、管理订阅源、维护群黑话词典与定时自唤醒（browse_world_feed/manage_subscriptions/manage_meme/schedule_wake/cancel_wake）"
+	const worldSummary = "翻阅世界动态订阅、管理订阅源、维护群黑话词典、发快讯小卡片（含带链接合并转发）与定时/周期自唤醒（browse_world_feed/manage_subscriptions/manage_meme/send_briefing/schedule_wake/cancel_wake）"
 	b.Tools.RegisterDeferred("world", worldSummary, &browseWorldFeedTool{})
 	b.Tools.RegisterDeferred("world", worldSummary, &manageSubscriptionsTool{})
 	b.Tools.RegisterDeferred("world", worldSummary, &manageMemeTool{})
+	b.Tools.RegisterDeferred("world", worldSummary, &sendBriefingTool{})
 	b.Tools.RegisterDeferred("world", worldSummary, &scheduleWakeTool{})
 	b.Tools.RegisterDeferred("world", worldSummary, &cancelWakeTool{})
 }
@@ -636,64 +635,11 @@ func (t *spawnTaskTool) Execute(_ context.Context, tc *core.TurnContext, raw jso
 }
 
 func runShellCommand(ctx context.Context, homeDir, command string) (string, int, error) {
-	var cmd *exec.Cmd
-	if runtime.GOOS == "windows" {
-		cmd = exec.CommandContext(ctx, "cmd", "/C", command)
-	} else {
-		// Use non-login bash (-c) so Debian/Linux /etc/profile does not overwrite
-		// container PATH and strip /app/.venv/bin.
-		cmd = exec.CommandContext(ctx, "bash", "-c", command)
-	}
-	cmd.Dir = homeDir
-	env := buildShellEnv(homeDir)
-	cmd.Env = env
-
-	var buf bytes.Buffer
-	cmd.Stdout = &buf
-	cmd.Stderr = &buf
-	cmd.WaitDelay = 3 * time.Second
-	err := cmd.Run()
-	exitCode := 0
-	if err != nil {
-		if ee, ok := err.(*exec.ExitError); ok {
-			exitCode = ee.ExitCode()
-		} else {
-			exitCode = -1
-		}
-	}
-	return buf.String(), exitCode, err
+	return core.RunShellCommand(ctx, homeDir, command)
 }
 
 func buildShellEnv(homeDir string) []string {
-	rawEnv := os.Environ()
-	env := make([]string, 0, len(rawEnv)+2)
-	pathVal := ""
-	for _, kv := range rawEnv {
-		if strings.HasPrefix(kv, "HOME=") {
-			continue
-		}
-		if strings.HasPrefix(kv, "PATH=") {
-			pathVal = strings.TrimPrefix(kv, "PATH=")
-			continue
-		}
-		env = append(env, kv)
-	}
-	if runtime.GOOS != "windows" {
-		if st, err := os.Stat("/app/.venv/bin"); err == nil && st.IsDir() {
-			if !strings.HasPrefix(pathVal, "/app/.venv/bin:") && pathVal != "/app/.venv/bin" {
-				if pathVal == "" {
-					pathVal = "/app/.venv/bin:/usr/local/bin:/usr/bin:/bin"
-				} else {
-					pathVal = "/app/.venv/bin:" + pathVal
-				}
-			}
-		}
-	}
-	if pathVal != "" {
-		env = append(env, "PATH="+pathVal)
-	}
-	env = append(env, "HOME="+homeDir)
-	return env
+	return core.BuildShellEnv(homeDir)
 }
 
 // ---------------------------------------------------------------------------
@@ -1107,35 +1053,158 @@ func (t *scheduleWakeTool) Definition() llm.ToolDefinition {
 	return llm.ToolDefinition{
 		Type: "function",
 		Function: llm.ToolFunction{
-			Name:        "schedule_wake",
-			Description: "给自己定一个未来的唤醒时间和备忘（例如等一会儿回来继续某件事、提醒自己查某个结果、或者过几小时再看看）。这是你唯一的自主节律原语。",
+			Name: "schedule_wake",
+			Description: "给自己定一个一次性或持久化的周期唤醒/定时推送任务（支持传已有 id 原地修改，永不因单次失败断链）。" +
+				"可选配 exec_cmd 到点自动执行脚本或内置命令（如 `albedo fetch qqnews -channel tech -limit 12`）：" +
+				"exec_mode=attach 会把命令结果直接附在唤醒消息里叫醒你思考；" +
+				"exec_mode=direct_card 会零模型直接渲染「快讯小卡片 PNG + 带链接合并转发」发到目标通道，并把完整编号/标题/链接写入聊天历史方便后续追问。",
 			Parameters: schema(map[string]any{
-				"in_minutes": map[string]any{"type": "integer", "description": "多少分钟后叫醒自己（1 到 10080），与 at 二选一"},
-				"at":         map[string]any{"type": "string", "description": "本地时间（如 2026-11-28 09:30 或 21:00），与 in_minutes 二选一"},
-				"note":       map[string]any{"type": "string", "description": "到点后你想看什么、做什么（写具体点，方便那时的自己接上）"},
-				"channel":    map[string]any{"type": "string", "description": "可选：关联通道 ID（留空则为当前通道或 internal）"},
-			}, "note"),
+				"id":         map[string]any{"type": "string", "description": "可选：已有待触发 wake ID；传入时原地更新该任务（改时间、周期、命令或备注）"},
+				"in_minutes": map[string]any{"type": "integer", "description": "多少分钟后首次触发（1 到 10080），与 at / recur 配合或三选一"},
+				"at":         map[string]any{"type": "string", "description": "首次触发的本地时间（如 2026-12-27 08:00 或 21:00）；若已设 recur 可省略，自动算下一个整点"},
+				"recur":      map[string]any{"type": "string", "description": "可选持久化周期规则（按本地时区）：daily@08:00,10:00,12:00,14:00,16:00,18:00、every:2h、或 5 段 cron（如 0 8-18/2 * * *）。传 none 可清除周期"},
+				"exec_cmd":   map[string]any{"type": "string", "description": "可选：到点自动执行的 shell 命令（如 albedo fetch qqnews -channel tech -limit 12）；传 none 可清除"},
+				"exec_mode":  map[string]any{"type": "string", "enum": []string{"attach", "direct_card"}, "description": "配合 exec_cmd 使用：attach（默认，附带脚本输出唤醒你）或 direct_card（零 LLM 解析快讯 JSON 直发小卡片+带链接合并转发）"},
+				"note":       map[string]any{"type": "string", "description": "到点后你想看什么、做什么，或该周期任务的简要说明"},
+				"channel":    map[string]any{"type": "string", "description": "可选：关联或投递通道 ID（留空则沿用当前通道或 internal）"},
+			}),
 		},
 	}
 }
 
 func (t *scheduleWakeTool) Execute(_ context.Context, tc *core.TurnContext, raw json.RawMessage) core.ToolResult {
 	var args struct {
-		InMinutes int    `json:"in_minutes"`
-		At        string `json:"at"`
-		Note      string `json:"note"`
-		Channel   string `json:"channel"`
+		ID        string  `json:"id"`
+		InMinutes int     `json:"in_minutes"`
+		At        string  `json:"at"`
+		Recur     *string `json:"recur"`
+		ExecCmd   *string `json:"exec_cmd"`
+		ExecMode  *string `json:"exec_mode"`
+		Note      string  `json:"note"`
+		Channel   string  `json:"channel"`
 	}
 	if err := json.Unmarshal(raw, &args); err != nil {
 		return core.ToolResult{Output: err.Error(), IsError: true}
 	}
+
+	loc := tc.Being.Config.Location()
+	nowLocal := time.Now().In(loc)
+
+	pending, _ := tc.Being.Store.ListPendingWakes()
+	updateID := strings.TrimSpace(args.ID)
+	var existing *memory.Wake
+	if updateID != "" {
+		for i := range pending {
+			if pending[i].ID == updateID {
+				w := pending[i]
+				existing = &w
+				break
+			}
+		}
+		if existing == nil {
+			return core.ToolResult{Output: "未找到待触发的唤醒 ID: " + updateID, IsError: true}
+		}
+	}
+
 	note := strings.TrimSpace(args.Note)
+	if note == "" && existing != nil {
+		note = existing.Note
+	}
 	if note == "" {
 		return core.ToolResult{Output: "note 不能为空", IsError: true}
 	}
 
-	loc := tc.Being.Config.Location()
-	nowLocal := time.Now().In(loc)
+	recur := ""
+	if existing != nil {
+		recur = existing.RecurRule
+	}
+	if args.Recur != nil {
+		r := strings.TrimSpace(*args.Recur)
+		if strings.EqualFold(r, "none") || strings.EqualFold(r, "off") {
+			recur = ""
+		} else {
+			recur = r
+		}
+	}
+
+	execCmd := ""
+	if existing != nil {
+		execCmd = existing.ExecCmd
+	}
+	if args.ExecCmd != nil {
+		c := strings.TrimSpace(*args.ExecCmd)
+		if strings.EqualFold(c, "none") || strings.EqualFold(c, "off") {
+			execCmd = ""
+		} else {
+			execCmd = c
+		}
+	}
+
+	execMode := ""
+	if existing != nil {
+		execMode = existing.ExecMode
+	}
+	if args.ExecMode != nil {
+		execMode = strings.ToLower(strings.TrimSpace(*args.ExecMode))
+	}
+	if execCmd == "" {
+		execMode = ""
+	} else if execMode == "" {
+		execMode = "attach"
+	}
+	if execMode != "" && execMode != "attach" && execMode != "direct_card" {
+		return core.ToolResult{Output: "exec_mode 仅支持 attach 或 direct_card", IsError: true}
+	}
+
+	ch := strings.TrimSpace(args.Channel)
+	if ch == "" && existing != nil {
+		ch = existing.Channel
+	}
+	if ch == "" {
+		ch = tc.TriggerChannel
+	}
+	if ch == "" {
+		ch = "internal"
+	}
+
+	if execMode == "direct_card" {
+		if ch == "" || ch == "internal" {
+			return core.ToolResult{Output: "direct_card 模式需要明确的投递通道（如 qq:group:... 或 qq:private:...）", IsError: true}
+		}
+		if !isAllowedDirectCardChannel(tc.Being.Config, ch) {
+			return core.ToolResult{Output: fmt.Sprintf("通道 %s 不在允许投递的白名单内", ch), IsError: true}
+		}
+		activeCards := 0
+		for _, p := range pending {
+			if existing != nil && p.ID == existing.ID {
+				continue
+			}
+			if p.Channel == ch && strings.EqualFold(strings.TrimSpace(p.ExecMode), "direct_card") {
+				activeCards++
+			}
+		}
+		if activeCards >= 3 {
+			return core.ToolResult{Output: fmt.Sprintf("通道 %s 已有 %d 个定时快讯任务（上限 3 个），请先取消或原地修改现有任务", ch, activeCards), IsError: true}
+		}
+	}
+
+	if recur != "" {
+		if err := memory.ValidateRecurRule(recur); err != nil {
+			return core.ToolResult{Output: "周期规则不合法: " + err.Error(), IsError: true}
+		}
+		minGap, err := memory.MinRecurGap(recur, nowLocal, loc)
+		if err != nil {
+			return core.ToolResult{Output: "无法计算周期触发间隔: " + err.Error(), IsError: true}
+		}
+		requiredGap := 10 * time.Minute
+		if execMode == "direct_card" {
+			requiredGap = 30 * time.Minute
+		}
+		if minGap < requiredGap {
+			return core.ToolResult{Output: fmt.Sprintf("周期触发间隔过短（最短仅 %s，要求至少 %s），请放宽频率防刷屏", minGap.Round(time.Second), requiredGap), IsError: true}
+		}
+	}
+
 	var due time.Time
 	if args.InMinutes > 0 {
 		if args.InMinutes > 10080 {
@@ -1148,49 +1217,116 @@ func (t *scheduleWakeTool) Execute(_ context.Context, tc *core.TurnContext, raw 
 			return core.ToolResult{Output: "无法解析时间: " + err.Error(), IsError: true}
 		}
 		due = parsed
+	} else if recur != "" {
+		nextDue, err := memory.NextOccurrence(recur, nowLocal, loc)
+		if err != nil || nextDue.IsZero() {
+			return core.ToolResult{Output: "无法根据周期规则计算下次触发时间", IsError: true}
+		}
+		due = nextDue.In(loc)
+	} else if existing != nil {
+		due = existing.DueAt.In(loc)
 	} else {
-		return core.ToolResult{Output: "请提供 in_minutes 或 at", IsError: true}
+		return core.ToolResult{Output: "请提供 in_minutes、at 或 recur 周期规则", IsError: true}
 	}
 
-	if tc.Being.Config.Guard.MaxDailyWakes > 0 {
+	if existing == nil && tc.Being.Config.Guard.MaxDailyWakes > 0 {
 		since := time.Now().UTC().Add(-24 * time.Hour)
 		if count, err := tc.Being.Store.CountWakesSince(since); err == nil && count >= tc.Being.Config.Guard.MaxDailyWakes {
 			return core.ToolResult{Output: "24 小时内自唤醒次数已达上限，请先完成现有计划再排新的", IsError: true}
 		}
 	}
 
-	ch := strings.TrimSpace(args.Channel)
-	if ch == "" {
-		ch = tc.TriggerChannel
+	id := updateID
+	createdAt := time.Now().UTC()
+	if existing != nil {
+		createdAt = existing.CreatedAt
+	} else {
+		id = fmt.Sprintf("wake-%d", time.Now().UnixNano()%1_000_000_000)
 	}
-	if ch == "" {
-		ch = "internal"
-	}
-	id := fmt.Sprintf("wake-%d", time.Now().UnixNano()%1_000_000_000)
 	if err := tc.Being.Store.ScheduleWake(memory.Wake{
 		ID:        id,
 		DueAt:     due.UTC(),
 		Channel:   ch,
 		Note:      note,
 		Status:    "pending",
-		CreatedAt: time.Now().UTC(),
+		CreatedAt: createdAt,
+		RecurRule: recur,
+		ExecCmd:   execCmd,
+		ExecMode:  execMode,
 	}); err != nil {
 		return core.ToolResult{Output: err.Error(), IsError: true}
 	}
 	tc.Being.NotifyWake()
+
+	action := "schedule"
+	verb := "已定好唤醒"
+	if existing != nil {
+		action = "update"
+		verb = "已更新唤醒"
+	}
 	tc.Being.RecordAuditEventDetail(memory.AuditEvent{
 		TraceID:     tc.TraceID,
 		RootTraceID: tc.RootTraceID,
 		Category:    "wake",
-		Action:      "schedule",
+		Action:      action,
 		Channel:     ch,
 		ActorID:     tc.TriggerActorID,
 		ActorName:   tc.TriggerActor,
 		Target:      id,
 		Status:      "ok",
-		Summary:     fmt.Sprintf("scheduled wake %s for %s: %s", id, due.In(loc).Format("2006-01-02 15:04"), memory.SanitizeAuditText(note, 160)),
-	}, map[string]any{"due_at": due.UTC().Format(time.RFC3339), "channel": ch})
-	return core.ToolResult{Output: fmt.Sprintf("已定好唤醒 %s，将在 %s 叫醒你。", id, due.In(loc).Format("2006-01-02 15:04"))}
+		Summary:     fmt.Sprintf("%s wake %s for %s (recur=%q mode=%q): %s", action, id, due.In(loc).Format("2006-01-02 15:04"), recur, execMode, memory.SanitizeAuditText(note, 140)),
+	}, map[string]any{
+		"due_at":     due.UTC().Format(time.RFC3339),
+		"channel":    ch,
+		"recur_rule": recur,
+		"exec_cmd":   execCmd,
+		"exec_mode":  execMode,
+	})
+
+	var desc strings.Builder
+	fmt.Fprintf(&desc, "%s %s，下次触发：%s（通道 %s", verb, id, due.In(loc).Format("2006-01-02 15:04"), ch)
+	if recur != "" {
+		desc.WriteString("，周期 " + recur)
+	}
+	if execCmd != "" {
+		desc.WriteString("，模式 " + execMode)
+	}
+	desc.WriteString("）。")
+	return core.ToolResult{Output: desc.String()}
+}
+
+func isAllowedDirectCardChannel(cfg *config.Config, ch string) bool {
+	if cfg == nil || !cfg.NapCat.Enabled {
+		return true
+	}
+	if strings.HasPrefix(ch, "qq:group:") {
+		if len(cfg.NapCat.AllowedGroups) == 0 {
+			return true
+		}
+		gid := strings.TrimPrefix(ch, "qq:group:")
+		for _, g := range cfg.NapCat.AllowedGroups {
+			if strings.TrimSpace(g) == gid {
+				return true
+			}
+		}
+		return false
+	}
+	if strings.HasPrefix(ch, "qq:private:") {
+		if cfg.NapCat.AllowAllPrivate || len(cfg.NapCat.AllowedPrivate) == 0 {
+			return true
+		}
+		uid := strings.TrimPrefix(ch, "qq:private:")
+		if uid == strings.TrimSpace(cfg.NapCat.MasterID) {
+			return true
+		}
+		for _, u := range cfg.NapCat.AllowedPrivate {
+			if strings.TrimSpace(u) == uid {
+				return true
+			}
+		}
+		return false
+	}
+	return true
 }
 
 type cancelWakeTool struct{}
