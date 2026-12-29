@@ -32,7 +32,7 @@ flowchart LR
 | `hermes-mcp` | 宿主机 `systemd` | `127.0.0.1:8932/mcp` | 可选 | 宿主机运维代理桥接（零第三方依赖） |
 | `albedo-phone` | Docker 容器 | `127.0.0.1:8933/mcp` | 可选 | ADB Wi-Fi / uiautomator2 / scrcpy 操控安卓手机 |
 | `arxiv-research` | 独立 Docker 容器 | `127.0.0.1:8934/mcp` | 可选 | arXiv 论文精读、引文追踪与 GitHub 仓库探测 |
-| `albedo-gacha` | Docker 容器 | `127.0.0.1:8935` (`/mcp`, `/slash`) | 可选 | 群友图鉴抽卡/升星/羁绊 + 零 LLM `/slash` 出图 |
+| `albedo-gacha` | Docker 容器 | `127.0.0.1:8935` (`/mcp`, `/slash`) | 可选 | 群友图鉴抽卡/升星/卡组 + 零 LLM `/slash` 出图 |
 | `albedo-pet` | Docker 容器 | `127.0.0.1:8939` (`/mcp`, `/ws/pet`) | 可选 | 轻量 Rust 桌面宠物双向桥接（气泡聊天、主动搭话、表情/换装） |
 
 > 所有侧车仅监听 `127.0.0.1`，**切勿将 8930~8939 端口直接暴露到公网**（`albedo-pet` 仅需通过反向代理安全暴露 `/ws/pet` 并开启 Bearer Token 鉴权）。
@@ -194,7 +194,7 @@ napcat:
   allowed_groups: ["100000000"]    # 允许交互的 QQ 群号白名单
   allowed_private: ["9876543210"]  # 允许私聊的 QQ 号白名单
   allow_all_private: false
-  command_prefixes: ["/抽卡", "/次数", "/卡组", "/图鉴", "/卡", "/送卡", "/交换", "/换卡", "/同意交换", "/拒绝交换", "/升星", "/觉醒", "/我的卡", "/羁绊", "/重铸"]
+  command_prefixes: ["/抽卡", "/次数", "/卡组", "/图鉴", "/卡", "/送卡", "/交换", "/换卡", "/同意交换", "/拒绝交换", "/升星", "/觉醒", "/我的卡", "/重铸"]
 
 # 渐进式工具披露：MCP 默认 eager=false（懒加载，不占日常 Prompt Token），
 # 需要常驻的 MCP 可显式设置 eager: true
@@ -218,7 +218,7 @@ mcp:
   - name: "gacha"
     url: "http://127.0.0.1:8935/mcp"
     slash_url: "http://127.0.0.1:8935/slash"
-    slash_prefixes: ["/抽卡", "/次数", "/抽卡次数", "/我的次数", "/卡组", "/图鉴", "/卡", "/送卡", "/交换", "/换卡", "/同意交换", "/拒绝交换", "/升星", "/觉醒", "/我的卡", "/羁绊", "/重铸"]
+    slash_prefixes: ["/抽卡", "/次数", "/抽卡次数", "/我的次数", "/卡组", "/图鉴", "/卡", "/送卡", "/交换", "/换卡", "/同意交换", "/拒绝交换", "/升星", "/觉醒", "/我的卡", "/重铸"]
     headers:
       Authorization: "Bearer ${ALBEDO_GACHA_MCP_TOKEN}"
   # 注：civ（白银纪元）已归档至 archive/civ/（docker-compose profiles: ["archived"]），如需恢复见 archive/civ/README.md

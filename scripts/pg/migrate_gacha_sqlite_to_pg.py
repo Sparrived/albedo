@@ -67,7 +67,6 @@ ALL_TABLES: tuple[str, ...] = (
     "fan_marks",
     "quiet",
     "offers",
-    "bonds",
 )
 
 
@@ -779,45 +778,6 @@ def migrate_gacha_db(
         else:
             counts["offers"] = 0
 
-        # 14. bonds
-        if "bonds" in tables:
-            rows = _select_rows_dict(sq, "bonds")
-            if rows:
-                _executemany_batched(
-                    cur,
-                    """
-                    INSERT INTO bonds (
-                        bond_id, group_id, user_a, name_a, user_b, name_b,
-                        title, "desc", score, created_at
-                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                    ON CONFLICT (bond_id) DO UPDATE SET
-                        name_a = EXCLUDED.name_a,
-                        name_b = EXCLUDED.name_b,
-                        title = EXCLUDED.title,
-                        "desc" = EXCLUDED."desc",
-                        score = EXCLUDED.score
-                    """,
-                    [
-                        (
-                            sanitize_text(r.get("bond_id")),
-                            sanitize_text(r.get("group_id")),
-                            sanitize_text(r.get("user_a")),
-                            sanitize_text(r.get("name_a")),
-                            sanitize_text(r.get("user_b")),
-                            sanitize_text(r.get("name_b")),
-                            sanitize_text(r.get("title")),
-                            sanitize_text(r.get("desc")),
-                            sanitize_int(r.get("score"), 0),
-                            sanitize_text(r.get("created_at"), now_iso),
-                        )
-                        for r in rows
-                    ],
-                    batch_size,
-                )
-            counts["bonds"] = len(rows)
-        else:
-            counts["bonds"] = 0
-
     pg.commit()
     if seed_builtin_styles:
         seed_builtin_styles_pg(pg, now=now_iso)
@@ -1007,24 +967,6 @@ def verify_gacha_parity(
                     or sanitize_text(sr.get("status"), "open") != str(pr[6])
                 ):
                     errors.append(f"deck {did} field mismatch")
-
-        # Verify bonds `"desc"` roundtrip
-        if "bonds" in tables:
-            for sr in _select_rows_dict(sq, "bonds")[:10]:
-                bid = sanitize_text(sr.get("bond_id"))
-                pr = cur.execute(
-                    'SELECT title, "desc", score FROM bonds WHERE bond_id = %s',
-                    (bid,),
-                ).fetchone()
-                if pr is None:
-                    errors.append(f"bond {bid} missing in PG")
-                    continue
-                if (
-                    sanitize_text(sr.get("title")) != str(pr[0])
-                    or sanitize_text(sr.get("desc")) != str(pr[1])
-                    or sanitize_int(sr.get("score"), 0) != int(pr[2])
-                ):
-                    errors.append(f"bond {bid} field mismatch")
 
     return errors
 

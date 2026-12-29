@@ -12,7 +12,7 @@ from typing import Any
 
 from ..rules import PoolOdds
 from ..store import Card, Deck, Owned
-from ..visual import render_bonds, render_card, render_collection, render_help
+from ..visual import render_card, render_collection, render_help
 from .bespoke import (
     ACTIVE_LAYOUTS,
     FRAME_MATERIALS,
@@ -49,7 +49,6 @@ __all__ = [
     "render_decks_v2",
     "render_pool_v2",
     "render_help_v2",
-    "render_bonds",
     "render_help",
     "shutdown_renderer",
 ]
@@ -144,8 +143,6 @@ async def render_collection_v2(
     persona_name: str,
     deck: Deck | None = None,
     badges: list[str] | None = None,
-    unlocked_bonds: list[tuple[str, str]] | None = None,
-    total_bonds: int = 0,
     page: int = 1,
     total_pages: int = 1,
     total_got: int | None = None,
@@ -167,8 +164,6 @@ async def render_collection_v2(
         persona_name=persona_name,
         deck=deck,
         badges=badges,
-        unlocked_bonds=unlocked_bonds,
-        total_bonds=total_bonds,
         page=page,
         total_pages=total_pages,
         total_got=total_got,
@@ -230,8 +225,6 @@ async def render_collection_v2(
         pool=pool,
         persona_name=persona_name,
         badges=badges,
-        unlocked_bonds=unlocked_bonds if page == 1 else None,
-        total_bonds=total_bonds if page == 1 else 0,
     )
 
 

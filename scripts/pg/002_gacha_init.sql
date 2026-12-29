@@ -129,6 +129,8 @@ CREATE TABLE IF NOT EXISTS players (
     last_chat_day        TEXT NOT NULL DEFAULT '',
     bot_interact_charges INTEGER NOT NULL DEFAULT 0,
     last_interact_day    TEXT NOT NULL DEFAULT '',
+    bonus_charges        INTEGER NOT NULL DEFAULT 0,
+    claimed_bonus_grants JSONB NOT NULL DEFAULT '[]'::jsonb,
     PRIMARY KEY (group_id, owner_id)
 );
 
@@ -138,7 +140,8 @@ CREATE TABLE IF NOT EXISTS group_settings (
     manual_refresh_at  TEXT NOT NULL DEFAULT '',
     default_deck       TEXT NOT NULL DEFAULT '',
     last_organic_at    TEXT NOT NULL DEFAULT '',
-    charges_enabled_at TEXT NOT NULL DEFAULT ''
+    charges_enabled_at TEXT NOT NULL DEFAULT '',
+    bonus_grants       JSONB NOT NULL DEFAULT '[]'::jsonb
 );
 
 CREATE TABLE IF NOT EXISTS playing (
@@ -205,20 +208,3 @@ CREATE TABLE IF NOT EXISTS offers (
 
 CREATE INDEX IF NOT EXISTS idx_offers_to
     ON offers (group_id, to_id, created_at DESC);
-
-CREATE TABLE IF NOT EXISTS bonds (
-    bond_id    TEXT PRIMARY KEY,
-    group_id   TEXT NOT NULL,
-    user_a     TEXT NOT NULL,
-    name_a     TEXT NOT NULL,
-    user_b     TEXT NOT NULL,
-    name_b     TEXT NOT NULL,
-    title      TEXT NOT NULL,
-    "desc"     TEXT NOT NULL DEFAULT '',
-    score      INTEGER NOT NULL DEFAULT 0,
-    created_at TEXT NOT NULL,
-    UNIQUE (group_id, user_a, user_b)
-);
-
-CREATE INDEX IF NOT EXISTS idx_bonds_group
-    ON bonds (group_id, score DESC);

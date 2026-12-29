@@ -167,7 +167,7 @@ class Moment:
 
 
 @dataclass(frozen=True, slots=True)
-class BondCandidate:
+class DuoCandidate:
     user_a: str
     name_a: str
     user_b: str
@@ -669,7 +669,7 @@ def find_moment(
     return Moment(lines=best_slice[:40], start=best_slice[0].at, end=best_slice[-1].at)
 
 
-def find_bonds(
+def find_duos(
     state_db: Path | None,
     group_id: str,
     now: datetime,
@@ -678,7 +678,7 @@ def find_bonds(
     opted_out: set[str] | None = None,
     limit: int = 6,
     state_dsn: str = "",
-) -> list[BondCandidate]:
+) -> list[DuoCandidate]:
     """Detect top recurring back-and-forth partner pairs in one group over the past 30 days."""
     channel = _channel_for(group_id)
     cutoff_dt = (now - timedelta(days=30)).astimezone(timezone.utc)
@@ -740,7 +740,7 @@ def find_bonds(
                 buf.append(f"{names.get(prev_uid, prev_uid)}: {prev_text[:45]} -> {name}: {text[:45]}")
         prev_uid, prev_text, prev_dt = uid, text, dt
 
-    scored: list[BondCandidate] = []
+    scored: list[DuoCandidate] = []
     seen_pairs: set[tuple[str, str]] = set()
     for a, b in directed:
         pair = (a, b) if a < b else (b, a)
@@ -753,7 +753,7 @@ def find_bonds(
             continue
         score = min(ab, ba) * 3 + (ab + ba)
         scored.append(
-            BondCandidate(
+            DuoCandidate(
                 user_a=pair[0],
                 name_a=names.get(pair[0], pair[0]),
                 user_b=pair[1],
@@ -920,7 +920,7 @@ def gather_topic_digest(
             )
 
     # Top back-and-forth duo pairs
-    duos = find_bonds(
+    duos = find_duos(
         state_db,
         group_id,
         now,

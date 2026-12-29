@@ -201,20 +201,6 @@ CREATE TABLE IF NOT EXISTS decks (
     UNIQUE (group_id, slug)
 );
 CREATE INDEX IF NOT EXISTS idx_decks_group ON decks(group_id, status);
-
-CREATE TABLE IF NOT EXISTS bonds (
-    bond_id    TEXT PRIMARY KEY,
-    group_id   TEXT NOT NULL,
-    user_a     TEXT NOT NULL,
-    name_a     TEXT NOT NULL,
-    user_b     TEXT NOT NULL,
-    name_b     TEXT NOT NULL,
-    title      TEXT NOT NULL,
-    "desc"     TEXT NOT NULL DEFAULT '',
-    score      INTEGER NOT NULL DEFAULT 0,
-    created_at TEXT NOT NULL,
-    UNIQUE (group_id, user_a, user_b)
-);
 """
 
 # 第一期之后加的列：老库打开时补上，已有的卡保持原样（都是 member）。
@@ -255,11 +241,14 @@ _ADDED_COLUMNS = {
         "last_chat_day": "TEXT NOT NULL DEFAULT ''",
         "bot_interact_charges": "INTEGER NOT NULL DEFAULT 0",
         "last_interact_day": "TEXT NOT NULL DEFAULT ''",
+        "bonus_charges": "INTEGER NOT NULL DEFAULT 0",
+        "claimed_bonus_grants": "TEXT NOT NULL DEFAULT '[]'",
     },
     "group_settings": {
         "default_deck": "TEXT NOT NULL DEFAULT ''",
         "last_organic_at": "TEXT NOT NULL DEFAULT ''",
         "charges_enabled_at": "TEXT NOT NULL DEFAULT ''",
+        "bonus_grants": "TEXT NOT NULL DEFAULT '[]'",
     },
     "decks": {
         "expires_at": "TEXT NOT NULL DEFAULT ''",
@@ -369,6 +358,8 @@ _PG_SCHEMA_STATEMENTS: tuple[str, ...] = (
         last_chat_day        TEXT NOT NULL DEFAULT '',
         bot_interact_charges INTEGER NOT NULL DEFAULT 0,
         last_interact_day    TEXT NOT NULL DEFAULT '',
+        bonus_charges        INTEGER NOT NULL DEFAULT 0,
+        claimed_bonus_grants JSONB NOT NULL DEFAULT '[]'::jsonb,
         PRIMARY KEY (group_id, owner_id)
     )""",
     """CREATE TABLE IF NOT EXISTS group_settings (
@@ -377,7 +368,8 @@ _PG_SCHEMA_STATEMENTS: tuple[str, ...] = (
         manual_refresh_at  TEXT NOT NULL DEFAULT '',
         default_deck       TEXT NOT NULL DEFAULT '',
         last_organic_at    TEXT NOT NULL DEFAULT '',
-        charges_enabled_at TEXT NOT NULL DEFAULT ''
+        charges_enabled_at TEXT NOT NULL DEFAULT '',
+        bonus_grants       JSONB NOT NULL DEFAULT '[]'::jsonb
     )""",
     """CREATE TABLE IF NOT EXISTS playing (
         group_id TEXT PRIMARY KEY,
@@ -432,20 +424,6 @@ _PG_SCHEMA_STATEMENTS: tuple[str, ...] = (
         created_at TEXT NOT NULL
     )""",
     "CREATE INDEX IF NOT EXISTS idx_offers_to ON offers (group_id, to_id, created_at DESC)",
-    """CREATE TABLE IF NOT EXISTS bonds (
-        bond_id    TEXT PRIMARY KEY,
-        group_id   TEXT NOT NULL,
-        user_a     TEXT NOT NULL,
-        name_a     TEXT NOT NULL,
-        user_b     TEXT NOT NULL,
-        name_b     TEXT NOT NULL,
-        title      TEXT NOT NULL,
-        "desc"     TEXT NOT NULL DEFAULT '',
-        score      INTEGER NOT NULL DEFAULT 0,
-        created_at TEXT NOT NULL,
-        UNIQUE (group_id, user_a, user_b)
-    )""",
-    "CREATE INDEX IF NOT EXISTS idx_bonds_group ON bonds (group_id, score DESC)",
 )
 
 _PG_ADDED_COLUMNS: dict[str, dict[str, str]] = {
@@ -484,11 +462,14 @@ _PG_ADDED_COLUMNS: dict[str, dict[str, str]] = {
         "last_chat_day": "TEXT NOT NULL DEFAULT ''",
         "bot_interact_charges": "INTEGER NOT NULL DEFAULT 0",
         "last_interact_day": "TEXT NOT NULL DEFAULT ''",
+        "bonus_charges": "INTEGER NOT NULL DEFAULT 0",
+        "claimed_bonus_grants": "JSONB NOT NULL DEFAULT '[]'::jsonb",
     },
     "group_settings": {
         "default_deck": "TEXT NOT NULL DEFAULT ''",
         "last_organic_at": "TEXT NOT NULL DEFAULT ''",
         "charges_enabled_at": "TEXT NOT NULL DEFAULT ''",
+        "bonus_grants": "JSONB NOT NULL DEFAULT '[]'::jsonb",
     },
     "decks": {
         "expires_at": "TEXT NOT NULL DEFAULT ''",
@@ -613,6 +594,20 @@ def _json_dict(value: Any) -> dict[str, Any]:
     except (ValueError, TypeError):
         return {}
     return dict(loaded) if isinstance(loaded, dict) else {}
+
+
+def _json_objects(value: Any) -> list[dict[str, Any]]:
+    if isinstance(value, (list, tuple)):
+        return [dict(item) for item in value if isinstance(item, dict)]
+    if not value:
+        return []
+    try:
+        loaded = json.loads(value)
+    except (ValueError, TypeError):
+        return []
+    if not isinstance(loaded, list):
+        return []
+    return [dict(item) for item in loaded if isinstance(item, dict)]
 
 
 def _validate_pg_schema(schema: str) -> str:
@@ -1007,39 +1002,6 @@ class Offer:
     give_card: str
     want_card: str
     created_at: str
-
-
-@dataclass(slots=True)
-class Bond:
-    bond_id: str
-    group_id: str
-    user_a: str
-    name_a: str
-    user_b: str
-    name_b: str
-    title: str
-    desc: str = ""
-    score: int = 0
-    created_at: str = ""
-
-    @property
-    def pair_label(self) -> str:
-        return f"{self.name_a} × {self.name_b}"
-
-    @classmethod
-    def from_row(cls, row: sqlite3.Row) -> "Bond":
-        return cls(
-            bond_id=str(row["bond_id"]),
-            group_id=str(row["group_id"]),
-            user_a=str(row["user_a"]),
-            name_a=str(row["name_a"]),
-            user_b=str(row["user_b"]),
-            name_b=str(row["name_b"]),
-            title=str(row["title"]),
-            desc=str(row["desc"]),
-            score=int(row["score"]),
-            created_at=str(row["created_at"]),
-        )
 
 
 class GachaStore:
@@ -1713,7 +1675,7 @@ class GachaStore:
 
         - Creates archived `S0 · 创世典藏` (`style='legacy_classic'`, `status='archived'`).
         - Removes legacy cards that nobody owns (0 holders), keeping every owned card untouched.
-        - Preserves all owned copies, stars, whispers, awakened SSRs, fan_marks, and bonds.
+        - Preserves all owned copies, stars, whispers, awakened SSRs, and fan_marks.
         - Creates fresh live `core` (`常驻群友集`) as default drawable deck.
         Idempotent: safe to call repeatedly.
         """
@@ -2187,62 +2149,6 @@ class GachaStore:
             )
         return self.card(group_id, card_id)
 
-    def upsert_bond(
-        self,
-        *,
-        group_id: str,
-        user_a: str,
-        name_a: str,
-        user_b: str,
-        name_b: str,
-        title: str,
-        desc: str,
-        score: int,
-        now: str,
-    ) -> Bond:
-        if user_b < user_a:
-            user_a, user_b = user_b, user_a
-            name_a, name_b = name_b, name_a
-        with self._connect() as conn:
-            existing = conn.execute(
-                "SELECT * FROM bonds WHERE group_id = ? AND user_a = ? AND user_b = ?",
-                (group_id, user_a, user_b),
-            ).fetchone()
-            if existing is not None:
-                new_title = title if (title and (existing["title"] == "默契搭档" or not existing["title"])) else existing["title"]
-                new_desc = desc if (desc and (existing["title"] == "默契搭档" or not existing["desc"])) else existing["desc"]
-                conn.execute(
-                    'UPDATE bonds SET name_a = ?, name_b = ?, title = ?, "desc" = ?, score = ? WHERE bond_id = ?',
-                    (name_a, name_b, new_title, new_desc, max(int(existing["score"]), score), existing["bond_id"]),
-                )
-                row = conn.execute(
-                    "SELECT * FROM bonds WHERE bond_id = ?", (existing["bond_id"],)
-                ).fetchone()
-                return Bond.from_row(row)
-            bond_id = uuid.uuid4().hex
-            conn.execute(
-                """INSERT INTO bonds (bond_id, group_id, user_a, name_a, user_b, name_b, title, "desc", score, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (bond_id, group_id, user_a, name_a, user_b, name_b, title, desc, score, now),
-            )
-            row = conn.execute("SELECT * FROM bonds WHERE bond_id = ?", (bond_id,)).fetchone()
-            return Bond.from_row(row)
-
-    def bonds(self, group_id: str) -> list[Bond]:
-        with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT * FROM bonds WHERE group_id = ? ORDER BY score DESC, created_at ASC",
-                (group_id,),
-            ).fetchall()
-        return [Bond.from_row(row) for row in rows]
-
-    def delete_bonds_involving(self, group_id: str, user_id: str) -> None:
-        with self._connect() as conn:
-            conn.execute(
-                "DELETE FROM bonds WHERE group_id = ? AND (user_a = ? OR user_b = ?)",
-                (group_id, user_id, user_id),
-            )
-
     def is_top_collector(self, group_id: str, owner_id: str, *, min_cards: int = 3) -> bool:
         with self._connect() as conn:
             rows = conn.execute(
@@ -2475,6 +2381,84 @@ class GachaStore:
             )
         return now
 
+    def group_bonus_grants(self, group_id: str) -> list[dict[str, Any]]:
+        """Return the ordered list of group-wide independent bonus draw grants."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT bonus_grants FROM group_settings WHERE group_id = ?",
+                (group_id,),
+            ).fetchone()
+        if row is None:
+            return []
+        return _json_objects(row["bonus_grants"])
+
+    def grant_group_bonus_charges(
+        self,
+        group_id: str,
+        *,
+        grant_id: str,
+        amount: int,
+        label: str = "",
+        now: str = "",
+    ) -> dict[str, Any]:
+        """Idempotently grant `+amount` independent bonus draw charges to EVERY member in `group_id`.
+
+        Existing rows in `players` are credited immediately; members who haven't drawn yet
+        automatically claim the grant from `group_settings.bonus_grants` on their first
+        `/次数` or `/抽卡`, never double-credited and never capped by the 3 regular buckets.
+        """
+        gid = str(grant_id or "").strip()
+        amt = int(amount)
+        if not gid or amt <= 0:
+            raise ValueError("grant_id must be non-empty and amount must be positive")
+        now_iso = now or datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            gs = conn.execute(
+                "SELECT bonus_grants FROM group_settings WHERE group_id = ?",
+                (group_id,),
+            ).fetchone()
+            grants = _json_objects(gs["bonus_grants"]) if gs is not None else []
+            if any(str(g.get("id") or "").strip() == gid for g in grants):
+                return {
+                    "already_granted": True,
+                    "grant_id": gid,
+                    "amount": amt,
+                    "label": label,
+                    "updated_players": 0,
+                }
+            grants.append({"id": gid, "amount": amt, "label": label, "at": now_iso})
+            grants_json = _json_dumps(grants)
+            conn.execute(
+                """INSERT INTO group_settings (group_id, bonus_grants) VALUES (?, ?)
+                ON CONFLICT (group_id) DO UPDATE SET bonus_grants = excluded.bonus_grants""",
+                (group_id, grants_json),
+            )
+            rows = conn.execute(
+                "SELECT owner_id, bonus_charges, claimed_bonus_grants FROM players WHERE group_id = ?",
+                (group_id,),
+            ).fetchall()
+            updated = 0
+            for row in rows:
+                claimed = _json_list(row["claimed_bonus_grants"])
+                if gid in claimed:
+                    continue
+                claimed.append(gid)
+                new_bonus = max(0, int(row["bonus_charges"] or 0)) + amt
+                conn.execute(
+                    """UPDATE players
+                    SET bonus_charges = ?, claimed_bonus_grants = ?
+                    WHERE group_id = ? AND owner_id = ?""",
+                    (new_bonus, _json_dumps(claimed), group_id, row["owner_id"]),
+                )
+                updated += 1
+        return {
+            "already_granted": False,
+            "grant_id": gid,
+            "amount": amt,
+            "label": label,
+            "updated_players": updated,
+        }
+
     # ── 哪些群在玩 ────────────────────────────────────────────────────
 
     def mark_playing(self, group_id: str, now: str) -> None:
@@ -2538,9 +2522,11 @@ class GachaStore:
         if row is None:
             return ChargeState(initialized=False)
         keys = set(row.keys())
+        bonus = max(0, int(row["bonus_charges"])) if "bonus_charges" in keys and row["bonus_charges"] is not None else 0
+        claimed = tuple(_json_list(row["claimed_bonus_grants"])) if "claimed_bonus_grants" in keys else ()
         init_flag = bool(int(row["charges_init"])) if "charges_init" in keys else False
         if not init_flag:
-            return ChargeState(initialized=False)
+            return ChargeState(bonus=bonus, claimed_bonus_ids=claimed, initialized=False)
         return ChargeState(
             regen=int(row["regen_charges"]) if "regen_charges" in keys else REGEN_MAX,
             regen_anchor_at=str(row["regen_anchor_at"] or "") if "regen_anchor_at" in keys else "",
@@ -2548,6 +2534,8 @@ class GachaStore:
             last_chat_day=str(row["last_chat_day"] or "") if "last_chat_day" in keys else "",
             bot_interact=int(row["bot_interact_charges"]) if "bot_interact_charges" in keys else 0,
             last_interact_day=str(row["last_interact_day"] or "") if "last_interact_day" in keys else "",
+            bonus=bonus,
+            claimed_bonus_ids=claimed,
             initialized=True,
         )
 
@@ -2576,15 +2564,17 @@ class GachaStore:
         *,
         name: str = "",
     ) -> None:
-        """Persist settled 3-bucket charges for a player."""
+        """Persist settled charges (including independent bonus bucket) for a player."""
+        claimed_json = _json_dumps(list(charges.claimed_bonus_ids))
         with self._connect() as conn:
             conn.execute(
                 """INSERT INTO players (
                     group_id, owner_id, name,
                     charges_init, regen_charges, regen_anchor_at,
                     daily_chat_charges, last_chat_day,
-                    bot_interact_charges, last_interact_day
-                ) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?)
+                    bot_interact_charges, last_interact_day,
+                    bonus_charges, claimed_bonus_grants
+                ) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (group_id, owner_id) DO UPDATE SET
                     name = CASE WHEN excluded.name != '' THEN excluded.name ELSE players.name END,
                     charges_init = 1,
@@ -2593,7 +2583,9 @@ class GachaStore:
                     daily_chat_charges = excluded.daily_chat_charges,
                     last_chat_day = excluded.last_chat_day,
                     bot_interact_charges = excluded.bot_interact_charges,
-                    last_interact_day = excluded.last_interact_day""",
+                    last_interact_day = excluded.last_interact_day,
+                    bonus_charges = excluded.bonus_charges,
+                    claimed_bonus_grants = excluded.claimed_bonus_grants""",
                 (
                     group_id,
                     owner_id,
@@ -2604,6 +2596,8 @@ class GachaStore:
                     charges.last_chat_day,
                     charges.bot_interact,
                     charges.last_interact_day,
+                    max(0, int(charges.bonus)),
+                    claimed_json,
                 ),
             )
 
@@ -2617,18 +2611,27 @@ class GachaStore:
         now: str,
         name: str = "",
     ) -> tuple[int, str, ChargeState]:
-        """Atomically deduct 1 draw charge (regen -> daily_chat -> bot_interact), claim supply, and grant card.
+        """Atomically deduct 1 draw charge (regen -> daily_chat -> bot_interact -> bonus), claim supply, and grant card.
 
         Returns `(copies, spent_bucket, remaining_charges)`.
         Raises `NoCharges` if no charges are available, or `SoldOut` if limited supply is exhausted.
         """
         now_dt = parse_utc(now) or datetime.now(timezone.utc)
         with self._connect() as conn:
+            gs_row = conn.execute(
+                "SELECT bonus_grants FROM group_settings WHERE group_id = ?",
+                (group_id,),
+            ).fetchone()
+            grants = _json_objects(gs_row["bonus_grants"]) if gs_row is not None else []
             row = conn.execute(
                 "SELECT * FROM players WHERE group_id = ? AND owner_id = ?",
                 (group_id, owner_id),
             ).fetchone()
-            settled = settle_charges(self._charges_from_row(row), now=now_dt)
+            settled = settle_charges(
+                self._charges_from_row(row),
+                now=now_dt,
+                group_bonus_grants=grants,
+            )
             if settled.total <= 0:
                 raise NoCharges()
             if card.supply > 0:
@@ -2639,13 +2642,15 @@ class GachaStore:
                 if not taken:
                     raise SoldOut(card.card_id)
             after, spent_bucket = spend_one_charge(settled, now=now_dt)
+            claimed_json = _json_dumps(list(after.claimed_bonus_ids))
             conn.execute(
                 """INSERT INTO players (
                     group_id, owner_id, draw_date, draws_today, total, pity, name,
                     charges_init, regen_charges, regen_anchor_at,
                     daily_chat_charges, last_chat_day,
-                    bot_interact_charges, last_interact_day
-                ) VALUES (?, ?, ?, 1, 1, ?, ?, 1, ?, ?, ?, ?, ?, ?)
+                    bot_interact_charges, last_interact_day,
+                    bonus_charges, claimed_bonus_grants
+                ) VALUES (?, ?, ?, 1, 1, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (group_id, owner_id) DO UPDATE SET
                     draw_date = excluded.draw_date,
                     draws_today = players.draws_today + 1,
@@ -2658,7 +2663,9 @@ class GachaStore:
                     daily_chat_charges = excluded.daily_chat_charges,
                     last_chat_day = excluded.last_chat_day,
                     bot_interact_charges = excluded.bot_interact_charges,
-                    last_interact_day = excluded.last_interact_day""",
+                    last_interact_day = excluded.last_interact_day,
+                    bonus_charges = excluded.bonus_charges,
+                    claimed_bonus_grants = excluded.claimed_bonus_grants""",
                 (
                     group_id,
                     owner_id,
@@ -2671,6 +2678,8 @@ class GachaStore:
                     after.last_chat_day,
                     after.bot_interact,
                     after.last_interact_day,
+                    max(0, int(after.bonus)),
+                    claimed_json,
                 ),
             )
             _give(conn, group_id, owner_id, card.card_id, now)

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
+from typing import Any
 
 LOCAL_TIMEZONE = timezone(timedelta(hours=8), name="Asia/Shanghai")
 
@@ -83,11 +84,18 @@ class ChargeState:
     last_chat_day: str = ""
     bot_interact: int = 0
     last_interact_day: str = ""
+    bonus: int = 0
+    claimed_bonus_ids: tuple[str, ...] = ()
     initialized: bool = False
 
     @property
     def total(self) -> int:
-        return max(0, self.regen) + max(0, self.daily_chat) + max(0, self.bot_interact)
+        return (
+            max(0, self.regen)
+            + max(0, self.daily_chat)
+            + max(0, self.bot_interact)
+            + max(0, self.bonus)
+        )
 
     def next_regen_delta(self, now: datetime) -> timedelta | None:
         if self.regen >= REGEN_MAX:
@@ -106,10 +114,15 @@ def settle_charges(
     now: datetime,
     chat_days: list[str] | tuple[str, ...] = (),
     interact_days: list[str] | tuple[str, ...] = (),
+    group_bonus_grants: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
 ) -> ChargeState:
-    """Return a settled ChargeState applying elapsed 6h regens and any new daily chat/interaction days."""
+    """Return a settled ChargeState applying elapsed 6h regens, daily chat/interaction days, and group bonus grants."""
     now_utc = parse_utc(now) or datetime.now(timezone.utc)
     today = local_day_str(now_utc)
+
+    bonus = max(0, int(state.bonus))
+    claimed_list = [str(x).strip() for x in (state.claimed_bonus_ids or ()) if str(x).strip()]
+    claimed_set = set(claimed_list)
 
     if not state.initialized:
         regen = REGEN_MAX
@@ -154,6 +167,19 @@ def settle_charges(
         bot_interact = min(BOT_INTERACT_MAX, bot_interact + len(new_interact))
         last_interact_day = new_interact[-1]
 
+    for g in group_bonus_grants or ():
+        if not isinstance(g, dict):
+            continue
+        gid = str(g.get("id") or "").strip()
+        try:
+            amt = int(g.get("amount") or 0)
+        except (TypeError, ValueError):
+            amt = 0
+        if gid and amt > 0 and gid not in claimed_set:
+            bonus += amt
+            claimed_set.add(gid)
+            claimed_list.append(gid)
+
     return ChargeState(
         regen=regen,
         regen_anchor_at=anchor_iso,
@@ -161,13 +187,17 @@ def settle_charges(
         last_chat_day=last_chat_day,
         bot_interact=bot_interact,
         last_interact_day=last_interact_day,
+        bonus=bonus,
+        claimed_bonus_ids=tuple(claimed_list),
         initialized=True,
     )
 
 
 def spend_one_charge(state: ChargeState, *, now: datetime) -> tuple[ChargeState, str]:
-    """Consume 1 draw charge in priority order: regen -> daily_chat -> bot_interact.
+    """Consume 1 draw charge in priority order: regen -> daily_chat -> bot_interact -> bonus.
 
+    Spending capped buckets before uncapped independent bonus draws ensures 6h regen and
+    daily 5-cap buckets are never blocked while holding event gift draws.
     Raises ValueError if no charges remain.
     """
     now_utc = parse_utc(now) or datetime.now(timezone.utc)
@@ -183,6 +213,8 @@ def spend_one_charge(state: ChargeState, *, now: datetime) -> tuple[ChargeState,
                 last_chat_day=state.last_chat_day,
                 bot_interact=state.bot_interact,
                 last_interact_day=state.last_interact_day,
+                bonus=state.bonus,
+                claimed_bonus_ids=state.claimed_bonus_ids,
                 initialized=True,
             ),
             "regen",
@@ -196,6 +228,8 @@ def spend_one_charge(state: ChargeState, *, now: datetime) -> tuple[ChargeState,
                 last_chat_day=state.last_chat_day,
                 bot_interact=state.bot_interact,
                 last_interact_day=state.last_interact_day,
+                bonus=state.bonus,
+                claimed_bonus_ids=state.claimed_bonus_ids,
                 initialized=True,
             ),
             "daily_chat",
@@ -209,9 +243,26 @@ def spend_one_charge(state: ChargeState, *, now: datetime) -> tuple[ChargeState,
                 last_chat_day=state.last_chat_day,
                 bot_interact=state.bot_interact - 1,
                 last_interact_day=state.last_interact_day,
+                bonus=state.bonus,
+                claimed_bonus_ids=state.claimed_bonus_ids,
                 initialized=True,
             ),
             "bot_interact",
+        )
+    if state.bonus > 0:
+        return (
+            ChargeState(
+                regen=state.regen,
+                regen_anchor_at=state.regen_anchor_at,
+                daily_chat=state.daily_chat,
+                last_chat_day=state.last_chat_day,
+                bot_interact=state.bot_interact,
+                last_interact_day=state.last_interact_day,
+                bonus=state.bonus - 1,
+                claimed_bonus_ids=state.claimed_bonus_ids,
+                initialized=True,
+            ),
+            "bonus",
         )
     raise ValueError("no draw charges available")
 
@@ -238,9 +289,11 @@ def format_charges_compact(state: ChargeState, *, now: datetime, persona_name: s
     regen_hint = "已满" if rem is None else f"{format_duration_cn(rem)}后+1"
     chat_tag = "今日已领" if state.last_chat_day == today else "今日未领"
     int_tag = "今日已领" if state.last_interact_day == today else "今日未领"
+    bonus_part = f" · 活动赠抽 {state.bonus}" if state.bonus > 0 else ""
     return (
         f"当前共 {state.total} 次抽卡可用 ｜ "
         f"自然恢复 {state.regen}/{REGEN_MAX}（{regen_hint}） · "
         f"每日首言 {state.daily_chat}/{DAILY_CHAT_MAX}（{chat_tag}） · "
         f"{persona_name}互动 {state.bot_interact}/{BOT_INTERACT_MAX}（{int_tag}）"
+        f"{bonus_part}"
     )

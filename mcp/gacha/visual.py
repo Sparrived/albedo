@@ -669,23 +669,16 @@ def render_collection(
     pool: list[Card],
     persona_name: str,
     badges: list[str] | None = None,
-    unlocked_bonds: list[tuple[str, str]] | None = None,
-    total_bonds: int = 0,
 ) -> bytes:
-    """图鉴：本群卡池里的每一张，收到的亮着，没收到的是问号；顶部带收集徽章，底部带已点亮羁绊。"""
+    """图鉴：本群卡池里的每一张，收到的亮着，没收到的是问号；顶部带收集徽章。"""
     have = {item.card.card_id: item for item in owned}
     rows = max(1, -(-len(pool) // _COLS))
     width = _COLS * _CELL_W + (_COLS + 1) * _GAP
     badge_list = [b for b in (badges or []) if b][:3]
-    bond_list = list(unlocked_bonds or [])
     header_h = 166 if not badge_list else 200
-    bonds_h = 0
-    if total_bonds > 0 or bond_list:
-        bond_rows = max(1, -(-len(bond_list) // 2)) if bond_list else 1
-        bonds_h = 56 + bond_rows * 44 + 26
     pad_x = 34
     width = _COLS * _CELL_W + (_COLS - 1) * _GAP + pad_x * 2
-    height = header_h + rows * (_CELL_H + _GAP) + bonds_h + 44
+    height = header_h + rows * (_CELL_H + _GAP) + 44
     base = _night((width, height), owner_name, rarity="SR").convert("RGBA")
     overlay = Image.new("RGBA", base.size, (0, 0, 0, 0))
     draw = _FallbackDraw(ImageDraw.Draw(overlay))
@@ -809,106 +802,6 @@ def render_collection(
             if card.supply:
                 hint = "已发完" if card.sold_out else f"限量 {card.issued}/{card.supply}"
                 _centered_in(draw, x, y + 92, _CELL_W, hint, _font(15), color)
-
-    if total_bonds > 0 or bond_list:
-        by = header_h + rows * (_CELL_H + _GAP) + 14
-        draw.line([(pad_x + 4, by), (width - pad_x - 4, by)], fill=(*_GOLD, 95), width=1)
-        by += 14
-        locked_cnt = max(0, total_bonds - len(bond_list))
-        title_line = f"群友羁绊 · 已点亮 {len(bond_list)}/{max(total_bonds, len(bond_list))}"
-        draw.text((pad_x + 6, by), title_line, font=_font(20, bold=True), fill=_GOLD)
-        if locked_cnt > 0:
-            hint_b = f"还有 {locked_cnt} 组隐藏羁绊待集齐"
-            hf = _font(16)
-            draw.text((width - pad_x - 6 - draw.textlength(hint_b, font=hf), by + 4), hint_b, font=hf, fill=_FAINT)
-        by += 36
-        if bond_list:
-            col_w = (width - pad_x * 2 - _GAP) // 2
-            for idx, (pair_lbl, btitle) in enumerate(bond_list):
-                col, brow = idx % 2, idx // 2
-                bx = pad_x + col * (col_w + _GAP)
-                ry = by + brow * 44
-                _draw_glass_panel(draw, [bx, ry, bx + col_w, ry + 36], radius=12, accent=_GOLD, left_bar=False)
-                txt = f"★ {_clean_text(pair_lbl)[:14]} · {_clean_text(btitle)[:10]}"
-                draw.text((bx + 12, ry + 7), txt, font=_font(17, bold=True), fill=_SILVER)
-        else:
-            draw.text((pad_x + 6, by + 6), "同时集齐一对搭档的卡即可点亮隐藏羁绊～", font=_font(17), fill=_SOFT)
-
-    base = Image.alpha_composite(base, overlay)
-    out = io.BytesIO()
-    base.convert("RGB").save(out, format="PNG", optimize=True)
-    return out.getvalue()
-
-
-def render_bonds(
-    *,
-    owner_name: str,
-    unlocked: list[tuple[str, str, str]],
-    total_bonds: int,
-    persona_name: str,
-) -> bytes:
-    """群友羁绊卡：展示已点亮的搭档羁绊与隐藏数量。"""
-    width = 680
-    pad = 38
-    item_h = 102
-    gap = 14
-    body_h = max(1, len(unlocked)) * (item_h + gap) if unlocked else 110
-    height = 156 + body_h + 72
-    base = _night((width, height), f"bonds:{owner_name}", rarity="SSR").convert("RGBA")
-    overlay = Image.new("RGBA", base.size, (0, 0, 0, 0))
-    draw = _FallbackDraw(ImageDraw.Draw(overlay))
-
-    _draw_ornate_frame(draw, width, height, _GOLD, extra_ring=True)
-
-    owner = _clean_text(owner_name)
-    persona = _clean_text(persona_name)
-    draw.text((pad, 36), f"{owner[:12]}的群友羁绊", font=_font(36, bold=True, cute=True), fill=_SILVER)
-    draw.text(
-        (pad, 88),
-        f"已点亮 {len(unlocked)}/{max(total_bonds, len(unlocked))} 组",
-        font=_font(22),
-        fill=_GOLD,
-    )
-    sign = f"—— {persona}的图鉴"
-    sf = _font_for(sign, 19, cute=True)
-    draw.text((width - pad - draw.textlength(sign, font=sf), 94), sign, font=sf, fill=_SOFT)
-
-    y = 144
-    if unlocked:
-        for pair_lbl, title, desc in unlocked:
-            _draw_glass_panel(draw, [pad, y, width - pad, y + item_h], radius=15, accent=_GOLD, left_bar=True)
-            header = f"★ {_clean_text(pair_lbl)[:24]}"
-            draw.text((pad + 20, y + 12), header, font=_font(21, bold=True), fill=_SILVER)
-            tag = f"「{_clean_text(title)[:12]}」"
-            tf = _font_for(tag, 20, cute=True)
-            draw.text((width - pad - 16 - draw.textlength(tag, font=tf), y + 14), tag, font=tf, fill=_GOLD)
-            dline = _clean_text(desc) or "经常在群里互相接话的默契搭档"
-            df = _font(17)
-            for idx, ln in enumerate(_wrap(draw, dline, df, width - pad * 2 - 42)[:2]):
-                draw.text((pad + 20, y + 48 + idx * 23), ln, font=df, fill=_SOFT)
-            y += item_h + gap
-    else:
-        draw.rounded_rectangle(
-            [pad, y, width - pad, y + 86],
-            radius=14,
-            fill=(255, 255, 255, 14),
-            outline=(*_FAINT, 120),
-            width=1,
-        )
-        _centered_in(
-            draw,
-            pad,
-            y + 30,
-            width - pad * 2,
-            "同时集齐一对搭档的卡，即可点亮隐藏羁绊～",
-            _font(20),
-            _SOFT,
-        )
-        y += 100
-
-    locked = max(0, total_bonds - len(unlocked))
-    foot = f"还有 {locked} 组隐藏羁绊等你发现" if locked > 0 else "本群全部隐藏羁绊已点亮！"
-    _centered_in(draw, pad, height - 44, width - pad * 2, foot, _font(18), _FAINT)
 
     base = Image.alpha_composite(base, overlay)
     out = io.BytesIO()

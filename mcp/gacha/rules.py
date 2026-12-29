@@ -14,11 +14,14 @@ from datetime import datetime, timezone
 from typing import Any
 
 from .charges import LOCAL_TIMEZONE
-from .store import Card, Deck
+from .store import KIND_PERSONAL_SP, Card, Deck
 
 R, SR, SSR, UR = "R", "SR", "SSR", "UR"
-#: 从低到高。
+SP, SSP = "SP", "SSP"
+#: 基础四档稀有度（从低到高）。
 RARITIES = (R, SR, SSR, UR)
+#: 活动专属特殊稀有度（不计入基础 60/30/8/2 四档）。
+SPECIAL_RARITIES = (SP, SSP)
 RATES: dict[str, float] = {R: 0.60, SR: 0.30, SSR: 0.08, UR: 0.02}
 #: 第这么多抽仍没出 SSR 以上时，这一抽必出 SSR 以上（卡池里有的话）。
 PITY_AT = 40
@@ -61,6 +64,25 @@ def normalize_rarity_rates(raw: dict[str, Any] | None) -> dict[str, float] | Non
     if total <= 0:
         return None
     return {r: cleaned[r] / total for r in RARITIES}
+
+
+def deck_pool_share(deck: Deck) -> float | None:
+    """读取卡组在开放大池中的固定保底占比（`deck.caps["pool_share"]`，例如 0.80 表示 80% 概率抽到本卡组）。"""
+    caps = deck.caps or {}
+    raw = caps.get("pool_share")
+    if raw is None:
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if val <= 0:
+        return None
+    if 1.0 < val < 100.0:
+        val = val / 100.0
+    if 0.0 < val < 1.0:
+        return val
+    return None
 
 
 def deck_draw_weight(deck: Deck) -> float:
@@ -145,6 +167,8 @@ class DeckPoolEntry:
     card_counts: dict[str, int]
     total_cards: int
     cards_by_rarity: dict[str, list[Card]] = field(default_factory=dict)
+    pool_share: float | None = None
+    has_personal_sp: bool = False
 
 
 @dataclass(slots=True)
@@ -160,16 +184,17 @@ def compute_pool_odds(
     decks_with_cards: Sequence[tuple[Deck, Sequence[Card]]],
 ) -> PoolOdds:
     """计算开放大池的精确两阶段概率表：
-    1) 第一阶段：仅对当前有可抽卡的开放卡组，按 `draw_weight` 归一化得到各卡组抽中概率 `deck_prob`；
-    2) 第二阶段：在每个卡组内部，按该卡组的 `rarity_rates`（默认 60/30/8/2），对本卡组实际有卡的稀有度按比例归一化得到 `in_deck_rates`；
+    1) 第一阶段：仅对当前有可抽卡的开放卡组，优先满足带 `pool_share`（如 0.80 = 80%）的限定主打池占比，
+       剩余概率由其他卡组按 `draw_weight` 比例分配得到各卡组抽中概率 `deck_prob`；
+    2) 第二阶段：在每个卡组内部，按该卡组的 `rarity_rates`（默认 60/30/8/2），对本卡组实际有卡的基础四档稀有度按比例归一化得到 `in_deck_rates`；
     3) 联合概率 `joint_rates[r] = deck_prob * in_deck_rates[r]`，汇总得到全局综合出率 `effective_rarity_totals`。
     """
-    active_raw: list[tuple[Deck, float, dict[str, list[Card]]]] = []
+    active_raw: list[tuple[Deck, float, float | None, dict[str, list[Card]]]] = []
     empty_decks: list[Deck] = []
     for deck, cards in decks_with_cards:
         if not deck.drawable:
             continue
-        avail = [c for c in cards if not c.sold_out]
+        avail = [c for c in cards if not c.sold_out and c.kind != KIND_PERSONAL_SP]
         if not avail:
             empty_decks.append(deck)
             continue
@@ -177,25 +202,51 @@ def compute_pool_odds(
         for c in avail:
             r = (c.rarity or R).upper()
             if r not in RATES:
-                r = R
+                continue
             by_rar.setdefault(r, []).append(c)
-        active_raw.append((deck, deck_draw_weight(deck), by_rar))
+        if not by_rar:
+            empty_decks.append(deck)
+            continue
+        active_raw.append((deck, deck_draw_weight(deck), deck_pool_share(deck), by_rar))
 
-    total_weight = sum(w for _, w, _ in active_raw)
+    # Stage 1: Exact pool_share reservation (e.g. 0.80 -> 80%), remaining split by draw_weight
+    shared_items = [item for item in active_raw if item[2] is not None]
+    weighted_items = [item for item in active_raw if item[2] is None]
+    prob_by_deck_id: dict[str, float] = {}
+    if shared_items and weighted_items:
+        raw_shared_sum = sum(float(item[2] or 0.0) for item in shared_items)
+        max_reserved = 0.95
+        scale = (max_reserved / raw_shared_sum) if raw_shared_sum > max_reserved else 1.0
+        reserved = 0.0
+        for d, _w, sh, _by in shared_items:
+            p = float(sh or 0.0) * scale
+            prob_by_deck_id[d.deck_id] = p
+            reserved += p
+        rem = max(0.0, 1.0 - reserved)
+        w_sum = sum(w for _, w, _, _ in weighted_items)
+        for d, w, _sh, _by in weighted_items:
+            prob_by_deck_id[d.deck_id] = rem * (w / w_sum) if w_sum > 0 else (rem / len(weighted_items))
+    elif shared_items:
+        sh_sum = sum(float(item[2] or 0.0) for item in shared_items)
+        for d, _w, sh, _by in shared_items:
+            prob_by_deck_id[d.deck_id] = (float(sh or 0.0) / sh_sum) if sh_sum > 0 else (1.0 / len(shared_items))
+    else:
+        w_sum = sum(w for _, w, _, _ in active_raw)
+        for d, w, _sh, _by in active_raw:
+            prob_by_deck_id[d.deck_id] = (w / w_sum) if w_sum > 0 else (1.0 / max(1, len(active_raw)))
+
     entries: list[DeckPoolEntry] = []
     eff_totals = {r: 0.0 for r in RARITIES}
     total_cards = 0
     any_high = False
 
-    for deck, weight, by_rar in active_raw:
-        deck_prob = (weight / total_weight) if total_weight > 0 else (1.0 / len(active_raw))
+    for deck, weight, share, by_rar in active_raw:
+        deck_prob = prob_by_deck_id[deck.deck_id]
         base_rates, is_custom = deck_rarity_rates(deck)
         present = [r for r in RARITIES if by_rar.get(r)]
-        # Normalize base_rates across rarities actually present in this deck
         present_w = {r: max(0.0, base_rates.get(r, 0.0)) for r in present}
         sum_pw = sum(present_w.values())
         if sum_pw <= 0:
-            # Fallback to global RATES for present rarities, or equal split
             present_w = {r: RATES.get(r, 0.01) for r in present}
             sum_pw = sum(present_w.values()) or 1.0
         in_deck_rates = {r: (present_w[r] / sum_pw if r in present_w else 0.0) for r in RARITIES}
@@ -219,6 +270,8 @@ def compute_pool_odds(
                 card_counts=card_counts,
                 total_cards=cnt,
                 cards_by_rarity=by_rar,
+                pool_share=share,
+                has_personal_sp=bool((deck.caps or {}).get("personal_sp")),
             )
         )
 
@@ -229,6 +282,15 @@ def compute_pool_odds(
         has_high_rarity=any_high,
         total_cards=total_cards,
     )
+
+
+def roll_card_in_entry(entry: DeckPoolEntry, rng: random.Random) -> tuple[Card, str]:
+    """在已选定的开放卡组内按 `in_deck_rates` 掷出稀有度并等概率抽一张基础卡。"""
+    avail_r = [r for r in RARITIES if entry.cards_by_rarity.get(r)]
+    r_weights = [max(0.0, entry.in_deck_rates.get(r, 0.0)) for r in avail_r]
+    rolled = rng.choices(avail_r, weights=r_weights, k=1)[0]
+    card = rng.choice(entry.cards_by_rarity[rolled])
+    return card, rolled
 
 
 def draw_from_pool(
@@ -262,11 +324,8 @@ def draw_from_pool(
             return DrawResult(card=card, rolled=rolled, pity_after=0, deck=chosen.deck)
 
     chosen = rng.choices(odds.entries, weights=[e.deck_prob for e in odds.entries], k=1)[0]
-    avail_r = [r for r in RARITIES if chosen.cards_by_rarity.get(r)]
-    r_weights = [max(1e-9, chosen.in_deck_rates.get(r, 0.0)) for r in avail_r]
-    rolled = rng.choices(avail_r, weights=r_weights, k=1)[0]
-    card = rng.choice(chosen.cards_by_rarity[rolled])
-    high = RARITIES.index(card.rarity) >= RARITIES.index(SSR)
+    card, rolled = roll_card_in_entry(chosen, rng)
+    high = card.rarity in (SSR, UR)
     return DrawResult(card=card, rolled=rolled, pity_after=0 if high else pity + 1, deck=chosen.deck)
 
 

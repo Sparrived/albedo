@@ -309,8 +309,8 @@ def build_pool_treemap_html(
     else:
         canvas_h = 680.0
 
-    # Gentle perceptual weighting for outer deck boxes so smaller decks (e.g. 10-12%) remain legible
-    outer_weights = [max(0.115, e.deck_prob ** 0.78) for e in entries]
+    # Gentle perceptual weighting for outer deck boxes so smaller decks (e.g. 5-10% alongside an 80% hero deck) remain legible
+    outer_weights = [max(0.135, e.deck_prob ** 0.76) for e in entries]
     outer_rects = squarify(outer_weights, 0.0, 0.0, canvas_w, canvas_h)
     outer_gap = 8.0
     inner_gap = 5.0
@@ -345,6 +345,9 @@ def build_pool_treemap_html(
         present_rars = [r for r in RARITIES if entry.in_deck_rates.get(r, 0.0) > 0 and entry.card_counts.get(r, 0) > 0]
         if len(present_rars) == 1:
             rar_weights = [1.0]
+        elif inner_w < 265.0:
+            # Narrow secondary deck box: soften contrast slightly so small SSR/UR slices keep legible width
+            rar_weights = [max(0.24, entry.in_deck_rates[r] ** 0.50) for r in present_rars]
         else:
             # Perceptual floor so 2% UR nested square stays cleanly readable while preserving R > SR > SSR > UR
             rar_weights = [max(0.115, entry.in_deck_rates[r] ** 0.60) for r in present_rars]
@@ -378,7 +381,7 @@ def build_pool_treemap_html(
                     f'<div class="rt-joint">总 {joint_pct}</div>'
                 )
                 sz_cls = "sz-md"
-            elif rw < 94.0 and rh >= 58.0:
+            elif rw >= 52.0 and rh >= 58.0:
                 # Tall-narrow tile (e.g. small UR/SSR column): stack cleanly vertically with generous side margins
                 body = (
                     f'<div class="rt-code sm" style="color:{rp["color"]}">{rar}</div>'
@@ -386,6 +389,13 @@ def build_pool_treemap_html(
                     f'<div class="rt-joint xs">总 {joint_pct}</div>'
                 )
                 sz_cls = "sz-tall"
+            elif rw < 52.0 and rh >= 52.0:
+                # Ultra-narrow tall tile inside a squeezed secondary deck: keep code + rate crisp with zero clipping
+                body = (
+                    f'<div class="rt-code xxs" style="color:{rp["color"]}">{rar}</div>'
+                    f'<div class="rt-pct xxs" style="color:{rp["color"]}">{in_pct}</div>'
+                )
+                sz_cls = "sz-xtall"
             elif rw >= 68.0 and rh >= 40.0:
                 body = (
                     f'<div class="rt-inline"><span class="rt-code sm" style="color:{rp["color"]}">{rar}</span>'
@@ -408,6 +418,7 @@ def build_pool_treemap_html(
             )
 
         custom_badge = '<span class="cust-dot">定制出率</span>' if entry.custom_rarity_rates else ""
+        sp_badge = '<span class="sp-dot">首抽必得 SP</span>' if entry.has_personal_sp else ""
         tile_bg = (
             f'url("{surf["tex_uri"]}"), '
             f'radial-gradient(circle at 86% 14%, {_hex_rgba(surf["accent"], 0.22 if not is_light else 0.14)}, transparent 54%), '
@@ -440,7 +451,7 @@ def build_pool_treemap_html(
             f'<span class="dk-prob" style="color:{prob_col}">{_fmt_pct(entry.deck_prob)}</span>'
             f"</div>"
             f'<div class="dk-hdr-row2">'
-            f'<span class="dk-meta-l"><span class="ltag {life_cls}">{_esc(life_lbl)}</span>{custom_badge}</span>'
+            f'<span class="dk-meta-l"><span class="ltag {life_cls}">{_esc(life_lbl)}</span>{sp_badge}{custom_badge}</span>'
             f'<span class="dk-coll">已收 {got}/{vis_total}</span>'
             f"</div>"
             f"</div>"
@@ -609,7 +620,13 @@ def build_pool_treemap_html(
       font-size: 10px; font-weight: 800; padding: 1px 5px; border-radius: 4px;
       background: rgba(251,191,36,0.22); color: #fde68a; white-space: nowrap;
     }}
+    .sp-dot {{
+      font-size: 10px; font-weight: 800; padding: 1px 6px; border-radius: 999px;
+      background: linear-gradient(135deg, rgba(185,236,255,0.26), rgba(246,223,176,0.26));
+      color: #fff3d1; border: 1px solid rgba(185,236,255,0.58); white-space: nowrap;
+    }}
     .dk-light .cust-dot {{ background: rgba(180,83,9,0.16); color: #9a3412; }}
+    .dk-light .sp-dot {{ background: rgba(31,111,159,0.14); color: #164e63; border-color: rgba(31,111,159,0.42); }}
     .dk-coll {{
       font-size: 11px; font-weight: 700; white-space: nowrap; flex: 0 0 auto;
     }}
@@ -635,12 +652,14 @@ def build_pool_treemap_html(
     .rar-tile.sz-lg {{ justify-content: space-between; padding: 8px 10px; }}
     .rar-tile.sz-md {{ justify-content: space-between; padding: 6px 8px; }}
     .rar-tile.sz-tall {{ align-items: center; justify-content: center; padding: 5px 4px; gap: 3px; text-align: center; }}
+    .rar-tile.sz-xtall {{ align-items: center; justify-content: center; padding: 4px 2px; gap: 2px; text-align: center; }}
     .rar-tile.sz-sm {{ align-items: center; padding: 3px 5px; gap: 1px; }}
     .rar-tile.sz-xs {{ align-items: center; padding: 2px 4px; }}
     .rt-top {{ display: flex; align-items: center; justify-content: space-between; gap: 4px; }}
     .rt-code {{ font-size: 13px; font-weight: 900; letter-spacing: 0.4px; white-space: nowrap; }}
     .rt-code.sm {{ font-size: 11.5px; }}
     .rt-code.xs {{ font-size: 10.5px; }}
+    .rt-code.xxs {{ font-size: 9.5px; letter-spacing: 0; }}
     .rt-cnt {{ font-size: 10.5px; font-weight: 700; opacity: 0.80; white-space: nowrap; }}
     .dk-dark .rt-cnt {{ color: #d5e2ff; }}
     .dk-light .rt-cnt {{ color: #4a3928; }}
@@ -649,6 +668,7 @@ def build_pool_treemap_html(
     .rt-pct.md {{ font-size: 18px; }}
     .rt-pct.sm {{ font-size: 13px; }}
     .rt-pct.xs {{ font-size: 11.5px; }}
+    .rt-pct.xxs {{ font-size: 10.5px; }}
     .rt-inline {{ display: flex; align-items: baseline; justify-content: center; gap: 4px; white-space: nowrap; }}
     .rt-joint {{ font-size: 11px; font-weight: 700; white-space: nowrap; }}
     .rt-joint.xs {{ font-size: 10px; }}

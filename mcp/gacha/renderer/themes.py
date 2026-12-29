@@ -25,6 +25,7 @@ from ..store import (
     KIND_MEMBER,
     KIND_MOMENT,
     KIND_MOOD,
+    KIND_PERSONAL_SP,
     KIND_RELIC,
     KIND_SPECIAL,
     Card,
@@ -99,6 +100,7 @@ _TYPE_LABELS = {
     KIND_RELIC: "梗物",
     KIND_SPECIAL: "特典",
     KIND_AWAKENED: "觉醒",
+    KIND_PERSONAL_SP: "专属",
 }
 
 _RARITY_LABELS = {
@@ -106,6 +108,8 @@ _RARITY_LABELS = {
     "SR": "★ SR",
     "SSR": "✦ SSR",
     "UR": "❖ UR",
+    "SP": "✦ SP",
+    "SSP": "❖ SSP",
 }
 
 _STATUS_LABELS = {
@@ -181,11 +185,23 @@ def _safe_custom_css(deck: Deck | None) -> str:
         return ""
     raw = re.sub(r"</\s*style", "", raw, flags=re.I)
     raw = re.sub(r"<\s*script", "", raw, flags=re.I)
-    return raw[:4000]
+    return raw[:10000]
 
 
 def _rarity_css_vars(rarity: str) -> tuple[str, str, str]:
     r = (rarity or "R").upper()
+    if r == "SSP":
+        return (
+            "#ffe4a3",
+            "#8ceeff",
+            "linear-gradient(135deg, #8ceeff 0%, #ffe4a3 26%, #ff9fc8 52%, #b59cff 78%, #8ceeff 100%)",
+        )
+    if r == "SP":
+        return (
+            "#b9ecff",
+            "#f6dfb0",
+            "linear-gradient(135deg, #6b8bb8 0%, #d8f0ff 28%, #fff6e0 52%, #d8b56c 76%, #6482ad 100%)",
+        )
     if r == "UR":
         return (
             "#ff9bc2",
@@ -212,6 +228,8 @@ def _rarity_css_vars(rarity: str) -> tuple[str, str, str]:
 
 
 def _card_seq_text(card: Card, deck: Deck | None, deck_total: int) -> str:
+    if card.kind == KIND_PERSONAL_SP:
+        return "2027专属"
     if deck is not None and card.deck_seq > 0:
         if deck_total > 0:
             return f"{card.deck_seq:02d}/{deck_total:02d}"
@@ -476,7 +494,22 @@ html, body {{
       transparent 100%
     );
 }}
-.rarity-UR .tex-foil {{
+.rarity-SP .tex-foil {{
+  background:
+    linear-gradient(
+      122deg,
+      rgba(220,244,255,0.24) 0%,
+      rgba(185,236,255,0.06) 17%,
+      transparent 31%,
+      rgba(246,223,176,0.16) 46%,
+      rgba(255,255,255,0.22) 51%,
+      rgba(170,232,255,0.14) 56%,
+      transparent 70%,
+      rgba(246,223,176,0.10) 88%,
+      transparent 100%
+    );
+}}
+.rarity-UR .tex-foil, .rarity-SSP .tex-foil {{
   background:
     repeating-linear-gradient(
       132deg,
@@ -1625,6 +1658,16 @@ def _render_custom_template(ctx: dict[str, Any], raw_template: str) -> str:
     tpl = _sanitize_html_template(raw_template)
     is_light = bool(ctx["style_config"].get("is_light"))
     quote_txt = f"“{_esc(ctx['quote'])}”" if ctx["quote"] else ""
+    quote_html = f'<div class="ny-quote clamp-2">{quote_txt}</div>' if ctx["quote"] else ""
+    subtitle_html = f'<div class="ny-sub">{_esc(ctx["subtitle_title"])}</div>' if ctx["subtitle_title"] else ""
+    card = ctx["card"]
+    if card.kind == KIND_PERSONAL_SP:
+        chapter_badge = "2027·01·01 满星典藏" if ctx["rarity"] == "SSP" else "2027·01·01 元旦专属"
+    elif card.deck_seq > 0:
+        first_tag = _clean(card.tags[0]) if card.tags else ""
+        chapter_badge = f"CH.{card.deck_seq:02d} · {first_tag}" if first_tag else f"CH.{card.deck_seq:02d}"
+    else:
+        chapter_badge = ctx["type_label"]
     tokens = {
         "{{card_label}}": _esc(ctx["card_label"]),
         "{{seq_text}}": _esc(ctx["seq_text"]),
@@ -1635,8 +1678,11 @@ def _render_custom_template(ctx: dict[str, Any], raw_template: str) -> str:
         "{{stars_html}}": _stars_html(ctx["stars"]),
         "{{display_name}}": _esc(ctx["display_name"]),
         "{{subtitle_title}}": _esc(ctx["subtitle_title"]),
+        "{{subtitle_html}}": subtitle_html,
+        "{{chapter_badge}}": _esc(chapter_badge),
         "{{hero_html}}": ctx["hero_html"],
         "{{quote}}": quote_txt,
+        "{{quote_html}}": quote_html,
         "{{tags_html}}": _tags_html(ctx["card"], "starlight"),
         "{{skill_name}}": _esc(ctx["skill_name"]),
         "{{skill_text}}": _esc(ctx["skill_text"]),
@@ -1705,7 +1751,9 @@ def build_card_html(
         style=style if style != "custom" else "starlight",
     )
     limited_text = ""
-    if card.supply > 0 and card.kind != KIND_AWAKENED:
+    if card.kind == KIND_PERSONAL_SP:
+        limited_text = "满星SSP专属典藏" if (card.rarity or "").upper() == "SSP" else "元旦专属 · 满3★进阶SSP"
+    elif card.supply > 0 and card.kind != KIND_AWAKENED:
         limited_text = f"限量 {card.issued}/{card.supply}"
     elif card.kind == KIND_AWAKENED:
         limited_text = "满星觉醒专属"
@@ -1934,6 +1982,8 @@ _LIGHT_PAGE_RARITY_INK: dict[str, str] = {
     "SR": "#6834b8",
     "SSR": "#9c6208",
     "UR": "#b01e62",
+    "SP": "#1f6f9f",
+    "SSP": "#a33c7c",
 }
 
 
@@ -2056,8 +2106,6 @@ def build_collection_html(
     persona_name: str,
     deck: Deck | None = None,
     badges: list[str] | None = None,
-    unlocked_bonds: list[tuple[str, str]] | None = None,
-    total_bonds: int = 0,
     page: int = 1,
     total_pages: int = 1,
     total_got: int | None = None,
@@ -2155,25 +2203,6 @@ def build_collection_html(
         cls = "edge-tab" + (" active" if is_act else "") + (" edge-tab-ascii" if is_ascii else "")
         tab_els.append(f'<div class="{cls}"><span>{_esc(short_lbl)}</span></div>')
     tabs_html = "".join(tab_els)
-
-    # Compact gilded bonds bookmark slip on page 1
-    bonds_html = ""
-    if page == 1 and (total_bonds > 0 or unlocked_bonds):
-        b_list = list(unlocked_bonds or [])
-        locked_cnt = max(0, total_bonds - len(b_list))
-        chips = "".join(
-            f'<span class="bond-chip">✦ {_esc(pair)} · <b>{_esc(bt)}</b></span>'
-            for pair, bt in b_list[:4]
-        )
-        if not chips:
-            chips = '<span class="bond-empty">同时集齐一对搭档的任意卡片即可点亮隐藏羁绊</span>'
-        extra = f'<span class="bond-more">+{locked_cnt} 隐藏</span>' if locked_cnt > 0 else '<span class="bond-more">全点亮</span>'
-        bonds_html = (
-            '<div class="bonds-ribbon">'
-            f'  <span class="bonds-lbl">❖ 群友羁绊 {len(b_list)}/{max(total_bonds, len(b_list))}</span>'
-            f'  <div class="bonds-list">{chips}{extra}</div>'
-            '</div>'
-        )
 
     folio_l = f"P.{page * 2 - 1:02d}"
     folio_r = f"P.{page * 2:02d}"
@@ -2640,30 +2669,6 @@ def build_collection_html(
     .ft-hint {{
       min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
     }}
-
-    /* Bottom Gilded Bonds Slip Bookmark */
-    .bonds-ribbon {{
-      position: relative; z-index: 6;
-      margin-top: 10px; padding: 8px 16px; border-radius: 10px;
-      background: {'rgba(246,238,220,0.94)' if is_light_page else 'rgba(9,15,30,0.86)'};
-      border: 1px solid {prof['line']};
-      display: flex; align-items: center; gap: 12px;
-      color: {prof['page_fg']};
-    }}
-    .bonds-lbl {{
-      font-size: 12.5px; font-weight: 900; color: {prof['accent']}; white-space: nowrap;
-    }}
-    .bonds-list {{
-      display: flex; align-items: center; flex-wrap: nowrap; gap: 7px; overflow: hidden; flex: 1;
-    }}
-    .bond-chip {{
-      font-size: 11.5px; padding: 2px 9px; border-radius: 999px; white-space: nowrap;
-      background: {prof['accent_soft']}; border: 1px solid {prof['line']};
-    }}
-    .bond-empty {{ font-size: 12px; color: {prof['page_muted']}; }}
-    .bond-more {{
-      font-size: 11px; font-weight: 700; color: {prof['page_muted']}; white-space: nowrap; margin-left: auto;
-    }}
     """
 
     return f"""<!doctype html><html><head><meta charset="utf-8"><style>{css}</style></head>
@@ -2726,7 +2731,6 @@ def build_collection_html(
             </div>
           </div>
         </div>
-        {bonds_html}
       </div>
     </div></body></html>"""
 
@@ -3397,10 +3401,6 @@ def build_help_html(
                     <div class="cmd-row">
                       <span class="cmd-k">/送卡 <span class="cmd-arg">&lt;人&gt; &lt;编号&gt;</span><span class="cmd-sep">·</span>/换卡 <span class="cmd-arg">&lt;人&gt; &lt;我的&gt; &lt;他的&gt;</span></span>
                       <span class="cmd-v">赠送非觉醒卡，或发起换卡（10 分钟内 /同意交换）</span>
-                    </div>
-                    <div class="cmd-row">
-                      <span class="cmd-k">/羁绊</span>
-                      <span class="cmd-v">集齐高频搭档双方的卡，自动点亮隐藏羁绊称号</span>
                     </div>
                     <div class="cmd-row">
                       <span class="cmd-k">/我的卡 <span class="cmd-arg">[重铸 | 收藏家 | 画我·不画我 | 退出]</span></span>

@@ -285,26 +285,17 @@ class TestGachaMCP(unittest.TestCase):
                 )
                 self.assertFalse(svc.store.likeness_denied("1057020972", "qq_2388389247"))
 
-                # Bonds auto-detection from state.db + unlocked bond & collection badges
+                # Collection badges still render cleanly without removed bond system
                 svc.store.grant(group_id="1057020972", owner_id="qq_2388389247", card_id=c1.card_id, now=now_iso)
-                _, res = call(
-                    {"jsonrpc": "2.0", "id": 17, "method": "tools/call", "params": {"name": "gacha", "arguments": {"action": "bonds"}}},
-                    master_h,
-                )
-                btxt = res["result"]["content"][0]["text"]
-                self.assertIn("群友羁绊", btxt)
-                self.assertIn("1/1", btxt)
-
                 _, res = call(
                     {"jsonrpc": "2.0", "id": 18, "method": "tools/call", "params": {"name": "gacha", "arguments": {"action": "collection"}}},
                     master_h,
                 )
                 ctxt = res["result"]["content"][0]["text"]
                 self.assertIn("满星大师", ctxt)
-                self.assertIn("羁绊达人", ctxt)
-                self.assertIn("已点亮 1/1", ctxt)
+                self.assertNotIn("羁绊", ctxt)
 
-                # Direct /slash fast-path returns pure image for image commands and clean text for quota-exhausted
+                # Direct /slash fast-path returns pure image for image commands and ignores removed /羁绊
                 def call_slash(cmd: str, hdrs: dict[str, str]):
                     resp = asyncio.run(server.handle_slash(_FakeRequest({"text": cmd}, hdrs)))
                     return resp.status_code, json.loads(resp.body.decode("utf-8"))
@@ -318,10 +309,7 @@ class TestGachaMCP(unittest.TestCase):
 
                 code, sres = call_slash("/羁绊", master_h)
                 self.assertEqual(code, 200)
-                self.assertTrue(sres["handled"])
-                self.assertEqual(sres["text"], "")
-                self.assertEqual(len(sres["images"]), 1)
-                self.assertTrue(sres["images"][0].startswith("~/gacha_renders/bonds_"))
+                self.assertFalse(sres["handled"])
 
                 code, sres = call_slash("/抽卡 帮助", master_h)
                 self.assertEqual(code, 200)
@@ -2348,6 +2336,463 @@ aliases:
             self.assertIn("【抽卡成功】", draw_res)
             self.assertIn("来自卡组：《", draw_res)
 
+    def test_v2_yuebai_card_update_editorial_permissions_s0_guard_and_whispers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            now_iso = datetime(2026, 12, 27, 3, 10, tzinfo=timezone.utc).isoformat()
+            svc = server.GachaService(
+                data_dir=root / "gacha",
+                home_dir=root / "home",
+                state_db=root / "state.db",
+                persona_name="月白",
+            )
+            av_dir = root / "gacha" / "avatars"
+            av_dir.mkdir(parents=True, exist_ok=True)
+            buf = BytesIO()
+            Image.new("RGB", (96, 96), (70, 120, 180)).save(buf, format="JPEG")
+            (av_dir / "2940667688.jpg").write_bytes(buf.getvalue())
+
+            s0 = svc.store.create_deck(
+                group_id="1057020972",
+                slug="s0",
+                name="S0 · 创世典藏",
+                kind="legacy",
+                source="system",
+                style="legacy_classic",
+                status=DECK_STATUS_ARCHIVED,
+                now=now_iso,
+            )
+            core = svc.store.ensure_core_deck("1057020972", now=now_iso)
+
+            c_s0 = svc.store.add_card(
+                group_id="1057020972",
+                subject_id="qq_2940667688",
+                subject_name="前前前世",
+                subject_uid="2940667688",
+                rarity="R",
+                title="注释和语义反着写的判官",
+                skill_name="求求了，写一下嘛",
+                skill_text="连喊三声求求了。",
+                note="旧版批注",
+                stats={},
+                now=now_iso,
+                deck_id=s0.deck_id,
+                card_type=KIND_MEMBER,
+            )
+            c_core = svc.store.add_card(
+                group_id="1057020972",
+                subject_id="qq_2940667688",
+                subject_name="前前前世",
+                subject_uid="2940667688",
+                rarity="R",
+                title="人在上海，心在成都",
+                skill_name="异地订阅",
+                skill_text="即使不在成都，也能同步接收当地预警。抵达后连续四天见面。",
+                note="外套可以隔天轮换，想见的人可得天天见喵。",
+                quote="我在上海，我只是订阅了成都的地震预警",
+                tags=["跨城预警", "四天两件", "天天见面"],
+                stats={},
+                now=now_iso,
+                deck_id=core.deck_id,
+                card_type=KIND_MEMBER,
+            )
+            svc.store.grant(group_id="1057020972", owner_id="qq_2364852749", card_id=c_core.card_id, now=now_iso)
+            svc.store.grant(group_id="1057020972", owner_id="qq_2364852749", card_id=c_core.card_id, now=now_iso)
+            svc.store.star_up(group_id="1057020972", owner_id="qq_2364852749", card_id=c_core.card_id, note="天天见面也要看预警喵")
+            svc.store.grant(group_id="1057020972", owner_id="qq_2364852749", card_id=c_core.card_id, now=now_iso)
+            svc.store.star_up(group_id="1057020972", owner_id="qq_2364852749", card_id=c_core.card_id, note="赛博地震哨兵报道喵")
+
+            # 1) Direct /slash calls can NEVER invoke card_update
+            slash_block = asyncio.run(
+                svc.handle_action(
+                    {"action": "card_update", "card": str(c_core.no), "title": "偷改"},
+                    channel="qq:group:1057020972",
+                    actor_id="2940667688",
+                    actor_name="前前前世",
+                    is_master=False,
+                    from_slash=True,
+                )
+            )["content"][0]["text"]
+            self.assertIn("仅限月白或临雀通过工具操作", slash_block)
+
+            # 1b) Empty note="" is rejected so "—— 月白：" never goes blank on the card
+            blank_note_err = asyncio.run(
+                svc.handle_action(
+                    {"action": "card_update", "card": str(c_core.no), "note": ""},
+                    channel="qq:group:1057020972",
+                    actor_id="2940667688",
+                    actor_name="前前前世",
+                    is_master=False,
+                    from_slash=False,
+                )
+            )["content"][0]["text"]
+            self.assertIn("不能清空成空白", blank_note_err)
+            self.assertEqual(svc.store.card("1057020972", c_core.card_id).note, "外套可以隔天轮换，想见的人可得天天见喵。")
+            # Defense-in-depth: renderer omits dangling "—— 月白：" when note is empty
+            self.assertEqual(renderer_themes._whispers_html("月白", "", None), "")
+
+            # 2) 月白 via MCP on a non-master group member turn CAN edit active V2 card copy!
+            # Passing card="前前前世" automatically targets active core card (skipping archived S0 No.001).
+            res = asyncio.run(
+                svc.handle_action(
+                    {
+                        "action": "card_update",
+                        "card": "前前前世",
+                        "title": "跨城预警员",
+                        "skill_name": "跨城地震预警",
+                        "skill_text": "坐标上海，地震预警订阅的是成都。",
+                        "note": "人在上海心系震中，赛博哨兵永不离线喵。",
+                        "tags": ["跨城预警", "赛博哨兵"],
+                        "rarity": "UR",
+                        "clear_owned_notes_keyword": "见面",
+                    },
+                    channel="qq:group:1057020972",
+                    actor_id="2940667688",
+                    actor_name="前前前世",
+                    is_master=False,
+                    from_slash=False,
+                )
+            )["content"][0]["text"]
+            self.assertIn("【单卡编辑已入库】", res)
+            self.assertIn("跨城预警员", res)
+            self.assertIn("不改动稀有度", res)
+            self.assertIn("~/gacha_renders/card_edit_", res)
+            self.assertIn("send_message(images=", res)
+
+            updated = svc.store.card("1057020972", c_core.card_id)
+            assert updated is not None
+            self.assertEqual(updated.title, "跨城预警员")
+            self.assertEqual(updated.skill_name, "跨城地震预警")
+            self.assertEqual(updated.skill_text, "坐标上海，地震预警订阅的是成都。")
+            self.assertEqual(updated.note, "人在上海心系震中，赛博哨兵永不离线喵。")
+            self.assertEqual(updated.tags, ["跨城预警", "赛博哨兵"])
+            self.assertEqual(updated.rarity, "R")
+
+            holder = svc.store.owned("1057020972", "qq_2364852749", c_core.card_id)
+            assert holder is not None
+            self.assertEqual(holder.stars, 3)
+            self.assertEqual(holder.notes, ["赛博地震哨兵报道喵"])
+
+            # 3) Archived S0 legacy card remains locked unless is_master=True
+            s0_denied = asyncio.run(
+                svc.handle_action(
+                    {"action": "card_update", "card": f"No.{c_s0.no}", "title": "改动老卡"},
+                    channel="qq:group:1057020972",
+                    actor_id="2940667688",
+                    actor_name="前前前世",
+                    is_master=False,
+                    from_slash=False,
+                )
+            )["content"][0]["text"]
+            self.assertIn("绝版典藏老卡", s0_denied)
+            self.assertEqual(svc.store.card("1057020972", c_s0.card_id).title, "注释和语义反着写的判官")
+
+            # Master CAN edit S0 card if explicitly needed
+            s0_ok = asyncio.run(
+                svc.handle_action(
+                    {"action": "card_update", "card": str(c_s0.no), "note": "临雀修订批注"},
+                    channel="qq:group:1057020972",
+                    actor_id="2388389247",
+                    actor_name="临雀",
+                    is_master=True,
+                    from_slash=False,
+                )
+            )["content"][0]["text"]
+            self.assertIn("【单卡编辑已入库】", s0_ok)
+            self.assertEqual(svc.store.card("1057020972", c_s0.card_id).note, "临雀修订批注")
+
+            # 4) Backwards compatibility: style_override-only call still emits `单卡样式微调已入库`
+            st_ok = asyncio.run(
+                svc.handle_action(
+                    {"action": "card_update", "card": str(c_core.no), "style_override": {"accent": "#38bdf8"}},
+                    channel="qq:group:1057020972",
+                    actor_id="2940667688",
+                    actor_name="前前前世",
+                    is_master=False,
+                    from_slash=False,
+                )
+            )["content"][0]["text"]
+            self.assertIn("单卡样式微调已入库", st_ok)
+            self.assertEqual(svc.store.card("1057020972", c_core.card_id).style_override.get("accent"), "#38bdf8")
+
+            # 5) Multiple active cards with same subject name -> disambiguation instead of silent wrong edit
+            d2 = svc.store.create_deck(
+                group_id="1057020972", slug="event2", name="活动池", kind="themed", source="curated",
+                status=DECK_STATUS_OPEN, now=now_iso,
+            )
+            svc.store.add_card(
+                group_id="1057020972", subject_id="qq_2940667688", subject_name="前前前世", subject_uid="2940667688",
+                rarity="SR", title="活动卡前前", skill_name="技能", skill_text="效果", note="",
+                stats={}, now=now_iso, deck_id=d2.deck_id, card_type=KIND_MEMBER,
+            )
+            ambig = asyncio.run(
+                svc.handle_action(
+                    {"action": "card_update", "card": "前前前世", "note": "测试"},
+                    channel="qq:group:1057020972",
+                    actor_id="2940667688",
+                    actor_name="前前前世",
+                    is_master=False,
+                    from_slash=False,
+                )
+            )["content"][0]["text"]
+            self.assertIn("匹配到多张", ambig)
+
+    def test_v2_newyear_2027_80pct_share_13_story_cards_personal_sp_isolation_and_3star_ssp_upgrade(self) -> None:
+        from mcp.gacha import newyear_2027
+        from mcp.gacha.store import KIND_PERSONAL_SP
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            portraits_dir = root / "portraits"
+            (portraits_dir / "临雀").mkdir(parents=True, exist_ok=True)
+            fake_portrait = BytesIO()
+            Image.new("RGB", (128, 192), (100, 140, 220)).save(fake_portrait, format="PNG")
+            portrait_path = portraits_dir / "临雀" / "01_三视图.png"
+            portrait_path.write_bytes(fake_portrait.getvalue())
+
+            av_dir = root / "gacha" / "avatars"
+            av_dir.mkdir(parents=True, exist_ok=True)
+            fake_av = BytesIO()
+            Image.new("RGB", (96, 96), (220, 150, 90)).save(fake_av, format="JPEG")
+            (av_dir / "2388389247.jpg").write_bytes(fake_av.getvalue())
+            (av_dir / "2940667688.jpg").write_bytes(fake_av.getvalue())
+            av_qianqian_path = av_dir / "2940667688.jpg"
+
+            gen_png = BytesIO()
+            Image.new("RGB", (360, 240), (24, 48, 96)).save(gen_png, format="PNG")
+            gen_bytes = gen_png.getvalue()
+
+            image_calls: list[tuple[str, list[Path]]] = []
+            webhooks: list[tuple[str, str]] = []
+
+            class _NYStubAMKR:
+                configured = True
+
+                def find_portrait(self, name: str):
+                    p = portraits_dir / name
+                    if p.is_dir():
+                        for f in p.iterdir():
+                            return f
+                    return None
+
+                async def chat(self, sys_p: str, usr_p: str, timeout: float = 30.0) -> str:
+                    if "2027 元旦限定个人专属" in sys_p:
+                        return json.dumps({
+                            "title": "2027 星历守望者",
+                            "skill_name": "初晓星印",
+                            "skill_text": "在 2027 零点钟声里写下新年的第一行诗。",
+                            "quote": "2027 元旦快乐！",
+                            "note": "这是专门写给你的 2027 元旦专属卡喵！",
+                            "tags": ["2027元旦", "专属SP", "初晓星印"],
+                        }, ensure_ascii=False)
+                    return "升星悄悄话：离 2027 SSP 更近一步啦喵！"
+
+                async def chat_with_images(self, *args, **kwargs) -> str:
+                    return '{"pass": true, "score": 9, "issues": []}'
+
+                async def generate_image(self, prompt: str, *, reference_paths=None, size: str = "", timeout: float = 150.0) -> bytes:
+                    image_calls.append((prompt, list(reference_paths or [])))
+                    return gen_bytes
+
+            now = datetime(2026, 12, 27, 15, 0, tzinfo=timezone.utc)
+            now_iso = now.isoformat()
+            svc = server.GachaService(
+                data_dir=root / "gacha",
+                home_dir=root / "home",
+                state_db=root / "state.db",
+                portraits_dir=portraits_dir,
+                persona_name="月白",
+            )
+            svc.amkr = _NYStubAMKR()
+            svc.rng = random.Random(20270101)
+
+            async def _cap_hook(*, group_id: str, content: str) -> None:
+                webhooks.append((group_id, content))
+
+            svc._notify_webhook = _cap_hook  # type: ignore[method-assign]
+
+            # Seed 3 permanent decks with drawable cards
+            core, bots, lz = svc.store.ensure_permanent_decks("1057020972", now=now_iso)
+            svc.store.add_card(
+                group_id="1057020972", subject_id="qq_1001", subject_name="路人甲", subject_uid="1001",
+                rarity="R", title="常驻甲", skill_name="技能", skill_text="效果", note="喵", stats={},
+                now=now_iso, deck_id=core.deck_id, card_type=KIND_MEMBER,
+            )
+            svc.store.add_card(
+                group_id="1057020972", subject_id="qq_1002", subject_name="机器人乙", subject_uid="1002",
+                rarity="SR", title="机魂乙", skill_name="技能", skill_text="效果", note="喵", stats={},
+                now=now_iso, deck_id=bots.deck_id, card_type=KIND_MEMBER,
+            )
+            svc.store.add_card(
+                group_id="1057020972", subject_id="qq_1003", subject_name="志异丙", subject_uid="1003",
+                rarity="SSR", title="奇闻丙", skill_name="技能", skill_text="效果", note="喵", stats={},
+                now=now_iso, deck_id=lz.deck_id, card_type=KIND_SPECIAL,
+            )
+
+            # 1) Create 2027 New Year deck (queue_art=False for offline instant drawability)
+            info = newyear_2027.ensure_ny2027_deck(svc, "1057020972", now=now, queue_art=False)
+            ny_deck = info["deck"]
+            self.assertEqual(ny_deck.slug, "2027-newyear")
+            self.assertEqual(ny_deck.source, "curated")
+            self.assertEqual(info["total_story_cards"], 13)
+            rar_counts = {}
+            for c in info["cards"]:
+                rar_counts[c.rarity] = rar_counts.get(c.rarity, 0) + 1
+            self.assertEqual(rar_counts, {"R": 5, "SR": 3, "SSR": 3, "UR": 2})
+
+            # 2) Exact 80% pool share + base 60/30/8/2 in-deck rates
+            open_decks = [d for d in svc.store.decks("1057020972", include_warming=False) if d.drawable]
+            odds = rules.compute_pool_odds(svc._open_pool_inputs("1057020972", "qq_2388389247", open_decks))
+            by_slug = {e.deck.slug: e for e in odds.entries}
+            self.assertAlmostEqual(by_slug["2027-newyear"].deck_prob, 0.80, places=5)
+            self.assertAlmostEqual(by_slug["core"].deck_prob, 0.20 * 30 / 65, places=5)
+            self.assertAlmostEqual(by_slug["bots"].deck_prob, 0.20 * 20 / 65, places=5)
+            self.assertAlmostEqual(by_slug["liaozhai"].deck_prob, 0.20 * 15 / 65, places=5)
+            self.assertTrue(by_slug["2027-newyear"].has_personal_sp)
+            self.assertAlmostEqual(by_slug["2027-newyear"].in_deck_rates["R"], 0.60, places=5)
+            self.assertAlmostEqual(by_slug["2027-newyear"].in_deck_rates["SR"], 0.30, places=5)
+            self.assertAlmostEqual(by_slug["2027-newyear"].in_deck_rates["SSR"], 0.08, places=5)
+            self.assertAlmostEqual(by_slug["2027-newyear"].in_deck_rates["UR"], 0.02, places=5)
+
+            # Treemap HTML renders 80% + SP badge
+            t_html = renderer.build_pool_html(
+                owner_name="临雀", pool_odds=odds, owned_counts_by_deck={}, persona_name="月白", now=now,
+            )
+            self.assertIn("80.0%", t_html)
+            self.assertIn("首抽必得 SP", t_html)
+
+            # 3) First draw hitting 2027-newyear guarantees player's own SP card; strict isolation between players
+            # Give both players plenty of charges to test draws
+            for uid in ("qq_2388389247", "qq_2940667688"):
+                svc.store.save_player_charges(
+                    "1057020972",
+                    uid,
+                    charges.ChargeState(regen=3, regen_anchor_at=now_iso, daily_chat=5, last_chat_day="2026-12-27", bot_interact=5, last_interact_day="2026-12-27"),
+                    name="测试",
+                )
+            # Draw until 临雀 hits 2027-newyear (with 80% share, almost always draw #1)
+            for _ in range(10):
+                asyncio.run(
+                    svc.handle_action(
+                        {"action": "draw"},
+                        channel="qq:group:1057020972", actor_id="2388389247", actor_name="临雀", is_master=True,
+                    )
+                )
+                sp_a = svc.store.personal_sp_card("1057020972", ny_deck.deck_id, "qq_2388389247")
+                if sp_a is not None:
+                    break
+            sp_a = svc.store.personal_sp_card("1057020972", ny_deck.deck_id, "qq_2388389247")
+            self.assertIsNotNone(sp_a)
+            assert sp_a is not None
+            self.assertEqual(sp_a.kind, KIND_PERSONAL_SP)
+            self.assertEqual(sp_a.rarity, "SP")
+            self.assertEqual(sp_a.art, "")  # base SP displays avatar, no art yet
+            # Verify 1st NY card owned by 临雀 WAS her own SP card
+            owned_a = svc.store.owned("1057020972", "qq_2388389247", sp_a.card_id)
+            self.assertIsNotNone(owned_a)
+
+            # Player B (前前前世) also gets HIS own SP card and NEVER sees or draws Player A's SP card
+            for _ in range(10):
+                asyncio.run(
+                    svc.handle_action(
+                        {"action": "draw"},
+                        channel="qq:group:1057020972", actor_id="2940667688", actor_name="前前前世", is_master=False,
+                    )
+                )
+                sp_b = svc.store.personal_sp_card("1057020972", ny_deck.deck_id, "qq_2940667688")
+                if sp_b is not None:
+                    break
+            sp_b = svc.store.personal_sp_card("1057020972", ny_deck.deck_id, "qq_2940667688")
+            self.assertIsNotNone(sp_b)
+            assert sp_b is not None
+            self.assertNotEqual(sp_a.card_id, sp_b.card_id)
+
+            # Isolation check: visible_cards & drawable_cards never expose another player's SP card
+            vis_a_ids = {c.card_id for c in svc.store.visible_cards("1057020972", "qq_2388389247", deck_id=ny_deck.deck_id)}
+            self.assertIn(sp_a.card_id, vis_a_ids)
+            self.assertNotIn(sp_b.card_id, vis_a_ids)
+            self.assertEqual(len(vis_a_ids), 14)  # 13 story + own SP
+            shared_drawable_ids = {c.card_id for c in svc.store.drawable_cards("1057020972", deck_id=ny_deck.deck_id)}
+            self.assertNotIn(sp_a.card_id, shared_drawable_ids)
+            self.assertNotIn(sp_b.card_id, shared_drawable_ids)
+
+            # 4) Personal SP card CANNOT be gifted or traded
+            gift_res = asyncio.run(
+                svc.handle_action(
+                    {"action": "gift", "target": "前前前世", "card": str(sp_a.no)},
+                    channel="qq:group:1057020972", actor_id="2388389247", actor_name="临雀", is_master=True,
+                )
+            )["content"][0]["text"]
+            self.assertIn("不能赠送", gift_res)
+            trade_res = asyncio.run(
+                svc.handle_action(
+                    {"action": "trade", "target": "前前前世", "card": str(sp_a.no), "want_card": str(sp_b.no)},
+                    channel="qq:group:1057020972", actor_id="2388389247", actor_name="临雀", is_master=True,
+                )
+            )["content"][0]["text"]
+            self.assertIn("不能拿来交换", trade_res)
+
+            # 5) Starring SP -> 2★ (stays SP) -> 3★ auto-upgrades to SSP + queues portrait-first / avatar-second art!
+            svc.store.grant(group_id="1057020972", owner_id="qq_2388389247", card_id=sp_a.card_id, now=now_iso)
+            svc.store.grant(group_id="1057020972", owner_id="qq_2388389247", card_id=sp_a.card_id, now=now_iso)
+            star2 = asyncio.run(
+                svc.handle_action(
+                    {"action": "star", "card": str(sp_a.no)},
+                    channel="qq:group:1057020972", actor_id="2388389247", actor_name="临雀", is_master=True,
+                )
+            )["content"][0]["text"]
+            self.assertIn("升到了 2★", star2)
+            self.assertEqual(svc.store.card("1057020972", sp_a.card_id).rarity, "SP")
+
+            star3 = asyncio.run(
+                svc.handle_action(
+                    {"action": "star", "card": str(sp_a.no)},
+                    channel="qq:group:1057020972", actor_id="2388389247", actor_name="临雀", is_master=True,
+                )
+            )["content"][0]["text"]
+            self.assertIn("升级为【SSP】", star3)
+            self.assertEqual(svc.store.card("1057020972", sp_a.card_id).rarity, "SSP")
+
+            # /觉醒 on SP/SSP explains auto-upgrade
+            aw_msg = asyncio.run(
+                svc.handle_action(
+                    {"action": "awaken", "card": str(sp_a.no)},
+                    channel="qq:group:1057020972", actor_id="2388389247", actor_name="临雀", is_master=True,
+                )
+            )["content"][0]["text"]
+            self.assertIn("自动升级为【SSP】", aw_msg)
+
+            # Art beat paints 临雀's SSP using her REGISTERED PORTRAIT first!
+            asyncio.run(svc.art_beat())
+            self.assertEqual(len(image_calls), 1)
+            prm_a, refs_a = image_calls[0]
+            self.assertEqual(refs_a, [portrait_path])
+            self.assertIn("2027", prm_a)
+            sp_a_painted = svc.store.card("1057020972", sp_a.card_id)
+            self.assertTrue(sp_a_painted.art.startswith("ssp_"))
+            self.assertEqual((sp_a_painted.art_meta or {}).get("ref_mode"), "portrait")
+            self.assertTrue(any("SSP" in msg and "临雀" in msg for _, msg in webhooks))
+
+            # Now star 前前前世's SP (no portrait!) -> 3★ SSP -> art_beat falls back to his QQ AVATAR!
+            svc.store.grant(group_id="1057020972", owner_id="qq_2940667688", card_id=sp_b.card_id, now=now_iso)
+            svc.store.grant(group_id="1057020972", owner_id="qq_2940667688", card_id=sp_b.card_id, now=now_iso)
+            asyncio.run(svc.handle_action({"action": "star", "card": str(sp_b.no)}, channel="qq:group:1057020972", actor_id="2940667688", actor_name="前前前世", is_master=False))
+            asyncio.run(svc.handle_action({"action": "star", "card": str(sp_b.no)}, channel="qq:group:1057020972", actor_id="2940667688", actor_name="前前前世", is_master=False))
+            asyncio.run(svc.art_beat())
+            self.assertEqual(len(image_calls), 2)
+            _prm_b, refs_b = image_calls[1]
+            self.assertEqual(refs_b, [av_qianqian_path])
+            sp_b_painted = svc.store.card("1057020972", sp_b.card_id)
+            self.assertEqual(sp_b_painted.rarity, "SSP")
+            self.assertEqual((sp_b_painted.art_meta or {}).get("ref_mode"), "avatar")
+
+            # 6) Auto-seals cleanly at 2027-01-05 00:00+08:00 (2027-01-04 16:00Z)
+            res_exp = curator.enforce_organic_deck_lifecycle(
+                svc, "1057020972", now=datetime(2027, 1, 4, 16, 1, tzinfo=timezone.utc)
+            )
+            self.assertIn("2027-newyear", res_exp["expired"])
+            self.assertEqual(svc.store.deck("1057020972", ny_deck.deck_id).status, DECK_STATUS_SEALED)
+
     def test_open_book_collection_binder_html_and_pagination(self) -> None:
         from io import BytesIO
         from PIL import Image
@@ -2438,6 +2883,117 @@ aliases:
             )["content"][0]["text"]
             self.assertIn("第 1/2 页", res)
             self.assertIn("~/gacha_renders/collection_", res)
+
+    def test_v2_independent_group_bonus_draws_idempotent_and_new_player_claim(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            data_dir = root / "gacha"
+            home_dir = root / "home"
+            state_db = root / "state.db"
+            _seed_state_db(state_db, "1057020972")
+            now = datetime(2026, 12, 27, 15, 30, tzinfo=timezone.utc)
+            now_iso = now.isoformat()
+            svc = server.GachaService(
+                data_dir=data_dir,
+                home_dir=home_dir,
+                state_db=state_db,
+                rng=random.Random(123),
+            )
+            core = svc.store.ensure_core_deck("1057020972", now=now_iso)
+            card = svc.store.add_card(
+                group_id="1057020972",
+                subject_id="qq_2388389247",
+                subject_name="临雀",
+                subject_uid="2388389247",
+                rarity="R",
+                title="测卡",
+                skill_name="测技",
+                skill_text="用于测试独立赠抽",
+                note="好喵",
+                stats={},
+                now=now_iso,
+                deck_id=core.deck_id,
+                deck_seq=1,
+            )
+
+            # Existing player already maxed on regen(3) + daily_chat(5)
+            svc.store.save_player_charges(
+                "1057020972",
+                "qq_2388389247",
+                charges.ChargeState(
+                    regen=3,
+                    daily_chat=5,
+                    last_chat_day="2026-12-27",
+                    bot_interact=0,
+                    initialized=True,
+                ),
+                name="临雀",
+            )
+
+            # Grant +3 independent bonus draws to everyone in the group
+            g1 = svc.store.grant_group_bonus_charges(
+                "1057020972",
+                grant_id="ny2027_launch",
+                amount=3,
+                label="2027元旦开池福利",
+                now=now_iso,
+            )
+            self.assertFalse(g1["already_granted"])
+            self.assertEqual(g1["updated_players"], 1)
+
+            # Idempotent replay must NOT double-credit
+            g2 = svc.store.grant_group_bonus_charges(
+                "1057020972",
+                grant_id="ny2027_launch",
+                amount=3,
+                label="2027元旦开池福利",
+                now=now_iso,
+            )
+            self.assertTrue(g2["already_granted"])
+            self.assertEqual(g2["updated_players"], 0)
+
+            # Existing maxed player now has 3 + 5 + 0 + 3 = 11 draws (uncapped!)
+            p1 = svc._sync_player_charges("1057020972", "qq_2388389247", now=now, name="临雀")
+            self.assertEqual(p1.bonus, 3)
+            self.assertEqual(p1.total, 11)
+            compact = charges.format_charges_compact(p1, now=now)
+            self.assertIn("活动赠抽 3", compact)
+
+            # Brand-new lurker who had NO row in players automatically claims 3 regen + 3 bonus = 6!
+            p2 = svc._sync_player_charges("1057020972", "qq_999888777", now=now, name="新群友")
+            self.assertEqual(p2.regen, 3)
+            self.assertEqual(p2.bonus, 3)
+            self.assertEqual(p2.total, 6)
+
+            # Spending order: regen(3) -> bonus(3), so regen timer starts immediately and bonus never blocks caps
+            buckets = []
+            for _ in range(6):
+                _, b, rem = svc.store.record_draw(
+                    group_id="1057020972",
+                    owner_id="qq_999888777",
+                    card=card,
+                    pity_after=1,
+                    now=now_iso,
+                    name="新群友",
+                )
+                buckets.append(b)
+            self.assertEqual(buckets, ["regen", "regen", "regen", "bonus", "bonus", "bonus"])
+            self.assertEqual(rem.total, 0)
+            self.assertEqual(rem.bonus, 0)
+
+            # Even another brand-new player going straight to record_draw without /次数 still claims +3 bonus!
+            _, b_first, rem3 = svc.store.record_draw(
+                group_id="1057020972",
+                owner_id="qq_777666555",
+                card=card,
+                pity_after=1,
+                now=now_iso,
+                name="直抽群友",
+            )
+            self.assertEqual(b_first, "regen")
+            self.assertEqual(rem3.regen, 2)
+            self.assertEqual(rem3.bonus, 3)
+            self.assertEqual(rem3.total, 5)
 
 
 if __name__ == "__main__":

@@ -346,7 +346,8 @@ class TestGachaPGAndDBStyles(unittest.TestCase):
         self.assertNotIn("INSERT OR", raw.upper())
         self.assertNotIn("PRAGMA", raw.upper())
         self.assertNotIn("AUTOINCREMENT", raw.upper())
-        self.assertIn('"desc"', raw)
+        self.assertNotIn("bonds", raw.lower())
+        self.assertIn("bonus_grants", raw)
         self.assertIn("JSONB", raw)
 
         fake_pg = _StrictPGFakeConnection()
@@ -661,33 +662,7 @@ class TestGachaPGAndDBStyles(unittest.TestCase):
             self.assertTrue(pg_store.swap(good_offer, now_iso))
             self.assertIsNotNone(pg_store.owned(gid, "qq_737337230", c1.card_id))
 
-            # 4) Bonds ("desc" reserved keyword!), fan_marks, quiet, likeness, art_jobs, opt_out/in
-            bond = pg_store.upsert_bond(
-                group_id=gid,
-                user_a="qq_2388389247",
-                name_a="临雀",
-                user_b="qq_737337230",
-                name_b="池宇健",
-                title="排坑搭档",
-                desc="半夜一起修 PG",
-                score=42,
-                now=now_iso,
-            )
-            self.assertEqual(bond.desc, "半夜一起修 PG")
-            bond_u = pg_store.upsert_bond(
-                group_id=gid,
-                user_a="qq_737337230",
-                name_a="池宇健",
-                user_b="qq_2388389247",
-                name_b="临雀",
-                title="排坑搭档",
-                desc="半夜一起修 PG",
-                score=88,
-                now=now_iso,
-            )
-            self.assertEqual(bond_u.score, 88)
-            self.assertEqual(len(pg_store.bonds(gid)), 1)
-
+            # 4) fan_marks, quiet, likeness, art_jobs, opt_out/in
             self.assertTrue(pg_store.claim_mark(gid, "qq_2388389247", "first_fan", now_iso))
             self.assertFalse(pg_store.claim_mark(gid, "qq_2388389247", "first_fan", now_iso))
             self.assertTrue(pg_store.set_quiet(gid, "qq_2388389247", True, now_iso))
@@ -873,17 +848,6 @@ class TestGachaPGAndDBStyles(unittest.TestCase):
                 want_card=c1.card_id,
                 now=now_iso,
             )
-            sq_store.upsert_bond(
-                group_id=gid,
-                user_a="qq_2388389247",
-                name_a="临雀",
-                user_b="qq_737337230",
-                name_b="池宇健",
-                title="数据库双子",
-                desc="一起守候生产库",
-                score=99,
-                now=now_iso,
-            )
 
             # Inject a raw NUL byte in SQLite to verify sanitizer cleans it for PostgreSQL!
             with sqlite3.connect(src_path) as raw_sq:
@@ -907,7 +871,6 @@ class TestGachaPGAndDBStyles(unittest.TestCase):
                     self.assertEqual(c_first["card_styles"], 4)
                     self.assertEqual(c_first["decks"], 4)
                     self.assertEqual(c_first["cards"], 1)
-                    self.assertEqual(c_first["bonds"], 1)
                     for tbl in mig.ALL_TABLES:
                         self.assertGreaterEqual(c_first[tbl], 1, f"expected >=1 row in {tbl}")
 
@@ -947,17 +910,6 @@ class TestGachaPGAndDBStyles(unittest.TestCase):
                 now=now_iso,
                 deck_id=core.deck_id,
             )
-            sq_store.upsert_bond(
-                group_id="1057020972",
-                user_a="qq_1",
-                name_a="A",
-                user_b="qq_2",
-                name_b="B",
-                title="PG拍档",
-                desc="真机验证",
-                score=10,
-                now=now_iso,
-            )
             try:
                 rc = mig.main(
                     [
@@ -975,7 +927,6 @@ class TestGachaPGAndDBStyles(unittest.TestCase):
                 live_store = GachaStore(dsn=dsn, pg_schema=test_schema)
                 try:
                     self.assertEqual(len(live_store.cards("1057020972")), 1)
-                    self.assertEqual(live_store.bonds("1057020972")[0].desc, "真机验证")
                 finally:
                     live_store.close()
             finally:
