@@ -443,6 +443,21 @@ func (s *sqliteMemeBackend) getInferenceLogs(jargonID int64, limit int) ([]Infer
 	return out, rows.Err()
 }
 
+func (s *sqliteMemeBackend) pruneStaleCandidates(olderThan time.Time, maxSeen int) (int64, error) {
+	if maxSeen <= 0 {
+		maxSeen = 2
+	}
+	res, err := s.db.Exec(
+		`DELETE FROM meme_jargons WHERE status = ? AND seen_count <= ? AND last_seen_at < ?`,
+		JargonCandidate, maxSeen, olderThan.UTC().Format(time.RFC3339Nano),
+	)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
+}
+
 func (s *sqliteMemeBackend) stats() (Stats, error) {
 	var st Stats
 	rows, err := s.db.Query(`SELECT status, COUNT(*) FROM meme_jargons GROUP BY status`)

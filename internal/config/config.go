@@ -170,15 +170,17 @@ type PollSensor struct {
 
 // MemeConfig controls background jargon learning and zero-LLM turn injection.
 type MemeConfig struct {
-	Enabled              *bool    `yaml:"enabled"`
-	DisabledChannels     []string `yaml:"disabled_channels"`
-	MinMessagesPerBatch  int      `yaml:"min_messages_per_batch"`
-	IdleFlushMinMessages int      `yaml:"idle_flush_min_messages"`
-	IdleFlushMinutes     int      `yaml:"idle_flush_minutes"`
-	LearnCooldownSeconds int      `yaml:"learn_cooldown_seconds"`
-	JargonThresholds     []int    `yaml:"jargon_thresholds"`
-	JargonMaxInject      int      `yaml:"jargon_max_inject"`
-	MaxInjectChars       int      `yaml:"max_inject_chars"`
+	Enabled                *bool    `yaml:"enabled"`
+	DisabledChannels       []string `yaml:"disabled_channels"`
+	MinMessagesPerBatch    int      `yaml:"min_messages_per_batch"`
+	IdleFlushMinMessages   int      `yaml:"idle_flush_min_messages"`
+	IdleFlushMinutes       int      `yaml:"idle_flush_minutes"`
+	LearnCooldownSeconds   int      `yaml:"learn_cooldown_seconds"`
+	JargonThresholds       []int    `yaml:"jargon_thresholds"`
+	MinEvidenceActors      int      `yaml:"min_evidence_actors"`
+	MinEvidenceSpanMinutes int      `yaml:"min_evidence_span_minutes"`
+	JargonMaxInject        int      `yaml:"jargon_max_inject"`
+	MaxInjectChars         int      `yaml:"max_inject_chars"`
 }
 
 func boolPtr(v bool) *bool { return &v }
@@ -277,14 +279,16 @@ func Default() *Config {
 			MaxConcurrentBackground:     4,
 		},
 		Meme: MemeConfig{
-			Enabled:              boolPtr(true),
-			MinMessagesPerBatch:  12,
-			IdleFlushMinMessages: 6,
-			IdleFlushMinutes:     5,
-			LearnCooldownSeconds: 120,
-			JargonThresholds:     []int{3, 8, 20, 60},
-			JargonMaxInject:      6,
-			MaxInjectChars:       450,
+			Enabled:                boolPtr(true),
+			MinMessagesPerBatch:    45,
+			IdleFlushMinMessages:   15,
+			IdleFlushMinutes:       15,
+			LearnCooldownSeconds:   1800,
+			JargonThresholds:       []int{4, 12, 30, 80},
+			MinEvidenceActors:      2,
+			MinEvidenceSpanMinutes: 15,
+			JargonMaxInject:        4,
+			MaxInjectChars:         360,
 		},
 		Storage: StorageConfig{
 			Backend: "sqlite",
@@ -337,25 +341,31 @@ func (c *Config) Validate() error {
 		c.Meme.Enabled = boolPtr(true)
 	}
 	if c.Meme.MinMessagesPerBatch <= 0 {
-		c.Meme.MinMessagesPerBatch = 12
+		c.Meme.MinMessagesPerBatch = 45
 	}
 	if c.Meme.IdleFlushMinMessages <= 0 {
-		c.Meme.IdleFlushMinMessages = 6
+		c.Meme.IdleFlushMinMessages = 15
 	}
 	if c.Meme.IdleFlushMinutes <= 0 {
-		c.Meme.IdleFlushMinutes = 5
+		c.Meme.IdleFlushMinutes = 15
 	}
 	if c.Meme.LearnCooldownSeconds <= 0 {
-		c.Meme.LearnCooldownSeconds = 120
+		c.Meme.LearnCooldownSeconds = 1800
 	}
 	if len(c.Meme.JargonThresholds) == 0 {
-		c.Meme.JargonThresholds = []int{3, 8, 20, 60}
+		c.Meme.JargonThresholds = []int{4, 12, 30, 80}
+	}
+	if c.Meme.MinEvidenceActors <= 0 {
+		c.Meme.MinEvidenceActors = 2
+	}
+	if c.Meme.MinEvidenceSpanMinutes < 0 {
+		c.Meme.MinEvidenceSpanMinutes = 0
 	}
 	if c.Meme.JargonMaxInject <= 0 {
-		c.Meme.JargonMaxInject = 6
+		c.Meme.JargonMaxInject = 4
 	}
 	if c.Meme.MaxInjectChars <= 0 {
-		c.Meme.MaxInjectChars = 450
+		c.Meme.MaxInjectChars = 360
 	}
 	c.Storage.Backend = strings.ToLower(strings.TrimSpace(c.Storage.Backend))
 	if c.Storage.Backend == "" {

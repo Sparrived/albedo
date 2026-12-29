@@ -561,6 +561,23 @@ func (s *pgMemeBackend) getInferenceLogs(jargonID int64, limit int) ([]Inference
 	return out, rows.Err()
 }
 
+func (s *pgMemeBackend) pruneStaleCandidates(olderThan time.Time, maxSeen int) (int64, error) {
+	if maxSeen <= 0 {
+		maxSeen = 2
+	}
+	ctx, cancel := s.ctx()
+	defer cancel()
+
+	tag, err := s.pool.Exec(ctx,
+		`DELETE FROM meme_jargons WHERE status = $1 AND seen_count <= $2 AND last_seen_at < $3`,
+		JargonCandidate, maxSeen, olderThan.UTC(),
+	)
+	if err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected(), nil
+}
+
 func (s *pgMemeBackend) stats() (Stats, error) {
 	ctx, cancel := s.ctx()
 	defer cancel()

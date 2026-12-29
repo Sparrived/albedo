@@ -36,7 +36,7 @@ type Jargon struct {
 	UpdatedAt         time.Time `json:"updated_at"`
 }
 
-// InferenceLog records one three-stage self-consistency jargon inference run for inspection.
+// InferenceLog records one jargon inference run for inspection.
 type InferenceLog struct {
 	ID           int64     `json:"id"`
 	JargonID     int64     `json:"jargon_id"`

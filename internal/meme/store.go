@@ -24,6 +24,7 @@ type memeBackend interface {
 	listJargons(status, query string, limit int) ([]Jargon, error)
 	appendInferenceLog(entry InferenceLog) error
 	getInferenceLogs(jargonID int64, limit int) ([]InferenceLog, error)
+	pruneStaleCandidates(olderThan time.Time, maxSeen int) (int64, error)
 	stats() (Stats, error)
 }
 
@@ -224,6 +225,15 @@ func (s *Store) AppendInferenceLog(entry InferenceLog) error {
 // GetInferenceLogs returns recent inference logs for a jargon ID.
 func (s *Store) GetInferenceLogs(jargonID int64, limit int) ([]InferenceLog, error) {
 	return s.backend.getInferenceLogs(jargonID, limit)
+}
+
+// PruneStaleCandidates deletes stale low-count candidate jargons older than olderThan.
+func (s *Store) PruneStaleCandidates(olderThan time.Time, maxSeen int) (int64, error) {
+	n, err := s.backend.pruneStaleCandidates(olderThan, maxSeen)
+	if err == nil && n > 0 {
+		s.invalidateCache()
+	}
+	return n, err
 }
 
 // Stats returns counts grouped by status across jargons.

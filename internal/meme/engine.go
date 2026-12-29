@@ -19,16 +19,19 @@ type Engine struct {
 	cfg    *config.Config
 	llm    llm.Provider
 	hist   *memory.Store
+	ws     *memory.Workspace
 	store  *Store
 	logger *slog.Logger
 
 	mu             sync.Mutex
 	jargonInflight map[string]bool
 	termMus        map[string]*sync.Mutex
+	lastPruneAt    time.Time
 
 	taskMu               sync.Mutex
 	memeTaskUnboundUntil time.Time
 	glanceUnboundUntil   time.Time
+	rateLimitedUntil     time.Time
 
 	sem chan struct{}
 	wg  sync.WaitGroup
@@ -59,6 +62,17 @@ func NewEngine(cfg *config.Config, provider llm.Provider, hist *memory.Store, lo
 		termMus:        make(map[string]*sync.Mutex),
 		sem:            make(chan struct{}, 2),
 	}, nil
+}
+
+// SetWorkspace attaches the Workspace so the jargon learner automatically excludes
+// known portrait keys and aliases from being mislearned as slang.
+func (e *Engine) SetWorkspace(ws *memory.Workspace) {
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	e.ws = ws
+	e.mu.Unlock()
 }
 
 // Store exposes the underlying meme Store for tools and CLI management.
@@ -107,11 +121,11 @@ func (e *Engine) ObserveChannel(ctx context.Context, channel string) {
 	}
 	minMsgs := e.cfg.Meme.MinMessagesPerBatch
 	if minMsgs <= 0 {
-		minMsgs = 12
+		minMsgs = 45
 	}
 	cooldown := time.Duration(e.cfg.Meme.LearnCooldownSeconds) * time.Second
 	if cooldown <= 0 {
-		cooldown = 120 * time.Second
+		cooldown = 1800 * time.Second
 	}
 	e.maybeDispatchLearner(ctx, channel, minMsgs, cooldown, time.Now().UTC())
 }
@@ -122,21 +136,22 @@ func (e *Engine) FlushIdleChannels(ctx context.Context, now time.Time) {
 	if e == nil || !e.cfg.Meme.IsEnabled() || e.llm == nil {
 		return
 	}
+	e.maybePruneStaleCandidates(now)
 	channels, err := e.hist.ActiveChatChannelsSince(now.UTC().Add(-24 * time.Hour))
 	if err != nil {
 		return
 	}
 	idleWindow := time.Duration(e.cfg.Meme.IdleFlushMinutes) * time.Minute
 	if idleWindow <= 0 {
-		idleWindow = 5 * time.Minute
+		idleWindow = 15 * time.Minute
 	}
 	minIdle := e.cfg.Meme.IdleFlushMinMessages
 	if minIdle <= 0 {
-		minIdle = 6
+		minIdle = 15
 	}
 	cooldown := time.Duration(e.cfg.Meme.LearnCooldownSeconds) * time.Second
 	if cooldown <= 0 {
-		cooldown = 120 * time.Second
+		cooldown = 1800 * time.Second
 	}
 
 	for _, ch := range channels {
@@ -151,6 +166,20 @@ func (e *Engine) FlushIdleChannels(ctx context.Context, now time.Time) {
 	}
 }
 
+func (e *Engine) maybePruneStaleCandidates(now time.Time) {
+	e.mu.Lock()
+	if !e.lastPruneAt.IsZero() && now.Sub(e.lastPruneAt) < 6*time.Hour {
+		e.mu.Unlock()
+		return
+	}
+	e.lastPruneAt = now
+	e.mu.Unlock()
+
+	if n, err := e.store.PruneStaleCandidates(now.UTC().AddDate(0, 0, -14), 2); err == nil && n > 0 {
+		e.logger.Info("pruned stale meme candidate jargons", "removed", n)
+	}
+}
+
 func (e *Engine) maybeDispatchLearner(
 	ctx context.Context,
 	channel string,
@@ -158,6 +187,12 @@ func (e *Engine) maybeDispatchLearner(
 	cooldown time.Duration,
 	now time.Time,
 ) {
+	e.taskMu.Lock()
+	rateLimited := time.Now().Before(e.rateLimitedUntil)
+	e.taskMu.Unlock()
+	if rateLimited {
+		return
+	}
 	lastSeq, lastRun, err := e.store.GetCursor(channel, LearnerJargon)
 	if err != nil {
 		return
@@ -254,10 +289,14 @@ func (e *Engine) BuildTurnHint(in TurnInput) string {
 	}
 	totalBudget := e.cfg.Meme.MaxInjectChars
 	if totalBudget <= 0 {
-		totalBudget = 450
+		totalBudget = 360
+	}
+	maxInject := e.cfg.Meme.JargonMaxInject
+	if maxInject <= 0 {
+		maxInject = 4
 	}
 
-	matchedJargons := e.MatchJargons(in.CurrentTexts, in.RecentTexts, e.cfg.Meme.JargonMaxInject, totalBudget)
+	matchedJargons := e.MatchJargons(in.CurrentTexts, in.RecentTexts, maxInject, totalBudget)
 	if len(matchedJargons) == 0 {
 		return ""
 	}
@@ -296,6 +335,13 @@ func (e *Engine) chatWithMemeTask(ctx context.Context, sysPrompt, userPrompt str
 	if e.llm == nil {
 		return "", fmt.Errorf("llm provider is nil")
 	}
+	e.taskMu.Lock()
+	rateLimited := time.Now().Before(e.rateLimitedUntil)
+	e.taskMu.Unlock()
+	if rateLimited {
+		return "", fmt.Errorf("meme learner paused during quota cooldown")
+	}
+
 	req := llm.ChatRequest{
 		SystemPrompt: sysPrompt,
 		Messages:     []llm.Message{{Role: "user", Content: userPrompt}},
@@ -310,6 +356,13 @@ func (e *Engine) chatWithMemeTask(ctx context.Context, sysPrompt, userPrompt str
 			return res.Content, nil
 		}
 		lastErr = err
+		if isQuotaHoldErr(err) {
+			e.taskMu.Lock()
+			e.rateLimitedUntil = time.Now().Add(10 * time.Minute)
+			e.taskMu.Unlock()
+			e.logger.Warn("meme learning model hit quota/pool limit, pausing background learning for 10m", "task", task)
+			return "", err
+		}
 		if i < len(candidates)-1 && isUnconfiguredTaskErr(err) {
 			e.markTaskUnbound(task)
 			continue
@@ -317,6 +370,17 @@ func (e *Engine) chatWithMemeTask(ctx context.Context, sysPrompt, userPrompt str
 		return "", err
 	}
 	return "", lastErr
+}
+
+func isQuotaHoldErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "model_limit_hold") ||
+		strings.Contains(lower, "no_healthy_account") ||
+		strings.Contains(lower, "rate_limited") ||
+		strings.Contains(lower, "http 429")
 }
 
 func (e *Engine) orderedTaskCandidates() []string {

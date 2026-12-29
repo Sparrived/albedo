@@ -138,6 +138,18 @@ func (d *dualMemeBackend) getInferenceLogs(jargonID int64, limit int) ([]Inferen
 	return d.primary.getInferenceLogs(jargonID, limit)
 }
 
+func (d *dualMemeBackend) pruneStaleCandidates(olderThan time.Time, maxSeen int) (int64, error) {
+	n, err := d.primary.pruneStaleCandidates(olderThan, maxSeen)
+	if err != nil {
+		return 0, err
+	}
+	if n > 0 {
+		_, serr := d.secondary.pruneStaleCandidates(olderThan, maxSeen)
+		d.warnSecondary("pruneStaleCandidates", serr)
+	}
+	return n, nil
+}
+
 func (d *dualMemeBackend) stats() (Stats, error) {
 	return d.primary.stats()
 }
