@@ -93,7 +93,8 @@ from .renderer import (
     resolve_deck_style_config,
     shutdown_renderer,
 )
-from .newyear_2027 import mint_personal_sp_card, paint_ssp_upgrade
+from .newyear_2027 import paint_ssp_upgrade, personal_sp_fields, prepare_personal_sp_fields
+from .visual import BATCH_NAMES, render_draw_batch
 from .rules import (
     PITY_AT,
     RARITIES,
@@ -251,6 +252,10 @@ class FanNews:
     mention_qq: str = ""
 
 
+class DrawUnavailable(Exception):
+    """Abort the entire draw transaction with a user-facing explanation."""
+
+
 class GachaService:
     def __init__(
         self,
@@ -392,16 +397,19 @@ class GachaService:
             if interact_since <= now
             else []
         )
-        bonus_grants = self.store.group_bonus_grants(group_id)
-        settled = settle_charges(
-            cur,
-            now=now,
-            chat_days=chat_days,
-            interact_days=interact_days,
-            group_bonus_grants=bonus_grants,
-        )
-        self.store.save_player_charges(group_id, owner_id, settled, name=name)
-        return settled
+        # Activity queries may overlap a spend. Merge only into the locked state.
+        with self.store.draw_transaction(group_id, owner_id):
+            cur = self.store.player(group_id, owner_id).charges
+            bonus_grants = self.store.group_bonus_grants(group_id)
+            settled = settle_charges(
+                cur,
+                now=now,
+                chat_days=chat_days,
+                interact_days=interact_days,
+                group_bonus_grants=bonus_grants,
+            )
+            self.store.save_player_charges(group_id, owner_id, settled, name=name)
+            return settled
 
     def _find_portrait(self, name: str, *, uid: str = "") -> Path | None:
         bare = bare_qq_uid(uid)
@@ -700,6 +708,12 @@ class GachaService:
 
         if not has_valid_qq:
             return _err("未识别到当前发言人的 QQ 号，请确认是在群聊中触发的。")
+        if from_slash and action in {"draw", "invalid_draw"}:
+            count = args.get("count", 1)
+            if action == "invalid_draw" or type(count) is not int or not 1 <= count <= 10:
+                return _ok("用法：/抽卡 N 或 /抽卡 xN，N 为 1 到 10 的整数，省略则单抽。未扣次数。")
+            if count > 1:
+                return await self._act_draw_batch(group_id, owner_id, speaker, count)
         self.store.remember_name(group_id, owner_id, speaker)
 
         if action == "charges":
@@ -1646,7 +1660,7 @@ class GachaService:
         hours = int(REGEN_INTERVAL.total_seconds() // 3600)
         sections = [
             ("抽卡与开放大池", [
-                ("/抽卡 [概率]", "从全部开放卡池统一抽一张实体卡；加「概率」看概率图"),
+                ("/抽卡 [N|xN|概率]", "默认单抽；N 为 1 到 10 的整数；概率看概率图"),
                 ("/次数", f"查当前可用次数与恢复倒计时（也可直接问{self.persona_name}）"),
                 ("/卡组 [全部|卡组名]", "看开放卡池方格概率图；加「全部」看封箱与 S0"),
                 ("/图鉴 [卡组|缺|可升星|人名] [页]", "分页查看卡组进度、缺卡、可升星或某人跨卡组全卡集"),
@@ -1690,6 +1704,7 @@ class GachaService:
         pool_summary = "、".join(f"《{d.name}》" for d in open_decks) if open_decks else "《常驻普通群友集》"
         return _ok(
             f"已生成群友图鉴玩法卡（当前开放大池：{pool_summary}；统一大池抽卡，默认 R60%/SR30%/SSR8%/UR2%，发 /卡组 看方格概率图）。\n"
+            "/抽卡 默认单抽；/抽卡 N 或 /抽卡 xN 可抽 1 到 10 张。\n"
             f"抽卡次数获取（均静默入账，发 /次数 或直接问{self.persona_name}可查）："
             f"每 {hours} 小时自然恢复 1 次（上限 {REGEN_MAX}）；"
             f"每日首次发言 +1（上限 {DAILY_CHAT_MAX}）；"
@@ -1697,6 +1712,107 @@ class GachaService:
             f"图片路径：{rel}\n"
             f"请调用 send_message(images=[\"{rel}\"]) 把玩法卡发到群里，顺口热情介绍一下怎么玩。"
         )
+
+    def _pick_open(
+        self, group_id: str, owner_id: str, pool_inputs: list[tuple[Deck, list[Card]]], pity: int,
+    ) -> DrawResult | Deck | None:
+        """Single and batch share rolls. A bare Deck requests the first personal SP mint."""
+        odds = compute_pool_odds(pool_inputs)
+        if not odds.entries:
+            return None
+        if pity + 1 >= PITY_AT and odds.has_high_rarity:
+            return draw_from_pool(pool_inputs, self.rng, pity=pity)
+        chosen = self.rng.choices(odds.entries, weights=[e.deck_prob for e in odds.entries], k=1)[0]
+        if chosen.has_personal_sp:
+            card = self.store.personal_sp_card(group_id, chosen.deck.deck_id, owner_id)
+            if card is None:
+                return chosen.deck
+            owned = self.store.owned(group_id, owner_id, card.card_id)
+            if owned is None:
+                return DrawResult(card, SP, pity + 1, chosen.deck)
+            rate = float((chosen.deck.caps or {}).get("personal_sp_dup_rate") or 0.14)
+            needs_more = (
+                (card.rarity or "").upper() != SSP
+                and owned.stars + max(0, owned.copies - 1) < MAX_STARS
+            )
+            if needs_more and rate > 0 and self.rng.random() < rate:
+                return DrawResult(card, SP, pity + 1, chosen.deck)
+        card, rolled = roll_card_in_entry(chosen, self.rng)
+        return DrawResult(card, rolled, 0 if card.rarity in ("SSR", "UR") else pity + 1, chosen.deck)
+
+    def _settle_batch(
+        self, group_id: str, owner_id: str, speaker: str, now: datetime, count: int,
+    ) -> tuple[list[tuple[Card, int]], int, list[str]]:
+        label = BATCH_NAMES[count]
+        rows: list[tuple[Card, int]] = []
+        facts: list[str] = []
+        with self.store.draw_transaction(group_id, owner_id):
+            charges = self._sync_player_charges(group_id, owner_id, now=now, name=speaker)
+            if charges.total < count:
+                raise DrawUnavailable(f"{label}需要 {count} 次，当前只有 {charges.total} 次。")
+            self.store.mark_playing(group_id, now.isoformat())
+            enforce_organic_deck_lifecycle(self, group_id, now=now)
+            decks = self.store.decks(group_id, include_warming=False)
+            active = [deck for deck in decks if deck.drawable]
+            if decks and not active:
+                raise DrawUnavailable("当前没有开放抽取的卡组。")
+            pity = self.store.player(group_id, owner_id).pity
+            for _ in range(count):
+                for _attempt in range(_SOLD_OUT_RETRIES):
+                    # Re-read limited supply, ownership and SP progress after every award.
+                    if active:
+                        inputs = self._open_pool_inputs(group_id, owner_id, active)
+                        pick = self._pick_open(group_id, owner_id, inputs, pity)
+                        if isinstance(pick, Deck):
+                            card = self.store.add_card(
+                                group_id=group_id, deck_id=pick.deck_id, now=now.isoformat(),
+                                **personal_sp_fields(owner_id, speaker),
+                            )
+                            pick = DrawResult(card, SP, pity + 1, pick)
+                    else:
+                        pool = self.store.drawable_cards(group_id, exclude_owned_limited_for=owner_id)
+                        pick = draw(pool, self.rng, pity=pity, lucky=False)
+                    if pick is None:
+                        raise DrawUnavailable(f"当前卡池无法完成{label}。")
+                    try:
+                        copies, _, charges = self.store.record_draw(
+                            group_id=group_id, owner_id=owner_id, card=pick.card,
+                            pity_after=pick.pity_after, now=now.isoformat(), name=speaker,
+                        )
+                    except SoldOut:
+                        continue
+                    pity = pick.pity_after
+                    rows.append((pick.card, copies))
+                    facts.extend(self._fan_news(group_id, pick.card, owner_id, speaker).facts)
+                    break
+                else:
+                    raise DrawUnavailable("限量卡库存发生变化，请重试。")
+        return rows, charges.total, facts
+
+    async def _act_draw_batch(
+        self, group_id: str, owner_id: str, speaker: str, count: int,
+    ) -> dict[str, Any]:
+        label = BATCH_NAMES[count]
+        try:
+            rows, remaining, facts = self._settle_batch(group_id, owner_id, speaker, _now(), count)
+        except DrawUnavailable as exc:
+            return _ok(f"{exc}未扣次数。")
+        except NoCharges:
+            return _ok(f"次数不足，{label}已取消，未扣次数。")
+
+        # Deliver only committed results. A broken image must not invite a second spend.
+        lines = [f"【{label}成功】新增 {sum(n == 1 for _, n in rows)} 张，剩余 {remaining} 抽"]
+        if facts:
+            lines.append("里程碑喜报：" + "；".join(facts))
+        try:
+            png = await asyncio.to_thread(render_draw_batch, rows, remaining, self._resolve_art_bytes)
+            lines.append("图片路径：" + self._save_render(png, prefix=f"draw{count}"))
+        except Exception:
+            log.exception("%s image failed after settlement", label)
+            for card, copies in rows:
+                badge = "NEW" if copies == 1 else f"持有 {copies} 张"
+                lines.append(f"{card.label} {card.rarity} {card.name} · {badge}")
+        return _ok("\n".join(lines))
 
     async def _act_draw(
         self,
@@ -1727,7 +1843,6 @@ class GachaService:
                 f"请用你自己的语气告诉 {speaker} 次数用光啦，并顺口说明还有多久恢复。"
             )
 
-        player = self.store.player(group_id, owner_id)
         self.store.mark_playing(group_id, now.isoformat())
         enforce_organic_deck_lifecycle(self, group_id, now=now)
 
@@ -1750,145 +1865,82 @@ class GachaService:
         all_decks = self.store.decks(group_id, include_warming=False)
         open_decks = [d for d in all_decks if d.drawable]
 
-        result = None
-        copies = 0
-        rem_charges = charges
-        drawn_deck: Deck | None = None
-        pool_has_high = False
-
+        # Only preflight the pool here. All picks use fresh state after async work.
         if open_decks:
-            pool_inputs = self._open_pool_inputs(group_id, owner_id, open_decks)
-            if not any(cards for _, cards in pool_inputs):
+            if not any(cards for _, cards in self._open_pool_inputs(group_id, owner_id, open_decks)):
                 async with self._mint_lock:
                     if any(d.kind == "core" for d in open_decks):
                         await sync_core_pool(self, group_id, now=now, mint_limit=1)
-                    pool_inputs = self._open_pool_inputs(group_id, owner_id, open_decks)
-            for _ in range(_SOLD_OUT_RETRIES):
-                odds = compute_pool_odds(pool_inputs)
-                if not odds.entries:
-                    return _ok("当前开放卡池里还没有可抽的卡（群里大家多聊几句，后台很快就会铸出来啦）。")
-                if player.pity + 1 >= PITY_AT and odds.has_high_rarity:
-                    result = draw_from_pool(pool_inputs, self.rng, pity=player.pity)
-                else:
-                    chosen = self.rng.choices(odds.entries, weights=[e.deck_prob for e in odds.entries], k=1)[0]
-                    if chosen.has_personal_sp:
-                        sp_card = self.store.personal_sp_card(group_id, chosen.deck.deck_id, owner_id)
-                        sp_owned = (
-                            self.store.owned(group_id, owner_id, sp_card.card_id)
-                            if sp_card is not None
-                            else None
-                        )
-                        if sp_owned is None:
-                            if sp_card is None:
-                                sp_card = await mint_personal_sp_card(
-                                    self,
-                                    group_id,
-                                    chosen.deck,
-                                    owner_id=owner_id,
-                                    speaker=speaker,
-                                    now=now,
-                                )
-                            result = DrawResult(
-                                card=sp_card,
-                                rolled=SP,
-                                pity_after=player.pity + 1,
-                                deck=chosen.deck,
-                            )
-                        else:
-                            sp_dup_rate = float((chosen.deck.caps or {}).get("personal_sp_dup_rate") or 0.14)
-                            needs_more_sp = (
-                                sp_card is not None
-                                and (sp_card.rarity or "").upper() != SSP
-                                and (sp_owned.stars + max(0, sp_owned.copies - 1)) < MAX_STARS
-                            )
-                            if needs_more_sp and sp_dup_rate > 0 and self.rng.random() < sp_dup_rate:
-                                result = DrawResult(
-                                    card=sp_card,
-                                    rolled=SP,
-                                    pity_after=player.pity + 1,
-                                    deck=chosen.deck,
-                                )
-                            else:
-                                c_pick, r_pick = roll_card_in_entry(chosen, self.rng)
-                                hi = c_pick.rarity in ("SSR", "UR")
-                                result = DrawResult(
-                                    card=c_pick,
-                                    rolled=r_pick,
-                                    pity_after=0 if hi else player.pity + 1,
-                                    deck=chosen.deck,
-                                )
-                    else:
-                        c_pick, r_pick = roll_card_in_entry(chosen, self.rng)
-                        hi = c_pick.rarity in ("SSR", "UR")
-                        result = DrawResult(
-                            card=c_pick,
-                            rolled=r_pick,
-                            pity_after=0 if hi else player.pity + 1,
-                            deck=chosen.deck,
-                        )
-                if result is None:
-                    return _ok("当前开放卡池里还没有可抽的卡（群里大家多聊几句，后台很快就会铸出来啦）。")
-                try:
-                    copies, _spent_bucket, rem_charges = self.store.record_draw(
-                        group_id=group_id,
-                        owner_id=owner_id,
-                        card=result.card,
-                        pity_after=result.pity_after,
-                        now=now.isoformat(),
-                        name=speaker,
-                    )
-                    break
-                except NoCharges:
-                    return _ok(
-                        f"抽卡次数刚好用完啦！发 /次数 查看下次恢复倒计时。\n"
-                        f"请用你自己的语气告诉 {speaker} 这次的次数刚好用光了。"
-                    )
-                except SoldOut:
-                    pool_inputs = self._open_pool_inputs(group_id, owner_id, open_decks)
-            else:
-                return _ok("刚才那张限量卡刚好被别人抢走最后一份啦，请让对方再试一次。")
-            assert result is not None
-            drawn_deck = result.deck or self.store.deck(group_id, result.card.deck_id)
-            pool_has_high = compute_pool_odds(pool_inputs).has_high_rarity
         elif all_decks:
             return _ok("本群当前还没有开放抽取的卡组（已有卡组均已封箱或归档，发 /卡组 全部 翻看）。")
-        else:
-            # Legacy unmigrated V1 flat pool fallback
-            pool = self.store.drawable_cards(group_id, deck_id="", exclude_owned_limited_for=owner_id)
-            if not pool:
-                async with self._mint_lock:
-                    if not self.store.drawable_cards(group_id, deck_id=""):
-                        await self._mint_some(group_id, limit=1)
-                    pool = self.store.drawable_cards(group_id, deck_id="", exclude_owned_limited_for=owner_id)
-            for _ in range(_SOLD_OUT_RETRIES):
-                result = draw(pool, self.rng, pity=player.pity, lucky=False)
-                if result is None:
-                    return _ok("当前卡池里还没有可抽的卡（群里大家多聊几句，后台很快就会铸出来啦）。")
-                try:
-                    copies, _spent_bucket, rem_charges = self.store.record_draw(
-                        group_id=group_id,
-                        owner_id=owner_id,
-                        card=result.card,
-                        pity_after=result.pity_after,
-                        now=now.isoformat(),
-                        name=speaker,
-                    )
-                    break
-                except NoCharges:
-                    return _ok(
-                        f"抽卡次数刚好用完啦！发 /次数 查看下次恢复倒计时。\n"
-                        f"请用你自己的语气告诉 {speaker} 这次的次数刚好用光了。"
-                    )
-                except SoldOut:
-                    pool = self.store.drawable_cards(group_id, deck_id="", exclude_owned_limited_for=owner_id)
-            else:
-                return _ok("刚才那张限量卡刚好被别人抢走最后一份啦，请让对方再试一次。")
-            assert result is not None
-            pool_has_high = has_high_rarity(pool)
+        elif not self.store.drawable_cards(group_id, deck_id="", exclude_owned_limited_for=owner_id):
+            async with self._mint_lock:
+                if not self.store.drawable_cards(group_id, deck_id=""):
+                    await self._mint_some(group_id, limit=1)
 
-        assert result is not None
+        prepared: dict[str, dict[str, Any]] = {}
+        pending = ""
+        retries = _SOLD_OUT_RETRIES
+        while retries:
+            if pending:
+                prepared[pending] = await prepare_personal_sp_fields(
+                    self, group_id, owner_id=owner_id, speaker=speaker,
+                )
+            try:
+                with self.store.draw_transaction(group_id, owner_id):
+                    player = self.store.player(group_id, owner_id)
+                    if player.charges.total <= 0:
+                        raise NoCharges()
+                    pity = player.pity
+                    decks = self.store.decks(group_id, include_warming=False)
+                    active = [d for d in decks if d.drawable]
+                    if active:
+                        inputs = self._open_pool_inputs(group_id, owner_id, active)
+                        odds = compute_pool_odds(inputs)
+                        pool_has_high = odds.has_high_rarity
+                        # Preserve the SP roll unless another draw claimed it or triggered pity.
+                        reserved = next((e.deck for e in odds.entries
+                                         if e.has_personal_sp and e.deck.deck_id == pending), None)
+                        if (reserved and not (pity + 1 >= PITY_AT and pool_has_high)
+                                and not self.store.personal_sp_card(group_id, pending, owner_id)):
+                            pick = reserved
+                        else:
+                            pick = self._pick_open(group_id, owner_id, inputs, pity)
+                        if isinstance(pick, Deck):
+                            pending = pick.deck_id
+                            if pending not in prepared:
+                                continue  # leave the transaction before personalization
+                            sp = self.store.add_card(group_id=group_id, deck_id=pending,
+                                                     now=now.isoformat(), **prepared[pending])
+                            pick = DrawResult(sp, SP, pity + 1, pick)
+                        result = pick
+                    elif decks:
+                        return _ok("当前没有开放抽取的卡组。")
+                    else:
+                        pool = self.store.drawable_cards(group_id, deck_id="", exclude_owned_limited_for=owner_id)
+                        pool_has_high = has_high_rarity(pool)
+                        result = draw(pool, self.rng, pity=pity, lucky=False)
+                    if result is None:
+                        return _ok("当前卡池里还没有可抽的卡（群里大家多聊几句，后台很快就会铸出来啦）。")
+                    copies, _, rem_charges = self.store.record_draw(
+                        group_id=group_id, owner_id=owner_id, card=result.card,
+                        pity_after=result.pity_after, now=now.isoformat(), name=speaker,
+                    )
+                    drawn_deck = result.deck or (self.store.deck(group_id, result.card.deck_id) if active else None)
+                    owned = self.store.owned(group_id, owner_id, result.card.card_id)
+                break
+            except NoCharges:
+                return _ok(
+                    f"抽卡次数刚好用完啦！发 /次数 查看下次恢复倒计时。\n"
+                    f"请用你自己的语气告诉 {speaker} 这次的次数刚好用光了。"
+                )
+            except SoldOut:
+                pending = ""
+                retries -= 1
+        else:
+            return _ok("刚才那张限量卡刚好被别人抢走最后一份啦，请让对方再试一次。")
+
         card = result.card
-        owned = self.store.owned(group_id, owner_id, card.card_id)
         rel = await self._render_card_to_home(card, owned, prefix="draw")
         news = self._fan_news(group_id, card, owner_id, speaker)
 
@@ -3507,14 +3559,20 @@ def parse_slash_command(text: str) -> dict[str, Any] | None:
     if cmd == "/抽卡":
         if not rest:
             return {"action": "draw"}
+        if len(rest) != 1:
+            return {"action": "invalid_draw"}
         sub = rest[0].lower()
+        match = re.fullmatch(r"x?([1-9]|10)", sub)
+        if match:
+            count = int(match[1])
+            return {"action": "draw"} if count == 1 else {"action": "draw", "count": count}
         if sub in {"帮助", "help", "?"}:
             return {"action": "help"}
         if sub in {"次数", "查询", "余额", "charges"}:
             return {"action": "charges"}
         if sub in {"概率", "卡池", "池", "出率", "概率图", "odds", "pool"}:
             return {"action": "deck_list", "scope": "open"}
-        return {"action": "draw"}
+        return {"action": "invalid_draw"}
     if cmd == "/卡组":
         if not rest:
             return {"action": "deck_list", "scope": "open"}
@@ -3675,7 +3733,9 @@ def _format_slash_reply(raw_text: str) -> dict[str, Any]:
     summary = " | ".join(clean_lines[:3])
     if images:
         caption_parts: list[str] = []
-        if action_kind == "draw":
+        if clean_lines and any(clean_lines[0].startswith(f"【{label}成功】") for label in BATCH_NAMES.values()):
+            caption_parts.append(clean_lines[0])
+        elif action_kind == "draw":
             head_bits: list[str] = []
             if draw_status:
                 if draw_status.startswith("全新"):

@@ -1039,6 +1039,7 @@ class GachaStore:
         self._pg_connect_fn = pg_connect
         self._pg_conn: Any = None
         self._pg_last_used: float = 0.0
+        self._draw_conn: sqlite3.Connection | None = None
         self._tx_depth: int = 0
         self.pg_schema = _validate_pg_schema(pg_schema)
         self.dsn = raw_dsn
@@ -1153,6 +1154,9 @@ class GachaStore:
                     self._tx_depth -= 1
                 return
 
+            if self._draw_conn is not None:
+                yield self._draw_conn
+                return
             assert self.path is not None
             conn = sqlite3.connect(self.path)
             conn.row_factory = sqlite3.Row
@@ -2601,6 +2605,36 @@ class GachaStore:
                 ),
             )
 
+    @contextmanager
+    def draw_transaction(self, group_id: str, owner_id: str) -> Iterator[None]:
+        """Synchronous only: no awaits while the reentrant store lock is held.
+
+        Postgres _connect already nests via savepoints. SQLite operations must
+        borrow the outer connection without committing between individual draws.
+        """
+        with self._connect() as conn:
+            if self._draw_conn is not None:
+                # SQLite already holds the outer BEGIN IMMEDIATE write lock.
+                yield
+                return
+            if self.backend == "postgres":
+                conn.execute(
+                    "INSERT INTO players (group_id, owner_id) VALUES (?, ?) "
+                    "ON CONFLICT (group_id, owner_id) DO NOTHING", (group_id, owner_id),
+                )
+                conn.execute(
+                    "SELECT total FROM players WHERE group_id = ? AND owner_id = ? FOR UPDATE",
+                    (group_id, owner_id),
+                ).fetchone()
+                yield
+            else:
+                conn.execute("BEGIN IMMEDIATE")
+                self._draw_conn = conn
+                try:
+                    yield
+                finally:
+                    self._draw_conn = None
+
     def record_draw(
         self,
         *,
@@ -2617,7 +2651,7 @@ class GachaStore:
         Raises `NoCharges` if no charges are available, or `SoldOut` if limited supply is exhausted.
         """
         now_dt = parse_utc(now) or datetime.now(timezone.utc)
-        with self._connect() as conn:
+        with self.draw_transaction(group_id, owner_id), self._connect() as conn:
             gs_row = conn.execute(
                 "SELECT bonus_grants FROM group_settings WHERE group_id = ?",
                 (group_id,),
@@ -2627,6 +2661,8 @@ class GachaStore:
                 "SELECT * FROM players WHERE group_id = ? AND owner_id = ?",
                 (group_id, owner_id),
             ).fetchone()
+            # A non-reset advances the locked counter, never a caller's stale snapshot.
+            pity_after = 0 if pity_after == 0 else int(row["pity"] if row else 0) + 1
             settled = settle_charges(
                 self._charges_from_row(row),
                 now=now_dt,

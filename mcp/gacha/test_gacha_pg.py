@@ -173,6 +173,8 @@ class _StrictPGFakeConnection:
 
     def _translate_pg_to_sqlite(self, sql: str) -> str:
         s = sql.strip()
+        # SQLite fake has no row locks; contention is exercised on real PG.
+        s = re.sub(r"\s+FOR UPDATE$", "", s, flags=re.I)
         # Validate JSONB cast & strip ::jsonb for SQLite storage
         s = re.sub(r"::jsonb\b", "", s, flags=re.I)
         s = re.sub(r"\bJSONB\b", "TEXT", s, flags=re.I)

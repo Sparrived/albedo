@@ -10,6 +10,7 @@ import os
 import random
 import re
 from functools import lru_cache
+from collections.abc import Callable
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
@@ -993,4 +994,56 @@ def render_help(
     base = Image.alpha_composite(base, overlay)
     out = io.BytesIO()
     base.convert("RGB").save(out, format="PNG", optimize=True)
+    return out.getvalue()
+
+
+BATCH_NAMES = {n: f"{name}连" for n, name in enumerate("二三四五六七八九十", start=2)}
+
+
+def render_draw_batch(
+    rows: list[tuple[Card, int]], remaining: int, load_art: Callable[[Card], bytes | None],
+) -> bytes:
+    """Up to five cards per row in draw order. Copies are snapshots, not final collection counts."""
+    if len(rows) not in BATCH_NAMES:
+        raise ValueError("expected 2 to 10 draws")
+    count = len(rows)
+    height_rows = 1 if count <= 5 else 2
+    columns = (count + height_rows - 1) // height_rows
+    width = 30 + 258 * columns
+    image = Image.new("RGB", (width, 100 + 380 * height_rows), _NIGHT_TOP)
+    pen = _FallbackDraw(ImageDraw.Draw(image))
+    title = f"{BATCH_NAMES[count]}抽"
+    if columns > 2:
+        title = "群友图鉴  /  " + title
+    pen.text((25, 20), title, font=_font(36), fill=_GOLD)
+    summary = f"新卡 {sum(n == 1 for _, n in rows)} 张   剩余 {remaining} 抽"
+    font = _font(26)
+    pen.text((width - 25 - pen.textlength(summary, font), 26), summary, font=font, fill=_SILVER)
+    panels = {}
+    for index, (card, copies) in enumerate(rows):
+        row, col = divmod(index, columns)
+        filled = min(columns, count - row * columns)
+        x = 20 + (columns - filled) * 129 + 258 * col
+        y = 90 + 380 * row
+        color = RARITY_COLORS.get(card.rarity, _GOLD)
+        pen.rounded_rectangle((x, y, x + 246, y + 362), 20, _NIGHT_BOTTOM, color, 3)
+        pen.text((x + 14, y + 8), f"{card.rarity}  {card.label}", font=_font(24), fill=color)
+        if card.card_id not in panels:
+            art = load_art(card)
+            panel = _art_panel(art, size=(220, 185)) if art else None
+            panels[card.card_id] = panel or _avatar(None, card.name, 168)
+        panel = panels[card.card_id]
+        image.paste(panel, (x + 123 - panel.width // 2, y + 136 - panel.height // 2), panel)
+        badge = "NEW" if copies == 1 else f"持有 {copies} 张"
+        pen.rounded_rectangle((x + 14, y + 310, x + 232, y + 350), 14, _GOLD if copies == 1 else color)
+        for text, offset, size, ink in (
+            (card.name, 238, 27, _SILVER), (card.title, 275, 21, _SOFT), (badge, 315, 26, _NIGHT_TOP),
+        ):
+            font = _font(size)
+            line = _clean_text(text).replace("\n", " ")[:24]
+            while line and pen.textlength(line, font) > 212:
+                line = line[:-1]
+            pen.text((x + 123 - pen.textlength(line, font) / 2, y + offset), line, font=font, fill=ink)
+    out = io.BytesIO()
+    image.save(out, format="PNG")
     return out.getvalue()

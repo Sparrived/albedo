@@ -569,30 +569,12 @@ def ensure_ny2027_deck(
     }
 
 
-async def mint_personal_sp_card(
-    service: Any,
-    group_id: str,
-    deck: Deck,
-    *,
-    owner_id: str,
-    speaker: str,
-    now: datetime,
-) -> Card:
-    """Create (or return existing) player-exclusive 2027 New Year SP card (avatar base, upgrades to SSP at 3★)."""
-    existing = service.store.personal_sp_card(group_id, deck.deck_id, owner_id)
-    if existing is not None:
-        return existing
-
-    clean_name = clean_display_name(speaker or bare_qq_uid(owner_id) or owner_id)
-    uid = bare_qq_uid(owner_id)
-
-    title = f"2027 星历初见 · {clean_name[:8]}"
-    skill_name = "初晓星愿"
-    skill_text = f"在 2027 元旦跨年夜点亮专属于 {clean_name} 的第一枚星印，新的一年所念皆明朗、所行皆顺遂。"
-    quote = "2027 年的第一页，先留一个最亮的位置给你。"
-    note = f"{clean_name}，2027 元旦快乐！把这张专属星历卡升到满星 3★，我帮你画一张 2027 主题 SSP 插画喵～"
-    tags = ["2027元旦", "个人专属SP", "初晓星印"]
-
+async def prepare_personal_sp_fields(
+    service: Any, group_id: str, *, owner_id: str, speaker: str,
+) -> dict[str, Any]:
+    """Prepare customization without holding a transaction or publishing a card."""
+    fields = personal_sp_fields(owner_id, speaker)
+    clean_name = fields["subject_name"]
     # Optional quick personalization via AMKR if configured (never blocks draw on failure)
     if getattr(service, "amkr", None) is not None and getattr(service.amkr, "configured", False):
         try:
@@ -623,24 +605,38 @@ async def mint_personal_sp_card(
                 n_val = str(parsed.get("note") or "").strip()
                 raw_tags = parsed.get("tags")
                 if t_val:
-                    title = t_val[:18]
+                    fields["title"] = t_val[:18]
                 if sn_val:
-                    skill_name = sn_val[:12]
+                    fields["skill_name"] = sn_val[:12]
                 if st_val:
-                    skill_text = st_val[:90]
+                    fields["skill_text"] = st_val[:90]
                 if q_val:
-                    quote = q_val[:48]
+                    fields["quote"] = q_val[:48]
                 if n_val:
-                    note = n_val[:72]
+                    fields["note"] = n_val[:72]
                 if isinstance(raw_tags, list):
                     cleaned = [str(x).strip()[:10] for x in raw_tags if str(x).strip()][:3]
                     if cleaned:
-                        tags = cleaned
+                        fields["tags"] = cleaned
         except Exception as exc:
             log.info("personal SP LLM customization fallback for %s: %s", clean_name, exc)
 
-    card = service.store.add_card(
-        group_id=group_id,
+    return fields
+
+
+def personal_sp_fields(owner_id: str, speaker: str) -> dict[str, Any]:
+    """Local SP template, also usable inside an atomic batch without network I/O."""
+    clean_name = clean_display_name(speaker or bare_qq_uid(owner_id) or owner_id)
+    uid = bare_qq_uid(owner_id)
+
+    title = f"2027 星历初见 · {clean_name[:8]}"
+    skill_name = "初晓星愿"
+    skill_text = f"在 2027 元旦跨年夜点亮专属于 {clean_name} 的第一枚星印，新的一年所念皆明朗、所行皆顺遂。"
+    quote = "2027 年的第一页，先留一个最亮的位置给你。"
+    note = f"{clean_name}，2027 元旦快乐！把这张专属星历卡升到满星 3★，我帮你画一张 2027 主题 SSP 插画喵～"
+    tags = ["2027元旦", "个人专属SP", "初晓星印"]
+
+    return dict(
         subject_id=owner_id,
         subject_name=clean_name,
         subject_uid=uid,
@@ -650,11 +646,9 @@ async def mint_personal_sp_card(
         skill_text=skill_text,
         note=note,
         stats={},
-        now=now.isoformat(),
         kind=KIND_PERSONAL_SP,
         quote=quote,
         supply=0,
-        deck_id=deck.deck_id,
         deck_seq=0,
         card_type=KIND_PERSONAL_SP,
         related_ids=[owner_id],
@@ -666,8 +660,6 @@ async def mint_personal_sp_card(
             "精致收藏级电影光影构图（严禁红灯笼、春联或春节元素）"
         ),
     )
-    log.info("minted 2027 New Year personal SP card %s for %s (%s) in group %s", card.label, clean_name, owner_id, group_id)
-    return card
 
 
 async def paint_ssp_upgrade(service: Any, job: dict[str, Any]) -> bool:

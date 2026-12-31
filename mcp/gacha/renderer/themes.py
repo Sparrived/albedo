@@ -3366,8 +3366,8 @@ def build_help_html(
                   <div class="cp-head">① 抽卡、概率与三层查询</div>
                   <div class="cmd-list">
                     <div class="cmd-row">
-                      <span class="cmd-k">/抽卡 <span class="cmd-arg">[概率]</span></span>
-                      <span class="cmd-v">从全部开放卡池统一抽一张实体卡；加「概率」看概率图</span>
+                      <span class="cmd-k">/抽卡 <span class="cmd-arg">[N | xN | 概率]</span></span>
+                      <span class="cmd-v">默认单抽；N 为 1 到 10 的整数；加「概率」看概率图</span>
                     </div>
                     <div class="cmd-row">
                       <span class="cmd-k">/次数</span>
