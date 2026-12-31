@@ -211,3 +211,50 @@ func TestPortraitAliasesAndResolution(t *testing.T) {
 		t.Fatalf("expected saved alias 雀雀->临雀, got (%q, via=%v, ok=%v)", canon, via, ok)
 	}
 }
+
+func TestSearchHistoryORAndTimeBounds(t *testing.T) {
+	store, err := OpenStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer store.Close()
+
+	t1 := time.Date(2026, 12, 6, 8, 21, 0, 500_000_000, time.UTC) // 16:21:00.5+08
+	t2 := time.Date(2026, 12, 6, 8, 21, 52, 0, time.UTC)          // 16:21:52+08
+	t3 := time.Date(2026, 12, 29, 3, 47, 0, 0, time.UTC)          // 11:47:00+08
+	for _, e := range []HistoryEntry{
+		{ID: "or-1", Source: "qq", Channel: "qq:group:1", Role: "user", ActorID: "u1", ActorName: "临雀", Kind: "message", Content: "假如AI御三家必须要出局一个，你觉得谁会出局", Timestamp: t1},
+		{ID: "or-2", Source: "qq", Channel: "qq:group:1", Role: "assistant", ActorID: "self", ActorName: "月白", Kind: "message", Content: "硬要选一个的话感觉会是 Claude 吧", Timestamp: t2},
+		{ID: "or-3", Source: "qq", Channel: "qq:group:1", Role: "user", ActorID: "u2", ActorName: "小张", Kind: "message", Content: "听说有小餐馆被卷倒闭了", Timestamp: t3},
+	} {
+		if err := store.AppendEvent(e); err != nil {
+			t.Fatalf("AppendEvent(%s): %v", e.ID, err)
+		}
+	}
+
+	// OR across synonyms (with spaces around | and full-width ｜).
+	for _, q := range []string{"倒闭|退出市场|出局", "倒闭 | 退出市场 | 出局", "倒闭｜退出市场｜出局"} {
+		hits, err := store.SearchHistoryWithOptions(HistorySearchOptions{Query: q, Channel: "qq:group:1", Limit: 10})
+		if err != nil || len(hits) != 2 {
+			t.Fatalf("query %q: got %d hits (%+v) err=%v, want 2", q, len(hits), hits, err)
+		}
+	}
+
+	// Mixed AND + OR: "御三家 倒闭|出局" -> only or-1.
+	hits, err := store.SearchHistoryWithOptions(HistorySearchOptions{Query: "御三家 倒闭|出局", Channel: "qq:group:1", Limit: 10})
+	if err != nil || len(hits) != 1 || hits[0].ID != "or-1" {
+		t.Fatalf("mixed AND+OR: got %+v err=%v", hits, err)
+	}
+
+	// Whole-second [Since, Until) must include both subsecond (t1) and exact-second (t2) timestamps in minute 08:21,
+	// while excluding t3 on Dec 29.
+	ranged, err := store.SearchHistoryWithOptions(HistorySearchOptions{
+		Channel: "qq:group:1",
+		Since:   time.Date(2026, 12, 6, 8, 21, 0, 0, time.UTC),
+		Until:   time.Date(2026, 12, 6, 8, 22, 0, 0, time.UTC),
+		Limit:   10,
+	})
+	if err != nil || len(ranged) != 2 || ranged[0].ID != "or-2" || ranged[1].ID != "or-1" {
+		t.Fatalf("time-ranged search: got %+v err=%v", ranged, err)
+	}
+}

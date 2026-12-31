@@ -89,6 +89,17 @@ func TestPGStoreEndToEnd(t *testing.T) {
 		t.Fatalf("SearchHistoryWithMedia media: %+v err=%v", mediaHits, err)
 	}
 
+	// OR query + Until upper bound.
+	orHits, err := store.SearchHistoryWithOptions(HistorySearchOptions{
+		Query:   "不存在的词 | 新家 | 被动记忆",
+		Channel: "qq:group:100",
+		Until:   base.Add(3 * time.Second),
+		Limit:   10,
+	})
+	if err != nil || len(orHits) != 2 || orHits[0].ID != "pg-2" || orHits[1].ID != "pg-1" {
+		t.Fatalf("SearchHistoryWithOptions OR+Until: %+v err=%v", orHits, err)
+	}
+
 	// Window & meme helpers.
 	win, err := store.EventWindowAroundSeq(recent[1].Seq, 1)
 	if err != nil || len(win) != 3 {

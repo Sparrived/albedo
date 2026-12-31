@@ -436,13 +436,14 @@ func escapeLikePattern(s string) string {
 	return s
 }
 
-func (s *pgStore) SearchHistoryWithMedia(query, channel, actor string, since time.Time, hasMedia bool, limit int) ([]HistoryEntry, error) {
-	query = strings.TrimSpace(query)
-	channel = strings.TrimSpace(channel)
-	actor = strings.TrimSpace(actor)
-	if query == "" && channel == "" && actor == "" && since.IsZero() && !hasMedia {
+func (s *pgStore) SearchHistoryWithOptions(opts HistorySearchOptions) ([]HistoryEntry, error) {
+	groups := parseHistoryQueryGroups(opts.Query)
+	channel := strings.TrimSpace(opts.Channel)
+	actor := strings.TrimSpace(opts.Actor)
+	if len(groups) == 0 && channel == "" && actor == "" && opts.Since.IsZero() && opts.Until.IsZero() && !opts.HasMedia {
 		return nil, nil
 	}
+	limit := opts.Limit
 	if limit <= 0 || limit > 50 {
 		limit = 20
 	}
@@ -463,19 +464,31 @@ func (s *pgStore) SearchHistoryWithMedia(query, channel, actor string, since tim
 		pExact := addArg(actor)
 		conds = append(conds, fmt.Sprintf(`(actor_name ILIKE %s ESCAPE '\' OR actor_id = %s)`, pLike, pExact))
 	}
-	if !since.IsZero() {
-		p := addArg(since.UTC())
+	if !opts.Since.IsZero() {
+		p := addArg(opts.Since.UTC())
 		conds = append(conds, "ts >= "+p)
 	}
-	if hasMedia {
+	if !opts.Until.IsZero() {
+		p := addArg(opts.Until.UTC())
+		conds = append(conds, "ts < "+p)
+	}
+	if opts.HasMedia {
 		conds = append(conds, "jsonb_typeof(media_json) = 'array' AND jsonb_array_length(media_json) > 0")
 	}
-	for _, tok := range strings.Fields(query) {
-		p := addArg("%" + escapeLikePattern(tok) + "%")
-		conds = append(conds, fmt.Sprintf(
-			`(content ILIKE %s ESCAPE '\' OR actor_name ILIKE %s ESCAPE '\' OR (jsonb_typeof(media_json) = 'array' AND jsonb_array_length(media_json) > 0 AND media_json::text ILIKE %s ESCAPE '\'))`,
-			p, p, p,
-		))
+	for _, alts := range groups {
+		orParts := make([]string, 0, len(alts))
+		for _, tok := range alts {
+			p := addArg("%" + escapeLikePattern(tok) + "%")
+			orParts = append(orParts, fmt.Sprintf(
+				`(content ILIKE %s ESCAPE '\' OR actor_name ILIKE %s ESCAPE '\' OR (jsonb_typeof(media_json) = 'array' AND jsonb_array_length(media_json) > 0 AND media_json::text ILIKE %s ESCAPE '\'))`,
+				p, p, p,
+			))
+		}
+		if len(orParts) == 1 {
+			conds = append(conds, orParts[0])
+		} else {
+			conds = append(conds, "("+strings.Join(orParts, " OR ")+")")
+		}
 	}
 
 	sqlStr := `SELECT seq, id, source, channel, role, actor_id, actor_name, kind, content, media_json::text, ts FROM events`

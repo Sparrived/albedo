@@ -104,7 +104,7 @@ func (t *sendMessageTool) Definition() llm.ToolDefinition {
 			Description: "向指定通道发送消息（支持文字、本地图片、本地文件、表情包、引用回复、@某人、戳一戳）。不传 channel 时默认发回触发本轮的通道。",
 			Parameters: schema(map[string]any{
 				"channel":       map[string]any{"type": "string", "description": "目标通道 ID，如 qq:private:123456 或 qq:group:987654；留空则发回当前通道"},
-				"text":          map[string]any{"type": "string", "description": "要发出去的纯口语聊天正文，只写说出口的话；平时闲聊轻松简短即可，真需要认真解答或写代码时再展开（可为空）"},
+				"text":          map[string]any{"type": "string", "description": "要发出去的正文（可为空）。日常闲聊用简短自然口语、不带 Markdown 符号；认真答疑、写攻略、总结对比或贴代码时，可直接使用标准 Markdown（标题、列表、表格、代码块），系统会自动渲染为卡片并附可复制原文"},
 				"images":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "要发送的本地图片路径列表（支持 ~/ 开头）"},
 				"files":         map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "要发送的本地文件路径列表（支持 ~/ 开头）"},
 				"stickers":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：情绪到位、想皮一下时偶尔附带的表情包名；平时正常文字聊天留空即可"},
@@ -950,12 +950,15 @@ func (t *searchHistoryTool) Definition() llm.ToolDefinition {
 		Type: "function",
 		Function: llm.ToolFunction{
 			Name:        "search_history",
-			Description: "全文检索过去的对话与事件归档（自动附带消息里的图片/文件缓存路径，支持多关键词、按发言人、按通道、按最近天数及 has_media 只搜带图记录筛选）。",
+			Description: "全文检索过去的对话与事件归档（结果带 #seq 编号并自动附带图片/文件缓存路径；支持空格 AND、| OR 检索，按发言人/通道/时间区间筛选，或传 around_seq 回看某条记录在同通道内的前后完整上下文）。",
 			Parameters: schema(map[string]any{
-				"query":      map[string]any{"type": "string", "description": "检索关键词（多个词可用空格分隔；若按人/时间/has_media 筛选可留空）"},
+				"query":      map[string]any{"type": "string", "description": "检索关键词（空格分隔表示同时包含 AND，| 分隔表示任一包含 OR，如 \"倒闭|退出市场|出局\" 或 \"Claude 倒闭|出局\"；按人/时间/has_media/around_seq 筛选可留空）"},
 				"actor":      map[string]any{"type": "string", "description": "可选：按发言人昵称或 QQ 号筛选"},
 				"channel":    map[string]any{"type": "string", "description": "可选：限定某个通道"},
 				"since_days": map[string]any{"type": "integer", "description": "可选：仅查最近 N 天内的记录（如 7 / 30）"},
+				"after":      map[string]any{"type": "string", "description": "可选：起始时间（含），支持 YYYY-MM-DD 或 YYYY-MM-DD HH:MM（按本地时区）"},
+				"before":     map[string]any{"type": "string", "description": "可选：截止时间（含），支持 YYYY-MM-DD 或 YYYY-MM-DD HH:MM（按本地时区）"},
+				"around_seq": map[string]any{"type": "integer", "description": "可选：传入检索结果里的 #seq 编号，按时间正序回看该条记录在同通道内的前后上下文（默认前后各 8 条，可用 limit 调整总条数）"},
 				"has_media":  map[string]any{"type": "boolean", "description": "可选：设为 true 时只返回附带图片/表情包/文件的记录（找群友发过的图一步到位）"},
 				"limit":      map[string]any{"type": "integer", "description": "返回条数（默认 15，最大 40）"},
 			}),
@@ -969,24 +972,83 @@ func (t *searchHistoryTool) Execute(_ context.Context, tc *core.TurnContext, raw
 		Actor     string `json:"actor"`
 		Channel   string `json:"channel"`
 		SinceDays int    `json:"since_days"`
+		After     string `json:"after"`
+		Before    string `json:"before"`
+		AroundSeq int64  `json:"around_seq"`
 		HasMedia  bool   `json:"has_media"`
 		Limit     int    `json:"limit"`
 	}
 	if err := json.Unmarshal(raw, &args); err != nil {
 		return core.ToolResult{Output: err.Error(), IsError: true}
 	}
-	var since time.Time
-	if args.SinceDays > 0 {
-		since = time.Now().UTC().Add(-time.Duration(args.SinceDays) * 24 * time.Hour)
+	loc := tc.Being.Config.Location()
+	if loc == nil {
+		loc = time.Local
 	}
-	items, err := tc.Being.Store.SearchHistoryWithMedia(args.Query, args.Channel, args.Actor, since, args.HasMedia, args.Limit)
-	if err != nil {
-		return core.ToolResult{Output: err.Error(), IsError: true}
+
+	var (
+		items []memory.HistoryEntry
+		err   error
+	)
+	if args.AroundSeq > 0 {
+		radius := 8
+		if args.Limit > 0 {
+			radius = args.Limit / 2
+			if radius < 1 {
+				radius = 1
+			}
+			if radius > 20 {
+				radius = 20
+			}
+		}
+		items, err = tc.Being.Store.EventWindowAroundSeq(args.AroundSeq, radius)
+		if err != nil {
+			return core.ToolResult{Output: err.Error(), IsError: true}
+		}
+		if ch := strings.TrimSpace(args.Channel); ch != "" && len(items) > 0 && items[0].Channel != ch {
+			items = nil
+		}
+	} else {
+		var since, until time.Time
+		if strings.TrimSpace(args.After) != "" {
+			since, err = parseHistoryTimeBound(args.After, loc, false)
+			if err != nil {
+				return core.ToolResult{Output: err.Error(), IsError: true}
+			}
+		} else if args.SinceDays > 0 {
+			since = time.Now().UTC().Add(-time.Duration(args.SinceDays) * 24 * time.Hour)
+		}
+		if strings.TrimSpace(args.Before) != "" {
+			until, err = parseHistoryTimeBound(args.Before, loc, true)
+			if err != nil {
+				return core.ToolResult{Output: err.Error(), IsError: true}
+			}
+		}
+		if !since.IsZero() && !until.IsZero() && !until.After(since) {
+			return core.ToolResult{Output: "时间范围无效：after 必须早于或等于 before", IsError: true}
+		}
+		limit := args.Limit
+		if limit <= 0 {
+			limit = 15
+		} else if limit > 40 {
+			limit = 40
+		}
+		items, err = tc.Being.Store.SearchHistoryWithOptions(memory.HistorySearchOptions{
+			Query:    args.Query,
+			Channel:  args.Channel,
+			Actor:    args.Actor,
+			Since:    since,
+			Until:    until,
+			HasMedia: args.HasMedia,
+			Limit:    limit,
+		})
+		if err != nil {
+			return core.ToolResult{Output: err.Error(), IsError: true}
+		}
 	}
 	if len(items) == 0 {
 		return core.ToolResult{Output: "没有找到相关历史记录。"}
 	}
-	loc := tc.Being.Config.Location()
 	var lines []string
 	for _, h := range items {
 		who := h.ActorName
@@ -1001,9 +1063,52 @@ func (t *searchHistoryTool) Execute(_ context.Context, tc *core.TurnContext, raw
 				body = mediaNote
 			}
 		}
-		lines = append(lines, fmt.Sprintf("[%s | %s | %s] %s", h.Timestamp.In(loc).Format("2006-01-02 15:04"), h.Channel, who, body))
+		if h.Seq > 0 {
+			lines = append(lines, fmt.Sprintf("[#%d | %s | %s | %s] %s", h.Seq, h.Timestamp.In(loc).Format("2006-01-02 15:04"), h.Channel, who, body))
+		} else {
+			lines = append(lines, fmt.Sprintf("[%s | %s | %s] %s", h.Timestamp.In(loc).Format("2006-01-02 15:04"), h.Channel, who, body))
+		}
 	}
 	return core.ToolResult{Output: strings.Join(lines, "\n")}
+}
+
+func parseHistoryTimeBound(raw string, loc *time.Location, upper bool) (time.Time, error) {
+	s := strings.TrimSpace(strings.ReplaceAll(raw, "/", "-"))
+	if s == "" {
+		return time.Time{}, nil
+	}
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		if upper {
+			if t.Nanosecond() == 0 {
+				return t.Add(time.Second), nil
+			}
+			return t.Add(time.Nanosecond), nil
+		}
+		return t, nil
+	}
+	for _, layout := range []string{"2006-01-02 15:04:05", "2006-01-02T15:04:05"} {
+		if t, err := time.ParseInLocation(layout, s, loc); err == nil {
+			if upper {
+				return t.Add(time.Second), nil
+			}
+			return t, nil
+		}
+	}
+	for _, layout := range []string{"2006-01-02 15:04", "2006-01-02T15:04"} {
+		if t, err := time.ParseInLocation(layout, s, loc); err == nil {
+			if upper {
+				return t.Add(time.Minute), nil
+			}
+			return t, nil
+		}
+	}
+	if t, err := time.ParseInLocation("2006-01-02", s, loc); err == nil {
+		if upper {
+			return t.AddDate(0, 0, 1), nil
+		}
+		return t, nil
+	}
+	return time.Time{}, fmt.Errorf("时间格式无效 %q，请使用 YYYY-MM-DD 或 YYYY-MM-DD HH:MM", raw)
 }
 
 func formatSearchMedia(mediaJSON string) string {

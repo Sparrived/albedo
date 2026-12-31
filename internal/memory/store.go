@@ -26,6 +26,17 @@ type HistoryEntry struct {
 	Timestamp time.Time
 }
 
+// HistorySearchOptions configures archived event search across SQLite and Postgres backends.
+type HistorySearchOptions struct {
+	Query    string
+	Channel  string
+	Actor    string
+	Since    time.Time // inclusive lower bound (ts >= Since)
+	Until    time.Time // exclusive upper bound (ts < Until)
+	HasMedia bool
+	Limit    int
+}
+
 // Wake represents a self-scheduled future wake-up stored in the passive memory store.
 // When RecurRule is non-empty, ClaimDueWakes atomically advances DueAt to the next future
 // occurrence while keeping Status="pending", eliminating single-point chain drops.
@@ -84,7 +95,7 @@ type storeBackend interface {
 	UpdateEventStickerCaption(eventID, stickerPath, caption string) error
 	RecentChannelEvents(channel string, limit int) ([]HistoryEntry, error)
 	ChannelEventsAfterSeq(channel string, afterSeq int64, limit int) ([]HistoryEntry, error)
-	SearchHistoryWithMedia(query, channel, actor string, since time.Time, hasMedia bool, limit int) ([]HistoryEntry, error)
+	SearchHistoryWithOptions(opts HistorySearchOptions) ([]HistoryEntry, error)
 	RecentChatSince(since time.Time, limit int) ([]HistoryEntry, error)
 	GetMeta(key string) (string, error)
 	SetMeta(key, val string) error
@@ -314,7 +325,63 @@ func (s *Store) SearchHistoryFiltered(query, channel, actor string, since time.T
 // SearchHistoryWithMedia searches archived events with optional keyword(s), channel, actor,
 // start time, and hasMedia filters.
 func (s *Store) SearchHistoryWithMedia(query, channel, actor string, since time.Time, hasMedia bool, limit int) ([]HistoryEntry, error) {
-	return s.backend.SearchHistoryWithMedia(query, channel, actor, since, hasMedia, limit)
+	return s.SearchHistoryWithOptions(HistorySearchOptions{
+		Query:    query,
+		Channel:  channel,
+		Actor:    actor,
+		Since:    since,
+		HasMedia: hasMedia,
+		Limit:    limit,
+	})
+}
+
+// SearchHistoryWithOptions searches archived events with optional AND/OR keywords, channel,
+// actor, [Since, Until) time bounds, and media filters.
+func (s *Store) SearchHistoryWithOptions(opts HistorySearchOptions) ([]HistoryEntry, error) {
+	return s.backend.SearchHistoryWithOptions(opts)
+}
+
+// parseHistoryQueryGroups parses search keywords into AND-of-OR groups:
+// whitespace separates AND groups, while '|' or '｜' separates OR alternatives
+// (ignoring whitespace directly adjacent to '|').
+func parseHistoryQueryGroups(query string) [][]string {
+	q := strings.ReplaceAll(strings.TrimSpace(query), "｜", "|")
+	if q == "" {
+		return nil
+	}
+	var norm strings.Builder
+	norm.Grow(len(q))
+	runes := []rune(q)
+	for i := 0; i < len(runes); i++ {
+		if runes[i] == '|' {
+			s := strings.TrimRight(norm.String(), " \t\r\n")
+			norm.Reset()
+			norm.WriteString(s)
+			norm.WriteRune('|')
+			for i+1 < len(runes) && (runes[i+1] == ' ' || runes[i+1] == '\t' || runes[i+1] == '\r' || runes[i+1] == '\n') {
+				i++
+			}
+			continue
+		}
+		norm.WriteRune(runes[i])
+	}
+	var groups [][]string
+	for _, field := range strings.Fields(norm.String()) {
+		var alts []string
+		seen := make(map[string]bool)
+		for _, part := range strings.Split(field, "|") {
+			p := strings.TrimSpace(part)
+			if p == "" || seen[p] {
+				continue
+			}
+			seen[p] = true
+			alts = append(alts, p)
+		}
+		if len(alts) > 0 {
+			groups = append(groups, alts)
+		}
+	}
+	return groups
 }
 
 // RecentChatSince returns up to limit real user/assistant chat events since the given time,

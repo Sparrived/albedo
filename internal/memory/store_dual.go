@@ -90,8 +90,8 @@ func (d *dualStore) ChannelEventsAfterSeq(channel string, afterSeq int64, limit 
 	return d.primary.ChannelEventsAfterSeq(channel, afterSeq, limit)
 }
 
-func (d *dualStore) SearchHistoryWithMedia(query, channel, actor string, since time.Time, hasMedia bool, limit int) ([]HistoryEntry, error) {
-	return d.primary.SearchHistoryWithMedia(query, channel, actor, since, hasMedia, limit)
+func (d *dualStore) SearchHistoryWithOptions(opts HistorySearchOptions) ([]HistoryEntry, error) {
+	return d.primary.SearchHistoryWithOptions(opts)
 }
 
 func (d *dualStore) RecentChatSince(since time.Time, limit int) ([]HistoryEntry, error) {

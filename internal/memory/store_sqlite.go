@@ -331,20 +331,31 @@ func (s *sqliteStore) ChannelEventsAfterSeq(channel string, afterSeq int64, limi
 	return scanSQLiteHistory(rows)
 }
 
-func (s *sqliteStore) SearchHistoryWithMedia(query, channel, actor string, since time.Time, hasMedia bool, limit int) ([]HistoryEntry, error) {
-	query = strings.TrimSpace(query)
-	channel = strings.TrimSpace(channel)
-	actor = strings.TrimSpace(actor)
-	if query == "" && channel == "" && actor == "" && since.IsZero() && !hasMedia {
+func formatSQLiteTimeBound(t time.Time) string {
+	u := t.UTC()
+	if u.Nanosecond() == 0 {
+		// Omitting trailing 'Z' makes lexicographical >= and < exact across both
+		// "...:SSZ" and "...:SS.nnnnnnZ" RFC3339Nano strings stored in SQLite.
+		return u.Format("2006-01-02T15:04:05")
+	}
+	return u.Format(time.RFC3339Nano)
+}
+
+func (s *sqliteStore) SearchHistoryWithOptions(opts HistorySearchOptions) ([]HistoryEntry, error) {
+	groups := parseHistoryQueryGroups(opts.Query)
+	channel := strings.TrimSpace(opts.Channel)
+	actor := strings.TrimSpace(opts.Actor)
+	if len(groups) == 0 && channel == "" && actor == "" && opts.Since.IsZero() && opts.Until.IsZero() && !opts.HasMedia {
 		return nil, nil
 	}
+	limit := opts.Limit
 	if limit <= 0 || limit > 50 {
 		limit = 20
 	}
 
-	// Try FTS5 first when there is a plain query without extra actor/time/media filters.
-	if query != "" && actor == "" && since.IsZero() && !hasMedia && !strings.Contains(query, " ") {
-		ftsQuery := `"` + strings.ReplaceAll(query, `"`, `""`) + `"`
+	// Try FTS5 first when there is a single plain keyword without extra actor/time/media filters.
+	if len(groups) == 1 && len(groups[0]) == 1 && actor == "" && opts.Since.IsZero() && opts.Until.IsZero() && !opts.HasMedia {
+		ftsQuery := `"` + strings.ReplaceAll(groups[0][0], `"`, `""`) + `"`
 		var rows *sql.Rows
 		var err error
 		if channel != "" {
@@ -384,17 +395,29 @@ func (s *sqliteStore) SearchHistoryWithMedia(query, channel, actor string, since
 		conds = append(conds, "(actor_name LIKE ? OR actor_id = ?)")
 		args = append(args, likeActor, actor)
 	}
-	if !since.IsZero() {
+	if !opts.Since.IsZero() {
 		conds = append(conds, "ts >= ?")
-		args = append(args, since.UTC().Format(time.RFC3339Nano))
+		args = append(args, formatSQLiteTimeBound(opts.Since))
 	}
-	if hasMedia {
+	if !opts.Until.IsZero() {
+		conds = append(conds, "ts < ?")
+		args = append(args, formatSQLiteTimeBound(opts.Until))
+	}
+	if opts.HasMedia {
 		conds = append(conds, "media_json NOT IN ('', '[]', 'null')")
 	}
-	for _, tok := range strings.Fields(query) {
-		like := "%" + tok + "%"
-		conds = append(conds, "(content LIKE ? OR actor_name LIKE ? OR media_json LIKE ?)")
-		args = append(args, like, like, like)
+	for _, alts := range groups {
+		orParts := make([]string, 0, len(alts))
+		for _, tok := range alts {
+			like := "%" + tok + "%"
+			orParts = append(orParts, "(content LIKE ? OR actor_name LIKE ? OR media_json LIKE ?)")
+			args = append(args, like, like, like)
+		}
+		if len(orParts) == 1 {
+			conds = append(conds, orParts[0])
+		} else {
+			conds = append(conds, "("+strings.Join(orParts, " OR ")+")")
+		}
 	}
 	sqlStr := `SELECT seq, id, source, channel, role, actor_id, actor_name, kind, content, media_json, ts FROM events`
 	if len(conds) > 0 {

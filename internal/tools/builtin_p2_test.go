@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Sparrived/albedo/internal/channel"
 	"github.com/Sparrived/albedo/internal/config"
@@ -285,5 +286,107 @@ func TestMemoryReadMultiTermAndWebFetchQueryAndBrowserHint(t *testing.T) {
 	gifRes := being.Tools.Execute(context.Background(), tc, "read_image", string(gifArgs))
 	if gifRes.IsError || !strings.Contains(gifRes.Output, "GIF 动图") || !strings.Contains(gifRes.Output, "2帧") {
 		t.Fatalf("expected animated GIF warning in read_image output, got err=%v out=%q", gifRes.IsError, gifRes.Output)
+	}
+}
+
+func TestSearchHistoryAroundSeqTimeRangeAndOR(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.DataDir = dir
+	cfg.HomeDir = filepath.Join(dir, "home")
+	cfg.Timezone = "Asia/Shanghai"
+	ws, err := memory.NewWorkspace(cfg.DataDir, cfg.HomeDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := memory.OpenStore(cfg.DataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	loc := cfg.Location()
+	for _, ev := range []memory.HistoryEntry{
+		{ID: "h-1", Source: "qq", Channel: "qq:group:1057", Role: "user", ActorID: "u1", ActorName: "临雀", Kind: "message", Content: "月白，假如AI御三家必须要出局一个，你觉得谁会出局", Timestamp: time.Date(2026, 12, 6, 16, 21, 35, 250_000_000, loc)},
+		{ID: "h-2", Source: "qq", Channel: "qq:group:1057", Role: "assistant", ActorID: "self", ActorName: "月白", Kind: "message", Content: "硬要选一个的话感觉会是 Claude 吧，踢掉它整体损失最小喵", Timestamp: time.Date(2026, 12, 6, 16, 21, 52, 0, loc)},
+		{ID: "h-3", Source: "qq", Channel: "qq:group:9999", Role: "user", ActorID: "u2", ActorName: "路人", Kind: "message", Content: "隔壁群讨论出局", Timestamp: time.Date(2026, 12, 6, 16, 22, 0, 0, loc)},
+		{ID: "h-4", Source: "qq", Channel: "qq:group:1057", Role: "assistant", ActorID: "self", ActorName: "月白", Kind: "message", Content: "今天也聊到 Claude 写代码很厉害喵", Timestamp: time.Date(2026, 12, 29, 11, 48, 27, 0, loc)},
+	} {
+		if err := store.AppendEvent(ev); err != nil {
+			t.Fatalf("AppendEvent(%s): %v", ev.ID, err)
+		}
+	}
+
+	being := core.NewBeing(cfg, nil, ws, store, nil)
+	tools.RegisterBuiltin(being)
+	tc := &core.TurnContext{Being: being, TriggerChannel: "qq:group:1057"}
+
+	// 1. OR query finds h-1 and prints its #seq.
+	orArgs, _ := json.Marshal(map[string]any{
+		"channel": "qq:group:1057",
+		"query":   "倒闭|退出市场|出局",
+	})
+	orRes := being.Tools.Execute(context.Background(), tc, "search_history", string(orArgs))
+	if orRes.IsError || !strings.Contains(orRes.Output, "[#1 |") || !strings.Contains(orRes.Output, "必须要出局") {
+		t.Fatalf("unexpected OR search output: err=%v out=%q", orRes.IsError, orRes.Output)
+	}
+
+	// 2. around_seq=1 pulls chronological context including 月白's reply right after h-1.
+	ctxArgs, _ := json.Marshal(map[string]any{
+		"channel":    "qq:group:1057",
+		"around_seq": 1,
+		"limit":      6,
+	})
+	ctxRes := being.Tools.Execute(context.Background(), tc, "search_history", string(ctxArgs))
+	if ctxRes.IsError || !strings.Contains(ctxRes.Output, "[#1 |") || !strings.Contains(ctxRes.Output, "[#2 |") || !strings.Contains(ctxRes.Output, "硬要选一个的话感觉会是 Claude") {
+		t.Fatalf("unexpected around_seq output: err=%v out=%q", ctxRes.IsError, ctxRes.Output)
+	}
+	if strings.Index(ctxRes.Output, "[#1 |") > strings.Index(ctxRes.Output, "[#2 |") {
+		t.Fatalf("expected chronological order in around_seq output: %q", ctxRes.Output)
+	}
+
+	// 3. around_seq respects channel filter when mismatched.
+	mismatchArgs, _ := json.Marshal(map[string]any{
+		"channel":    "qq:group:9999",
+		"around_seq": 1,
+	})
+	mismatchRes := being.Tools.Execute(context.Background(), tc, "search_history", string(mismatchArgs))
+	if mismatchRes.IsError || !strings.Contains(mismatchRes.Output, "没有找到相关历史记录") {
+		t.Fatalf("expected empty result on mismatched channel, got err=%v out=%q", mismatchRes.IsError, mismatchRes.Output)
+	}
+
+	// 4. after / before date-only and minute-precision bounds isolate Dec 6 without Dec 29.
+	dateArgs, _ := json.Marshal(map[string]any{
+		"channel": "qq:group:1057",
+		"after":   "2026-12-06",
+		"before":  "2026-12-06",
+	})
+	dateRes := being.Tools.Execute(context.Background(), tc, "search_history", string(dateArgs))
+	if dateRes.IsError || !strings.Contains(dateRes.Output, "[#1 |") || !strings.Contains(dateRes.Output, "[#2 |") || strings.Contains(dateRes.Output, "2026-12-29") {
+		t.Fatalf("unexpected date-only range output: err=%v out=%q", dateRes.IsError, dateRes.Output)
+	}
+
+	minArgs, _ := json.Marshal(map[string]any{
+		"channel": "qq:group:1057",
+		"after":   "2026-12-06 16:21",
+		"before":  "2026-12-06 16:21",
+		"query":   "Claude",
+	})
+	minRes := being.Tools.Execute(context.Background(), tc, "search_history", string(minArgs))
+	if minRes.IsError || !strings.Contains(minRes.Output, "[#2 |") || strings.Contains(minRes.Output, "[#4 |") {
+		t.Fatalf("unexpected minute-range query output: err=%v out=%q", minRes.IsError, minRes.Output)
+	}
+
+	// 5. Invalid time format and inverted bounds return clear errors.
+	badArgs, _ := json.Marshal(map[string]any{"after": "not-a-date"})
+	badRes := being.Tools.Execute(context.Background(), tc, "search_history", string(badArgs))
+	if !badRes.IsError || !strings.Contains(badRes.Output, "时间格式无效") {
+		t.Fatalf("expected invalid time format error, got err=%v out=%q", badRes.IsError, badRes.Output)
+	}
+
+	revArgs, _ := json.Marshal(map[string]any{"after": "2026-12-10", "before": "2026-12-06"})
+	revRes := being.Tools.Execute(context.Background(), tc, "search_history", string(revArgs))
+	if !revRes.IsError || !strings.Contains(revRes.Output, "时间范围无效") {
+		t.Fatalf("expected reversed range error, got err=%v out=%q", revRes.IsError, revRes.Output)
 	}
 }
