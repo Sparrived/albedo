@@ -2744,6 +2744,8 @@ aliases:
             self.assertIn("升到了 2★", star2)
             self.assertEqual(svc.store.card("1057020972", sp_a.card_id).rarity, "SP")
 
+            wake_ev = asyncio.Event()
+            svc._art_wake = wake_ev
             star3 = asyncio.run(
                 svc.handle_action(
                     {"action": "star", "card": str(sp_a.no)},
@@ -2751,6 +2753,12 @@ aliases:
                 )
             )["content"][0]["text"]
             self.assertIn("升级为【SSP】", star3)
+            self.assertIn("立刻开画", star3)
+            self.assertNotIn("图片路径：", star3)  # no premature avatar-only SSP card while painting
+            self.assertTrue(wake_ev.is_set())  # wakes background art_beat immediately at t=0s
+            slash_star3 = server._format_slash_reply(star3)
+            self.assertEqual(slash_star3["images"], [])
+            self.assertIn("升级为【SSP】", slash_star3["text"])
             self.assertEqual(svc.store.card("1057020972", sp_a.card_id).rarity, "SSP")
 
             # /觉醒 on SP/SSP explains auto-upgrade

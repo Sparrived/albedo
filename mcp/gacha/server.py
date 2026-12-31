@@ -305,6 +305,7 @@ class GachaService:
         self.webhook_secret = webhook_secret
         self._mint_lock = asyncio.Lock()
         self._art_lock = asyncio.Lock()
+        self._art_wake: asyncio.Event | None = None
         log.info(
             "gacha store ready (backend=%s%s)",
             self.store.backend,
@@ -315,6 +316,12 @@ class GachaService:
         (self.data_dir / "art").mkdir(parents=True, exist_ok=True)
         (self.data_dir / "avatars").mkdir(parents=True, exist_ok=True)
         (self.data_dir / "render_cache").mkdir(parents=True, exist_ok=True)
+
+    def _wake_art_loop(self) -> None:
+        """Immediately wake the background art_beat loop so newly queued SSP/awakened jobs start at t=0s."""
+        ev = self._art_wake
+        if ev is not None:
+            ev.set()
 
     # ── Daily quota persistence ───────────────────────────────────────
 
@@ -2520,9 +2527,9 @@ class GachaService:
                         now=_now().isoformat(),
                     )
                     ssp_art_queued = True
+                    self._wake_art_loop()
 
         upgraded = self.store.owned(group_id, owner_id, card.card_id)
-        rel = await self._render_card_to_home(card, upgraded, prefix="star")
         news = FanNews()
         if stars >= MAX_STARS:
             news = self._fan_news(
@@ -2534,13 +2541,23 @@ class GachaService:
             + (" 已自动进阶为【SSP】！" if ssp_upgraded else ""),
             f"新解锁的悄悄话：「{note}」",
         ]
-        if ssp_upgraded:
-            art_hint = (
-                "月白正在为你绘制专属 2027 元旦主题插画（有立绘优先参考立绘，其次头像），画好后会立刻发到群里！"
-                if ssp_art_queued
-                else "你的 2027 元旦专属 SSP 典藏卡已完成进阶！"
+        if ssp_upgraded and ssp_art_queued:
+            # Skip sending a premature avatar-only SSP card while the bespoke 2027 illustration is being painted.
+            lines.append(
+                f"已满星！你的元旦专属 SP 卡正式升级为【SSP】！"
+                f"{self.persona_name}已立刻开画你的专属 2027 元旦主题插画（有立绘优先参考立绘，其次头像），"
+                f"约 40～60 秒画好后直接把完整 SSP 卡面发到群里！"
             )
-            lines.append(f"已满星！你的元旦专属 SP 卡正式升级为【SSP】！{art_hint}")
+            if news.facts:
+                lines.append("里程碑喜报：" + "；".join(news.facts))
+            lines.append(
+                f"请用你自己的语气简短祝贺 {speaker} 满星进阶【SSP】，告诉对方已经立刻开画专属 2027 插画，约 1 分钟后画好直接发完整卡面到群里。"
+            )
+            return _ok("\n".join(lines))
+
+        rel = await self._render_card_to_home(card, upgraded, prefix="star")
+        if ssp_upgraded:
+            lines.append("已满星！你的元旦专属 SP 卡正式升级为【SSP】！你的 2027 元旦专属 SSP 典藏卡已完成进阶！")
         elif card.kind == KIND_PERSONAL_SP:
             lines.append(f"再升至满星 {MAX_STARS}★ 即可自动升级为【SSP】并解锁专属 2027 元旦主题插画哦！")
         elif stars >= MAX_STARS:
@@ -2580,9 +2597,10 @@ class GachaService:
             owner_name=speaker,
             now=_now().isoformat(),
         )
+        self._wake_art_loop()
         return _ok(
-            f"【觉醒任务已排入画板】即将为 {speaker} 的满星卡 {card.label}({card.name}「{card.title}」) 专门创作 SSR 觉醒插画，"
-            "画好后会自动来群里叫你领卡！"
+            f"【觉醒任务已排入画板】已立刻开画 {speaker} 的满星卡 {card.label}({card.name}「{card.title}」) 的 SSR 觉醒插画，"
+            "约 1 分钟画好后会自动来群里叫你领卡！"
         )
 
     def _act_opt_out(self, group_id: str, owner_id: str) -> dict[str, Any]:
@@ -2949,6 +2967,8 @@ class GachaService:
                     self.store.finish_art_job(job["job_id"], "done")
                     if job.get("kind") == KIND_DECK_ART:
                         await check_warming_decks(self, str(job["group_id"]))
+                    if self.store.next_art_job() is not None:
+                        self._wake_art_loop()
                 else:
                     attempts = int(job.get("attempts") or 0) + 1
                     next_status = "failed" if attempts >= ART_MAX_ATTEMPTS else "pending"
@@ -3413,8 +3433,24 @@ async def handle_mcp(request: Request) -> JSONResponse:
     )
 
 
-async def _loop_forever(coro_fn, interval: int, label: str) -> None:
-    await asyncio.sleep(15)
+async def _loop_forever(
+    coro_fn,
+    interval: int,
+    label: str,
+    *,
+    wake_event: asyncio.Event | None = None,
+    initial_delay: float = 15.0,
+) -> None:
+    async def _sleep_or_wake(timeout: float) -> None:
+        if wake_event is None:
+            await asyncio.sleep(timeout)
+            return
+        if not wake_event.is_set():
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(wake_event.wait(), timeout=timeout)
+        wake_event.clear()
+
+    await _sleep_or_wake(initial_delay)
     while True:
         try:
             await coro_fn()
@@ -3422,15 +3458,20 @@ async def _loop_forever(coro_fn, interval: int, label: str) -> None:
             raise
         except Exception as exc:
             log.warning("%s loop error: %s", label, exc)
-        await asyncio.sleep(interval)
+        await _sleep_or_wake(float(interval))
 
 
 @contextlib.asynccontextmanager
 async def lifespan(_app: Starlette):
     if AMKR_BASE_URL and AMKR_API_KEY:
+        service._art_wake = asyncio.Event()
         _bg_tasks.append(asyncio.create_task(_loop_forever(service.mint_beat, MINT_INTERVAL_SEC, "mint_beat")))
-        _bg_tasks.append(asyncio.create_task(_loop_forever(service.art_beat, ART_INTERVAL_SEC, "art_beat")))
-        log.info("gacha background loops started (mint=%ds, art=%ds)", MINT_INTERVAL_SEC, ART_INTERVAL_SEC)
+        _bg_tasks.append(
+            asyncio.create_task(
+                _loop_forever(service.art_beat, ART_INTERVAL_SEC, "art_beat", wake_event=service._art_wake)
+            )
+        )
+        log.info("gacha background loops started (mint=%ds, art=%ds, instant_wake=true)", MINT_INTERVAL_SEC, ART_INTERVAL_SEC)
     else:
         log.info("gacha AMKR not configured; background mint/art loops disabled")
     try:
