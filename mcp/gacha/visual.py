@@ -1000,6 +1000,43 @@ def render_help(
 BATCH_NAMES = {n: f"{name}连" for n, name in enumerate("二三四五六七八九十", start=2)}
 
 
+def _fit_fullcard_slot(raw_card: bytes, slot_w: int, slot_h: int) -> Image.Image:
+    """Scale a full rendered card PNG cleanly into a (slot_w, slot_h) RGBA showcase slot."""
+    with Image.open(io.BytesIO(raw_card)) as src:
+        im = src.convert("RGBA")
+        # Transparent V2 Playwright cards already include their die-cut slab, chamfer, shadow, and 2★/3★ outer halo.
+        has_alpha_margin = im.getpixel((0, 0))[3] < 24 and im.getpixel((im.width - 1, im.height - 1))[3] < 24
+        canvas = Image.new("RGBA", (slot_w, slot_h), (0, 0, 0, 0))
+        if has_alpha_margin:
+            scale = min(slot_w / max(1, im.width), slot_h / max(1, im.height))
+            nw = max(1, int(round(im.width * scale)))
+            nh = max(1, int(round(im.height * scale)))
+            resized = im.resize((nw, nh), Image.Resampling.LANCZOS)
+            canvas.alpha_composite(resized, ((slot_w - nw) // 2, (slot_h - nh) // 2))
+            return canvas
+
+        # Opaque legacy S0 / Pillow cards: fit into the inner physical slab box with rounded corners and soft shadow.
+        inner_w, inner_h = slot_w - 20, slot_h - 20
+        scale = min(inner_w / max(1, im.width), inner_h / max(1, im.height))
+        nw = max(1, int(round(im.width * scale)))
+        nh = max(1, int(round(im.height * scale)))
+        resized = im.resize((nw, nh), Image.Resampling.LANCZOS)
+        mask = Image.new("L", (nw, nh), 0)
+        ImageDraw.Draw(mask).rounded_rectangle((0, 0, nw - 1, nh - 1), radius=15, fill=255)
+        resized.putalpha(mask)
+
+        ox = (slot_w - nw) // 2
+        oy = (slot_h - nh) // 2
+        shadow = Image.new("RGBA", (slot_w, slot_h), (0, 0, 0, 0))
+        ImageDraw.Draw(shadow).rounded_rectangle(
+            (ox, oy + 4, ox + nw - 1, oy + nh + 3), radius=16, fill=(0, 0, 0, 145)
+        )
+        shadow = shadow.filter(ImageFilter.GaussianBlur(5))
+        canvas.alpha_composite(shadow, (0, 0))
+        canvas.alpha_composite(resized, (ox, oy))
+        return canvas
+
+
 def render_draw_batch(
     rows: list[tuple[Card, int]],
     remaining: int,
@@ -1008,22 +1045,44 @@ def render_draw_batch(
     shards_gained: int = 0,
     draws_exchanged: int = 0,
     shards_now: int = 0,
+    card_images: dict[str, bytes] | None = None,
 ) -> bytes:
-    """Up to five cards per row in draw order. Copies == 0 marks a maxed-3★ pull converted into an Astral Shard."""
+    """Render 2 to 10 pulls showcasing full physical card faces (up to 5 per row).
+
+    Copies == 0 marks a maxed-3★ pull converted into an Astral Shard.
+    """
     if len(rows) not in BATCH_NAMES:
         raise ValueError("expected 2 to 10 draws")
     count = len(rows)
     height_rows = 1 if count <= 5 else 2
     columns = (count + height_rows - 1) // height_rows
-    width = 30 + 258 * columns
-    image = Image.new("RGB", (width, 100 + 380 * height_rows), _NIGHT_TOP)
+    slot_w, slot_h = 360, 540
+    step_x, step_y = 376, 604
+    width = 48 + step_x * columns
+    height = 116 + step_y * height_rows
+
+    # Rich midnight velvet collector-table backdrop
+    image = Image.new("RGBA", (width, height), (10, 14, 28, 255))
+    bg_draw = ImageDraw.Draw(image)
+    for gy in range(height):
+        t = gy / max(1, height - 1)
+        # Subtle warm-indigo spotlight center curve
+        lift = 1.0 - abs(t - 0.36) * 1.15
+        lift = max(0.0, min(1.0, lift))
+        r = int(9 + 9 * lift)
+        g = int(13 + 12 * lift)
+        b = int(26 + 22 * lift)
+        bg_draw.line([(0, gy), (width, gy)], fill=(r, g, b, 255))
+    # Champagne-gold hairline under header
+    bg_draw.line([(32, 90), (width - 32, 90)], fill=(242, 200, 107, 74), width=1)
+
     pen = _FallbackDraw(ImageDraw.Draw(image))
-    title_font = _font(36)
+    title_font = _font(38)
     title = f"{BATCH_NAMES[count]}抽"
-    if columns > 2 and not (columns == 3 and shards_gained > 0):
+    if columns >= 3 or shards_gained == 0:
         title = "群友图鉴  /  " + title
-    pen.text((25, 20), title, font=title_font, fill=_GOLD)
-    title_right = 25 + pen.textlength(title, title_font)
+    pen.text((32, 24), title, font=title_font, fill=_GOLD)
+    title_right = 32 + pen.textlength(title, title_font)
 
     shard_color = (120, 224, 255)
     summary_segs: list[tuple[str, tuple[int, int, int]]] = [
@@ -1031,75 +1090,76 @@ def render_draw_batch(
     ]
     if shards_gained > 0:
         if draws_exchanged > 0:
-            ex_txt = f"已自动兑 +{draws_exchanged} 抽" if columns >= 4 else f"兑+{draws_exchanged}抽"
+            ex_txt = f"已自动兑 +{draws_exchanged} 抽" if columns >= 3 else f"兑+{draws_exchanged}抽"
             sh_txt = f"星象碎片 +{shards_gained}（{ex_txt}）"
         else:
             sh_txt = f"星象碎片 +{shards_gained}"
         summary_segs.append((sh_txt, shard_color))
     summary_segs.append((f"剩余 {remaining} 抽", _SILVER))
 
-    sep = "   " if columns >= 4 else "  "
-    sum_size = 26
+    sep = "  ·  " if columns >= 3 else " · "
+    sum_size = 28
     font = _font(sum_size)
+
+    def _seg_widths(f: ImageFont.FreeTypeFont) -> tuple[list[float], float, float]:
+        ws = [pen.textlength(t, f) - (f.size * 0.38 if t.endswith("）") else 0.0) for t, _ in summary_segs]
+        sw = pen.textlength(sep, f)
+        tot = sum(ws) + sw * (len(summary_segs) - 1)
+        return ws, sw, tot
+
     while sum_size > 18:
         font = _font(sum_size)
-        total_w = sum(pen.textlength(t, font) for t, _ in summary_segs) + pen.textlength(sep, font) * (len(summary_segs) - 1)
-        if title_right + 20 <= width - 25 - total_w:
+        _, _, total_w = _seg_widths(font)
+        if title_right + 24 <= width - 32 - total_w:
             break
         sum_size -= 2
-    total_w = sum(pen.textlength(t, font) for t, _ in summary_segs) + pen.textlength(sep, font) * (len(summary_segs) - 1)
-    sx = width - 25 - total_w
-    sy = 28 + (26 - sum_size) // 2
-    sep_w = pen.textlength(sep, font)
+    seg_ws, sep_w, total_w = _seg_widths(font)
+    sx = width - 32 - total_w
+    sy = 31 + (28 - sum_size) // 2
     for idx_s, (seg_txt, seg_col) in enumerate(summary_segs):
         pen.text((sx, sy), seg_txt, font=font, fill=seg_col)
-        sx += pen.textlength(seg_txt, font) + (sep_w if idx_s + 1 < len(summary_segs) else 0)
+        sx += seg_ws[idx_s]
+        if idx_s + 1 < len(summary_segs):
+            pen.text((sx, sy), sep, font=font, fill=_FAINT)
+            sx += sep_w
 
-    panels = {}
+    card_panels: dict[str, Image.Image] = {}
+    provided = card_images or {}
     for index, (card, copies) in enumerate(rows):
         row, col = divmod(index, columns)
         filled = min(columns, count - row * columns)
-        x = 20 + (columns - filled) * 129 + 258 * col
-        y = 90 + 380 * row
+        x = 32 + (columns - filled) * (step_x // 2) + step_x * col
+        y = 104 + step_y * row
+
+        if card.card_id not in card_panels:
+            raw_card = provided.get(card.card_id)
+            if not raw_card:
+                raw_card = render_card(card, art=load_art(card))
+            card_panels[card.card_id] = _fit_fullcard_slot(raw_card, slot_w, slot_h)
+
+        image.alpha_composite(card_panels[card.card_id], (x, y))
+
         color = RARITY_COLORS.get(card.rarity, _GOLD)
-        pen.rounded_rectangle((x, y, x + 246, y + 362), 20, _NIGHT_BOTTOM, color, 3)
-        pen.text((x + 14, y + 8), f"{card.rarity}  {card.label}", font=_font(24), fill=color)
-        if card.card_id not in panels:
-            art = load_art(card)
-            panel = _art_panel(art, size=(220, 185)) if art else None
-            panels[card.card_id] = panel or _avatar(None, card.name, 168)
-        panel = panels[card.card_id]
-        image.paste(panel, (x + 123 - panel.width // 2, y + 136 - panel.height // 2), panel)
+        pill_box = (x + 36, y + 544, x + 324, y + 586)
         if copies == 0:
-            badge = "星象碎片 +1"
-            pen.rounded_rectangle((x + 14, y + 310, x + 232, y + 350), 14, shard_color)
+            badge = "✦ 星象碎片 +1"
+            pen.rounded_rectangle(pill_box, 16, shard_color)
             badge_ink = _NIGHT_TOP
         elif copies == 1:
-            badge = "NEW"
-            pen.rounded_rectangle((x + 14, y + 310, x + 232, y + 350), 14, _GOLD)
+            badge = "✦ NEW"
+            pen.rounded_rectangle(pill_box, 16, _GOLD)
             badge_ink = _NIGHT_TOP
         else:
             badge = f"持有 {copies} 张"
-            pen.rounded_rectangle((x + 14, y + 310, x + 232, y + 350), 14, (20, 30, 58), color, 2)
+            pen.rounded_rectangle(pill_box, 16, (18, 28, 56), color, 2)
             badge_ink = color
 
-        for text, offset, size, ink, is_pill in (
-            (card.name, 238, 27, _SILVER, False),
-            (card.title, 275, 21, _SOFT, False),
-            (badge, 330, 23 if copies == 0 else 25, badge_ink, True),
-        ):
-            font = _font(size)
-            line = _clean_text(text).replace("\n", " ")[:28]
-            if pen.textlength(line, font) > 212:
-                while line and pen.textlength(line + "…", font) > 212:
-                    line = line[:-1]
-                line = (line + "…") if line else ""
-            if is_pill:
-                bbox = font.getbbox(line)
-                ty = y + offset - (bbox[1] + bbox[3]) / 2
-            else:
-                ty = y + offset
-            pen.text((x + 123 - pen.textlength(line, font) / 2, ty), line, font=font, fill=ink)
+        b_font = _font(24 if copies == 0 else 25)
+        line = _clean_text(badge)
+        bbox = b_font.getbbox(line)
+        ty = y + 565 - (bbox[1] + bbox[3]) / 2
+        pen.text((x + slot_w / 2 - pen.textlength(line, b_font) / 2, ty), line, font=b_font, fill=badge_ink)
+
     out = io.BytesIO()
-    image.save(out, format="PNG")
+    image.convert("RGB").save(out, format="PNG")
     return out.getvalue()

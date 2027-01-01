@@ -23,6 +23,9 @@ class TestDrawBatch(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         _seed_state_db(self.root / "state.db", self.group)
+        av_patch = patch.object(server.GachaService, "_fetch_avatar_by_uid", return_value=None)
+        av_patch.start()
+        self.addCleanup(av_patch.stop)
         self.svc = self.service()
         self.db = self.svc.store
         self.now = server._now()
@@ -73,11 +76,21 @@ class TestDrawBatch(unittest.TestCase):
 
     def test_sheet_and_spend(self):
         card = self.card()
-        reply = self.run_slash()
+        captured = {}
+        orig_render = server.render_draw_batch
+
+        def spy_render(*args, **kwargs):
+            captured["card_images"] = kwargs.get("card_images")
+            return orig_render(*args, **kwargs)
+
+        with patch.object(server, "render_draw_batch", side_effect=spy_render):
+            reply = self.run_slash()
         self.assertIn("新增 1 张，剩余 2 抽", reply["text"])
         self.assertEqual(len(reply["images"]), 1)
+        self.assertIn(card.card_id, captured.get("card_images") or {})
+        self.assertTrue(captured["card_images"][card.card_id].startswith(b"\x89PNG"))
         with Image.open(self.root / reply["images"][0][2:]) as sheet:
-            self.assertEqual(sheet.size, (1320, 860))
+            self.assertEqual(sheet.size, (1928, 1324))
             sheet.load()
         player = self.player()
         self.assertEqual((player.total, player.pity, player.charges.bonus, player.charges.total), (10, 10, 2, 2))
@@ -166,7 +179,7 @@ class TestDrawBatch(unittest.TestCase):
         self.assertIn("【五连成功】新增 1 张，剩余 7 抽", reply["text"])
         self.assertEqual(len(reply["images"]), 1)
         with Image.open(self.root / reply["images"][0][2:]) as sheet:
-            self.assertEqual(sheet.size, (1320, 480))
+            self.assertEqual(sheet.size, (1928, 720))
             sheet.load()
         player = self.player()
         self.assertEqual((player.total, player.pity, player.charges.total), (5, 5, 7))
@@ -226,7 +239,7 @@ class TestDrawBatch(unittest.TestCase):
                 self.assertIn(f"剩余 {12 - n} 抽", reply["text"])
                 with Image.open(self.root / reply["images"][0][2:]) as sheet:
                     cols = n if n <= 5 else (n + 1) // 2
-                    self.assertEqual(sheet.size, (30 + 258 * cols, 480 if n <= 5 else 860))
+                    self.assertEqual(sheet.size, (48 + 376 * cols, 720 if n <= 5 else 1324))
                     sheet.load()
                 total += n
                 self.assertEqual(self.player().total, total)

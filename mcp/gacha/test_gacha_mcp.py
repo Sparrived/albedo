@@ -3087,6 +3087,32 @@ aliases:
             self.assertEqual((c3, m3["draws_exchanged"], rem3.astral_shards, rem3.bonus, rem3.total), (1, 1, 0, 1, 1))
             self.assertEqual(svc.store.owned("1057020972", "qq_2388389247", card.card_id).copies, 1)
 
+            # 3) Full-card binder pocket HTML check (uses card_png directly inside translucent sleeve)
+            owned_obj = svc.store.owned("1057020972", "qq_2388389247", card.card_id)
+            fake_png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+            binder_html = renderer_themes.build_collection_html(
+                owner_name="临雀",
+                owned=[owned_obj],
+                pool=[card],
+                persona_name="月白",
+                deck=core,
+                card_thumbs={card.card_id: {"card_png": fake_png}},
+            )
+            self.assertIn("pocket-fullcard", binder_html)
+            self.assertIn('class="fc-img"', binder_html)
+            self.assertNotIn('<div class="fc-status', binder_html)  # copies==1 & not actionable -> unobstructed full card!
+
+            binder_html_up = renderer_themes.build_collection_html(
+                owner_name="临雀",
+                owned=[type(owned_obj)(card=card, copies=2, stars=1, notes=[])],
+                pool=[card],
+                persona_name="月白",
+                deck=core,
+                upgradable_ids={card.card_id},
+                card_thumbs={card.card_id: {"card_png": fake_png}},
+            )
+            self.assertIn("▲ 可升星 · ×2", binder_html_up)
+
 
 if __name__ == "__main__":
     unittest.main()

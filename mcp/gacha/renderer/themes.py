@@ -2324,6 +2324,32 @@ def _binder_mini_card_html(
         sub_line = card.title
 
     t_dict = thumb or {}
+    card_png_b = t_dict.get("card_png")
+    rar_cls = f"rar-{rar.lower()}"
+    st_tier = _star_tier(item.stars)
+
+    if card_png_b:
+        card_uri = _data_uri(card_png_b)
+        if card.card_id in aw_set:
+            fc_badge = '<div class="fc-status fc-aw">✦ 可觉醒</div>'
+        elif card.card_id in up_set:
+            cp_part = f" · ×{item.copies}" if item.copies > 1 else ""
+            fc_badge = f'<div class="fc-status fc-up">▲ 可升星{cp_part}</div>'
+        elif item.copies > 1:
+            fc_badge = f'<div class="fc-status fc-cp">×{item.copies}</div>'
+        else:
+            fc_badge = ""
+        return (
+            f'<div class="pocket pocket-owned pocket-fullcard {rar_cls} star-{st_tier}" style="--m-rar:{rar_a};--m-rar2:{rar_b}">'
+            '  <div class="sleeve-lip"></div>'
+            '  <div class="fc-wrap">'
+            f'    <img class="fc-img" src="{card_uri}" alt="" />'
+            '    <div class="sleeve-sheen fc-sheen"></div>'
+            '  </div>'
+            f'  {fc_badge}'
+            '</div>'
+        )
+
     art_b = t_dict.get("art")
     av_a = t_dict.get("avatar")
     av_b = t_dict.get("avatar_b")
@@ -2358,8 +2384,6 @@ def _binder_mini_card_html(
         init_txt = _esc((_clean(primary_name) or "★")[:2])
         hero_inner = f'<div class="mc-av-stage"><div class="mc-init">{init_txt}</div></div>'
 
-    rar_cls = f"rar-{rar.lower()}"
-    st_tier = _star_tier(item.stars)
     return (
         f'<div class="pocket pocket-owned {rar_cls} star-{st_tier}" style="--m-rar:{rar_a};--m-rar2:{rar_b}">'
         '  <div class="sleeve-lip"></div>'
@@ -2521,11 +2545,11 @@ def build_collection_html(
     {_font_faces_css()}
     * {{ box-sizing: border-box; margin: 0; padding: 0; }}
     html, body {{
-      width: 1280px; background: transparent;
+      width: 1520px; background: transparent;
       font-family: 'GachaWenKai', 'WenQuanYi Zen Hei', 'Noto Color Emoji', sans-serif;
     }}
     #card-root {{
-      width: 1280px; padding: 20px 48px 42px 26px; position: relative;
+      width: 1520px; padding: 20px 48px 42px 24px; position: relative;
       background: transparent;
     }}
     /* Physical Hardcover Leather Binder Shell */
@@ -2636,7 +2660,7 @@ def build_collection_html(
       background: {prof['page_bg']};
       color: {prof['page_fg']};
       display: flex; flex-direction: column;
-      min-height: 676px;
+      min-height: 816px;
     }}
     .book-page::before {{
       content: ""; position: absolute; inset: 0; pointer-events: none;
@@ -2763,16 +2787,16 @@ def build_collection_html(
       font-size: 11px; color: {prof['page_muted']}; white-space: nowrap; margin-left: auto; flex-shrink: 0;
     }}
 
-    /* 3x2 Card Sleeve Pockets Per Page (pixel-identical physical 2:3 mini cards!) */
+    /* 3x2 Card Sleeve Pockets Per Page (pixel-identical physical 2:3 full cards!) */
     .pocket-grid {{
       position: relative; z-index: 2; min-width: 0;
-      display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 13px 12px;
+      display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px 12px;
       flex: 1;
     }}
     .pocket {{
       position: relative; min-width: 0;
-      height: 244px;
-      border-radius: 12px;
+      height: 318px;
+      border-radius: 13px;
       padding: 5px;
       overflow: hidden;
       background: {prof['pocket_bg']};
@@ -2787,6 +2811,48 @@ def build_collection_html(
       border-radius: 999px; pointer-events: none;
     }}
 
+    /* Full physical card face displayed directly inside its translucent collector sleeve */
+    .fc-wrap {{
+      position: relative; width: 100%; height: 100%;
+      border-radius: 9px; overflow: hidden;
+      display: flex; align-items: center; justify-content: center;
+      background: rgba(6, 10, 22, 0.28);
+    }}
+    .fc-img {{
+      width: 100%; height: 100%;
+      object-fit: contain;
+      display: block;
+      border-radius: 8px;
+      filter: drop-shadow(0 3px 8px rgba(0, 0, 0, 0.45));
+    }}
+    .fc-sheen {{
+      opacity: 0.36;
+      background: linear-gradient(128deg, rgba(255,255,255,0.16) 0%, rgba(255,255,255,0.03) 26%, transparent 30%, transparent 88%, rgba(255,255,255,0.08) 100%) !important;
+    }}
+    .fc-status {{
+      position: absolute; bottom: 2px; left: 50%; transform: translateX(-50%);
+      z-index: 6; pointer-events: none;
+      padding: 1px 7px; border-radius: 999px;
+      font-size: 9.5px; font-weight: 900; line-height: 1.25;
+      letter-spacing: 0.35px; white-space: nowrap;
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.70);
+    }}
+    .fc-cp {{
+      background: rgba(10, 15, 30, 0.88);
+      color: #ffe59e;
+      border: 1px solid rgba(244, 200, 104, 0.72);
+    }}
+    .fc-up {{
+      background: linear-gradient(135deg, #ffe79a 0%, #f59e0b 100%);
+      color: #1f1303;
+      border: 1px solid rgba(255, 248, 214, 0.88);
+    }}
+    .fc-aw {{
+      background: linear-gradient(125deg, #ff9cd2 0%, #ffe08a 52%, #9ef0ff 100%);
+      color: #1b0f1c;
+      border: 1px solid rgba(255, 250, 232, 0.92);
+    }}
+
     /* Blank unused binder pocket (keeps book pages balanced when < 12 cards) */
     .pocket-blank {{
       background: {prof['pocket_blank']};
@@ -2798,35 +2864,35 @@ def build_collection_html(
       border: 1px dashed {sleeve_border};
     }}
     .blank-mark {{
-      font-size: 24px; color: {prof['page_muted']}; opacity: 0.25;
+      font-size: 26px; color: {prof['page_muted']}; opacity: 0.25;
     }}
 
     /* Unowned numbered collector slot (recessed debossed card-back well) */
     .locked-well {{
-      width: 100%; height: 100%; border-radius: 8px; padding: 9px 10px;
+      width: 100%; height: 100%; border-radius: 8px; padding: 11px 11px;
       border: 1px dashed {prof['line']};
       background: {'rgba(255,252,245,0.34)' if is_light_page else 'rgba(12,18,34,0.45)'};
       display: flex; flex-direction: column; justify-content: space-between; align-items: center;
     }}
     .lk-top {{
       width: 100%; display: flex; justify-content: space-between; align-items: center;
-      font-size: 11px; font-weight: 800;
+      font-size: 12px; font-weight: 800;
     }}
     .lk-seq {{ color: {prof['page_muted']}; font-family: monospace; }}
     .lk-rar {{
-      font-size: 10px; padding: 1px 6px; border-radius: 999px;
+      font-size: 10.5px; padding: 1.5px 7px; border-radius: 999px;
       color: var(--m-rar); border: 1px solid var(--m-rar); opacity: 0.78;
     }}
     .lk-seal {{
-      width: 68px; height: 92px; border-radius: 10px;
+      width: 90px; height: 126px; border-radius: 11px;
       border: 1.5px dashed {prof['line']};
       display: flex; align-items: center; justify-content: center;
       background: {prof['accent_soft']}; opacity: 0.65;
     }}
-    .lk-emb {{ font-size: 28px; color: {prof['accent']}; opacity: 0.72; }}
+    .lk-emb {{ font-size: 34px; color: {prof['accent']}; opacity: 0.72; }}
     .lk-bot {{ text-align: center; width: 100%; }}
-    .lk-lbl {{ font-size: 12px; font-weight: 800; color: {prof['page_muted']}; letter-spacing: 1px; }}
-    .lk-hint {{ font-size: 10.5px; color: {prof['accent']}; margin-top: 2px; opacity: 0.85; }}
+    .lk-lbl {{ font-size: 13px; font-weight: 800; color: {prof['page_muted']}; letter-spacing: 1px; }}
+    .lk-hint {{ font-size: 11px; color: {prof['accent']}; margin-top: 2px; opacity: 0.85; }}
 
     /* Owned Miniature Physical Card inside Glossy Sleeve */
     .mini-card {{
@@ -2888,7 +2954,7 @@ def build_collection_html(
       text-shadow: 0 0 8px rgba(255, 212, 112, 0.85), 0 0 12px rgba(132, 232, 255, 0.55);
     }}
     .mc-hero {{
-      position: relative; width: 100%; height: 152px; flex-shrink: 0; overflow: hidden;
+      position: relative; width: 100%; height: 212px; flex-shrink: 0; overflow: hidden;
       background: linear-gradient(155deg, rgba(16,24,48,0.92), rgba(28,40,74,0.85));
     }}
     .mc-art {{

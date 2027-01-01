@@ -502,6 +502,53 @@ class GachaService:
         except Exception:
             return raw_bytes
 
+    @staticmethod
+    def _make_fullcard_thumb(raw_bytes: bytes, *, max_height: int = 660) -> bytes:
+        """Trim outer transparent margin and downscale a full card PNG for crisp binder pockets."""
+        try:
+            from io import BytesIO
+            from PIL import Image, features
+
+            with Image.open(BytesIO(raw_bytes)) as src:
+                im = src.convert("RGBA")
+                # Trim Playwright 14px outer canvas margin (keep ~2px halo so 2★/3★ rim stays intact)
+                if im.getpixel((0, 0))[3] < 24 and im.getpixel((im.width - 1, im.height - 1))[3] < 24:
+                    pad_x = max(0, int(round(im.width * 11 / 540)))
+                    pad_y = max(0, int(round(im.height * 11 / 810)))
+                    if im.width > pad_x * 2 + 10 and im.height > pad_y * 2 + 10:
+                        im = im.crop((pad_x, pad_y, im.width - pad_x, im.height - pad_y))
+                if im.height > max_height:
+                    nw = max(1, int(round(im.width * (max_height / im.height))))
+                    im = im.resize((nw, max_height), Image.Resampling.LANCZOS)
+                out = BytesIO()
+                if features.check("webp"):
+                    im.save(out, format="WEBP", quality=92, method=4)
+                else:
+                    im.save(out, format="PNG", compress_level=4)
+                return out.getvalue()
+        except Exception:
+            return raw_bytes
+
+    @staticmethod
+    def _binder_tab_label(deck: Deck) -> str:
+        tab_short = {"core": "常驻", "bots": "BOT", "liaozhai": "志异", "s0": "S0"}
+        slug = (deck.slug or "").lower()
+        if slug in tab_short:
+            return tab_short[slug]
+        nm = (deck.name or "").strip()
+        yr_m = re.match(r"^\d{4}\s*(.+)$", nm)
+        if yr_m and yr_m.group(1).strip():
+            return yr_m.group(1).strip()[:2]
+        return nm[:4] if re.match(r"^\d{4}\b", nm) else nm[:3]
+
+    def _deck_render_context(self, group_id: str) -> tuple[dict[str, Deck], dict[str, int]]:
+        decks_by_id = {d.deck_id: d for d in self.store.decks(group_id, include_warming=True)}
+        deck_totals: dict[str, int] = {}
+        for c in self.store.cards(group_id):
+            if c.deck_id and c.kind not in {KIND_AWAKENED, KIND_PERSONAL_SP} and not c.dormant:
+                deck_totals[c.deck_id] = deck_totals.get(c.deck_id, 0) + 1
+        return decks_by_id, deck_totals
+
     def _save_render(self, png_bytes: bytes, prefix: str = "card") -> str:
         out_dir = self.home_dir / "gacha_renders"
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -514,22 +561,29 @@ class GachaService:
                 old.unlink()
         return f"~/gacha_renders/{fname}"
 
-    async def _render_card_to_home(
+    async def _render_card_png(
         self,
         card: Card,
         owned: Owned | None = None,
         *,
         fans_line: str = "",
-        prefix: str = "card",
-    ) -> str:
-        deck = self.store.deck(card.group_id, card.deck_id) if card.deck_id else None
+        decks_by_id: dict[str, Deck] | None = None,
+        deck_totals: dict[str, int] | None = None,
+    ) -> bytes:
+        if decks_by_id is not None:
+            deck = decks_by_id.get(card.deck_id) if card.deck_id else None
+        else:
+            deck = self.store.deck(card.group_id, card.deck_id) if card.deck_id else None
         deck_total = 0
         if deck is not None:
-            deck_total = sum(
-                1
-                for c in self.store.cards(card.group_id, deck_id=deck.deck_id)
-                if c.kind not in {KIND_AWAKENED, KIND_PERSONAL_SP} and not c.dormant
-            )
+            if deck_totals is not None:
+                deck_total = deck_totals.get(deck.deck_id, 0)
+            else:
+                deck_total = sum(
+                    1
+                    for c in self.store.cards(card.group_id, deck_id=deck.deck_id)
+                    if c.kind not in {KIND_AWAKENED, KIND_PERSONAL_SP} and not c.dormant
+                )
         art = self._resolve_art_bytes(card)
         # Portraits are strictly AI-art references (resolve_card_art_refs), NEVER pasted raw onto card faces.
         portrait = None
@@ -537,11 +591,13 @@ class GachaService:
         avatar_b = None
         if art is None:
             if card.effective_type == KIND_DUO and len(card.related_ids) >= 2:
-                avatar = await self._fetch_avatar_by_uid(card.related_ids[0])
-                avatar_b = await self._fetch_avatar_by_uid(card.related_ids[1])
+                avatar, avatar_b = await asyncio.gather(
+                    self._fetch_avatar_by_uid(card.related_ids[0]),
+                    self._fetch_avatar_by_uid(card.related_ids[1]),
+                )
             else:
                 avatar = await self._fetch_avatar(card)
-        png = await render_card_v2(
+        return await render_card_v2(
             card,
             deck=deck,
             deck_total=deck_total,
@@ -555,6 +611,16 @@ class GachaService:
             fans=fans_line,
             cache_dir=self.data_dir / "render_cache",
         )
+
+    async def _render_card_to_home(
+        self,
+        card: Card,
+        owned: Owned | None = None,
+        *,
+        fans_line: str = "",
+        prefix: str = "card",
+    ) -> str:
+        png = await self._render_card_png(card, owned, fans_line=fans_line)
         return self._save_render(png, prefix=prefix)
 
     def _forget_art_files(self, cards: list[Card]) -> None:
@@ -1836,6 +1902,22 @@ class GachaService:
         if facts:
             lines.append("里程碑喜报：" + "；".join(facts))
         try:
+            unique_cards: list[Card] = []
+            seen_ids: set[str] = set()
+            for card, _ in rows:
+                if card.card_id not in seen_ids:
+                    seen_ids.add(card.card_id)
+                    unique_cards.append(card)
+            decks_by_id, deck_totals = self._deck_render_context(group_id)
+            owned_by_id = {c.card_id: self.store.owned(group_id, owner_id, c.card_id) for c in unique_cards}
+            card_images: dict[str, bytes] = {}
+            for card in unique_cards:
+                card_images[card.card_id] = await self._render_card_png(
+                    card,
+                    owned_by_id.get(card.card_id),
+                    decks_by_id=decks_by_id,
+                    deck_totals=deck_totals,
+                )
             png = await asyncio.to_thread(
                 render_draw_batch,
                 rows,
@@ -1844,6 +1926,7 @@ class GachaService:
                 shards_gained=shards_gained,
                 draws_exchanged=draws_exchanged,
                 shards_now=shards_now,
+                card_images=card_images,
             )
             lines.append("图片路径：" + self._save_render(png, prefix=f"draw{count}"))
         except Exception:
@@ -2227,38 +2310,29 @@ class GachaService:
         else:
             footer_hint = "发 /卡 <编号> 看实体卡面 · /图鉴 缺 看空槽 · /图鉴 可升星 看可养成"
 
-        # Prepare lightweight thumbnails for owned cards on this spread (art -> avatar medallion)
+        # Render full physical card faces for owned cards on this spread (cached in render_cache)
+        decks_by_id, deck_totals = self._deck_render_context(group_id)
         card_thumbs: dict[str, dict[str, bytes]] = {}
         for card in page_pool:
-            if card.card_id not in have_all:
+            owned_item = have_all.get(card.card_id)
+            if owned_item is None:
                 continue
-            t_entry: dict[str, bytes] = {}
-            art_b = self._resolve_art_bytes(card)
-            if art_b:
-                t_entry["art"] = self._make_thumb_jpeg(art_b, max_side=320)
-            else:
-                if card.effective_type == KIND_DUO and len(card.related_ids) >= 2:
-                    av_a = await self._fetch_avatar_by_uid(card.related_ids[0])
-                    av_b = await self._fetch_avatar_by_uid(card.related_ids[1])
-                    if av_a:
-                        t_entry["avatar"] = self._make_thumb_jpeg(av_a, max_side=160)
-                    if av_b:
-                        t_entry["avatar_b"] = self._make_thumb_jpeg(av_b, max_side=160)
-                else:
-                    av = await self._fetch_avatar(card)
-                    if av:
-                        t_entry["avatar"] = self._make_thumb_jpeg(av, max_side=180)
-            if t_entry:
-                card_thumbs[card.card_id] = t_entry
+            full_png = await self._render_card_png(
+                card,
+                owned_item,
+                decks_by_id=decks_by_id,
+                deck_totals=deck_totals,
+            )
+            card_thumbs[card.card_id] = {
+                "card_png": self._make_fullcard_thumb(full_png, max_height=660),
+            }
 
         # Build right-edge die-cut index tabs from group's decks
         group_decks = self.store.decks(group_id, include_warming=False)
-        tab_short = {"core": "常驻", "bots": "BOT", "liaozhai": "志异", "s0": "S0"}
         cur_deck_id = target_deck.deck_id if (target_deck and not person_query) else ""
         binder_tabs: list[tuple[str, bool]] = []
         for d_item in group_decks:
-            lbl = tab_short.get((d_item.slug or "").lower(), d_item.name[:3])
-            binder_tabs.append((lbl, d_item.deck_id == cur_deck_id))
+            binder_tabs.append((self._binder_tab_label(d_item), d_item.deck_id == cur_deck_id))
         if len(binder_tabs) > 5:
             # Always keep the active deck tab visible
             act_tabs = [t for t in binder_tabs if t[1]]

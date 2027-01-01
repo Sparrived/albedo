@@ -178,9 +178,19 @@ async def render_collection_v2(
         binder_tabs=binder_tabs,
     )
     have_sig = [
-        (it.card.card_id, it.copies, it.stars, it.card.art)
+        (it.card.card_id, it.copies, it.stars, len(it.notes or ()), it.card.art)
         for it in owned
         if any(c.card_id == it.card.card_id for c in pool)
+    ]
+    thumbs_sig = [
+        (
+            k,
+            sorted(
+                (tk, hashlib.sha1(tb).hexdigest()[:8] if isinstance(tb, (bytes, bytearray)) else "")
+                for tk, tb in v.items()
+            ),
+        )
+        for k, v in sorted((card_thumbs or {}).items())
     ]
     col_hash = hashlib.sha1(
         json.dumps(
@@ -196,7 +206,7 @@ async def render_collection_v2(
                 "sub": subtitle_override,
                 "pool": [c.card_id for c in pool],
                 "have": have_sig,
-                "thumbs": sorted((k, sorted(v.keys())) for k, v in (card_thumbs or {}).items()),
+                "thumbs": thumbs_sig,
                 "up": sorted(upgradable_ids or ()),
                 "aw": sorted(awakenable_ids or ()),
                 "tabs": binder_tabs or [],
@@ -207,12 +217,12 @@ async def render_collection_v2(
     ).hexdigest()[:14]
     png = await get_renderer().render_html(
         html_doc,
-        width=1280,
-        min_height=740,
+        width=1520,
+        min_height=880,
         scale=2,
         omit_background=True,
         cache_dir=cache_dir,
-        cache_tag=f"col_binder_v4:{col_hash}",
+        cache_tag=f"col_binder_v5:{col_hash}",
     )
     if png:
         return png

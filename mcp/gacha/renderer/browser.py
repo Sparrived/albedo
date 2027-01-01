@@ -18,7 +18,7 @@ from typing import Any
 log = logging.getLogger("gacha-renderer.browser")
 
 IDLE_CLOSE_SECONDS = max(60, int(os.environ.get("GACHA_RENDERER_IDLE_SECONDS", "600")))
-MAX_CACHE_FILES = 240
+MAX_CACHE_FILES = 800
 _VIRTUAL_ORIGIN = "http://gacha.local"
 _SHELL_URL = f"{_VIRTUAL_ORIGIN}/shell"
 _RENDER_URL = f"{_VIRTUAL_ORIGIN}/render"
