@@ -122,7 +122,7 @@ class TestDrawBatch(unittest.TestCase):
         high = self.card("SSR", 1)
         with self.db._connect() as conn:
             conn.execute("UPDATE players SET pity = ?", (server.PITY_AT - 1,))
-        rows, remaining, _ = self.svc._settle_batch(self.group, self.owner, "玩家", self.now, 10)
+        rows, remaining, _, _ = self.svc._settle_batch(self.group, self.owner, "玩家", self.now, 10)
         self.assertEqual(rows[0][0].card_id, high.card_id)
         self.assertEqual([n for _, n in rows], [1, *range(1, 10)])
         self.assertEqual((self.player().pity, remaining), (9, 2))
@@ -131,7 +131,7 @@ class TestDrawBatch(unittest.TestCase):
         deck = self.db.create_deck(group_id=self.group, slug="sp", name="限定", now=self.now.isoformat(),
                                    caps={"personal_sp": True, "personal_sp_dup_rate": 1})
         self.card(deck=deck)
-        rows, _, _ = self.svc._settle_batch(self.group, self.owner, "玩家", self.now, 10)
+        rows, _, _, _ = self.svc._settle_batch(self.group, self.owner, "玩家", self.now, 10)
         self.assertEqual([n for card, n in rows if card.kind == server.KIND_PERSONAL_SP], [1, 2, 3])
 
     def test_image_failure_returns_snapshots(self):
@@ -348,3 +348,37 @@ class TestDrawBatch(unittest.TestCase):
         prep.assert_awaited_once()
         self.assertEqual(render.await_args.args[0].rarity, "SSR")
         self.assertEqual((self.player().pity, self.player().charges.total), (0, 9))
+
+    def test_max_star_duplicates_convert_to_astral_shards_and_auto_exchange_in_batch(self):
+        card = self.card()
+        # Give player 3★ maxed card with 1 copy
+        self.db.grant(group_id=self.group, owner_id=self.owner, card_id=card.card_id, now=self.now.isoformat())
+        self.db.grant(group_id=self.group, owner_id=self.owner, card_id=card.card_id, now=self.now.isoformat())
+        self.db.grant(group_id=self.group, owner_id=self.owner, card_id=card.card_id, now=self.now.isoformat())
+        self.assertEqual(self.db.star_up(group_id=self.group, owner_id=self.owner, card_id=card.card_id, note="2星"), 2)
+        self.assertEqual(self.db.star_up(group_id=self.group, owner_id=self.owner, card_id=card.card_id, note="3星"), 3)
+        self.assertEqual(self.db.owned(self.group, self.owner, card.card_id).copies, 1)
+
+        # Single draw hitting maxed 3★ card converts directly into shard 1/3 without increasing copies
+        with patch.object(self.svc, "_render_card_to_home", return_value="./single.png"):
+            r1 = self.command("/抽卡")
+        self.assertIn("星象碎片 +1", r1["text"])
+        self.assertIn("1/3", r1["text"])
+        self.assertEqual(self.db.owned(self.group, self.owner, card.card_id).copies, 1)
+        self.assertEqual(self.player().charges.astral_shards, 1)
+        self.assertEqual(self.player().charges.total, 11)
+
+        # 5-pull batch hitting the same 3★ card 5 times:
+        # 1 existing + 5 gained = 6 shards -> auto-exchanges +2 independent bonus draws, 0/3 shards left!
+        # Remaining draws: 11 - 5 + 2 = 8!
+        r5 = self.run_slash(5)
+        self.assertIn("新增 0 张，剩余 8 抽", r5["text"])
+        self.assertIn("星象碎片 +5", r5["text"])
+        self.assertIn("已自动兑 +2 抽", r5["text"])
+        self.assertEqual(self.db.owned(self.group, self.owner, card.card_id).copies, 1)
+        p = self.player()
+        self.assertEqual(p.charges.astral_shards, 0)
+        self.assertEqual(p.charges.total, 8)
+        self.assertEqual(len(r5["images"]), 1)
+        with Image.open(self.root / r5["images"][0][2:]) as sheet:
+            sheet.load()

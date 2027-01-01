@@ -3003,6 +3003,90 @@ aliases:
             self.assertEqual(rem3.bonus, 3)
             self.assertEqual(rem3.total, 5)
 
+    def test_v2_star_2_and_3_card_fx_and_max_star_astral_shard_exchange(self) -> None:
+        from .renderer import themes as renderer_themes
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state_db = root / "state.db"
+            _seed_state_db(state_db, "1057020972")
+            now = datetime(2027, 1, 1, 8, 0, tzinfo=timezone.utc)
+            now_iso = now.isoformat()
+            svc = server.GachaService(
+                data_dir=root / "gacha",
+                home_dir=root / "home",
+                state_db=state_db,
+                rng=random.Random(99),
+            )
+            core = svc.store.ensure_core_deck("1057020972", now=now_iso)
+            card = svc.store.add_card(
+                group_id="1057020972",
+                subject_id="qq_2388389247",
+                subject_name="临雀",
+                subject_uid="2388389247",
+                rarity="R",
+                title="星轨守护者",
+                skill_name="星辉护盾",
+                skill_text="星级越高卡面特效越耀眼。",
+                note="加油喵！",
+                stats={},
+                now=now_iso,
+                deck_id=core.deck_id,
+                deck_seq=1,
+            )
+
+            # 1) HTML craft verification across 1★, 2★, 3★
+            h1 = renderer_themes.build_card_html(card, deck=core, deck_total=1, stars=1)
+            h2 = renderer_themes.build_card_html(card, deck=core, deck_total=1, stars=2)
+            h3 = renderer_themes.build_card_html(card, deck=core, deck_total=1, stars=3)
+            self.assertIn("card-slab rarity-R star-1", h1)
+            self.assertNotIn('<div class="star-fx star-fx-2"', h1)
+            self.assertNotIn('<div class="star-fx star-fx-3"', h1)
+            self.assertIn("card-slab rarity-R star-2", h2)
+            self.assertIn('<div class="star-fx star-fx-2"', h2)
+            self.assertIn('class="stars stars-2"', h2)
+            self.assertIn("card-slab rarity-R star-3", h3)
+            self.assertIn('<div class="star-fx star-fx-3"', h3)
+            self.assertIn('class="stars stars-3"', h3)
+            self.assertIn("MAX", h3)
+
+            # 2) Single-draw 3★ duplicate conversion: 1/3 -> 2/3 -> 3/3 auto-exchange +1 draw -> 0/3
+            svc.store.save_player_charges(
+                "1057020972",
+                "qq_2388389247",
+                charges.ChargeState(regen=3, daily_chat=0, bot_interact=0, bonus=0, initialized=True),
+                name="临雀",
+            )
+            for _ in range(3):
+                svc.store.grant(group_id="1057020972", owner_id="qq_2388389247", card_id=card.card_id, now=now_iso)
+            self.assertEqual(svc.store.star_up(group_id="1057020972", owner_id="qq_2388389247", card_id=card.card_id, note="2星"), 2)
+            self.assertEqual(svc.store.star_up(group_id="1057020972", owner_id="qq_2388389247", card_id=card.card_id, note="3星"), 3)
+            self.assertEqual(svc.store.owned("1057020972", "qq_2388389247", card.card_id).copies, 1)
+
+            # Draw #1 -> 1/3 shard, 2 draws left
+            m1: dict[str, Any] = {}
+            c1, _, rem1 = svc.store.record_draw(
+                group_id="1057020972", owner_id="qq_2388389247", card=card, pity_after=1, now=now_iso, out_meta=m1,
+            )
+            self.assertTrue(m1["shard_converted"])
+            self.assertEqual((c1, m1["draws_exchanged"], rem1.astral_shards, rem1.total), (1, 0, 1, 2))
+            self.assertIn("星象碎片 1/3", charges.format_charges_compact(rem1, now=now))
+
+            # Draw #2 -> 2/3 shards, 1 draw left
+            m2: dict[str, Any] = {}
+            _, _, rem2 = svc.store.record_draw(
+                group_id="1057020972", owner_id="qq_2388389247", card=card, pity_after=2, now=now_iso, out_meta=m2,
+            )
+            self.assertEqual((m2["draws_exchanged"], rem2.astral_shards, rem2.total), (0, 2, 1))
+
+            # Draw #3 -> 3/3 shards -> auto-exchanges +1 independent bonus draw! (1 - 1 + 1 = 1 draw left, 0/3 shards)
+            m3: dict[str, Any] = {}
+            c3, _, rem3 = svc.store.record_draw(
+                group_id="1057020972", owner_id="qq_2388389247", card=card, pity_after=3, now=now_iso, out_meta=m3,
+            )
+            self.assertEqual((c3, m3["draws_exchanged"], rem3.astral_shards, rem3.bonus, rem3.total), (1, 1, 0, 1, 1))
+            self.assertEqual(svc.store.owned("1057020972", "qq_2388389247", card.card_id).copies, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

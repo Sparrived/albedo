@@ -57,6 +57,7 @@ from .charges import (
     DAILY_CHAT_MAX,
     REGEN_INTERVAL,
     REGEN_MAX,
+    SHARDS_PER_DRAW,
     ChargeState,
     compute_activity_since,
     format_charges_compact,
@@ -1669,7 +1670,7 @@ class GachaService:
             ("互动与养成", [
                 ("/送卡 <人> <编号>", "把一张非觉醒卡送给群友"),
                 ("/交换 <人> <我的> <他的>", "发起换卡（10 分钟内 /同意交换 或 /拒绝交换）"),
-                ("/升星 <编号>", "消耗重复卡升星（最高 3 星）解锁专属悄悄话"),
+                ("/升星 <编号>", f"消耗重复卡升星解锁2★/3★卡面特效与悄悄话；满3★再抽自动转星象碎片({SHARDS_PER_DRAW}碎片=1抽)"),
                 ("/觉醒 <编号>", "满星卡觉醒成专属 SSR 插画超级卡"),
             ]),
             ("我的卡与隐私", [
@@ -1742,10 +1743,12 @@ class GachaService:
 
     def _settle_batch(
         self, group_id: str, owner_id: str, speaker: str, now: datetime, count: int,
-    ) -> tuple[list[tuple[Card, int]], int, list[str]]:
+    ) -> tuple[list[tuple[Card, int]], int, list[str], dict[str, int]]:
         label = BATCH_NAMES[count]
         rows: list[tuple[Card, int]] = []
         facts: list[str] = []
+        shards_gained = 0
+        draws_exchanged = 0
         with self.store.draw_transaction(group_id, owner_id):
             charges = self._sync_player_charges(group_id, owner_id, now=now, name=speaker)
             if charges.total < count:
@@ -1774,43 +1777,79 @@ class GachaService:
                         pick = draw(pool, self.rng, pity=pity, lucky=False)
                     if pick is None:
                         raise DrawUnavailable(f"当前卡池无法完成{label}。")
+                    draw_meta: dict[str, Any] = {}
                     try:
                         copies, _, charges = self.store.record_draw(
                             group_id=group_id, owner_id=owner_id, card=pick.card,
                             pity_after=pick.pity_after, now=now.isoformat(), name=speaker,
+                            out_meta=draw_meta,
                         )
                     except SoldOut:
                         continue
                     pity = pick.pity_after
-                    rows.append((pick.card, copies))
-                    facts.extend(self._fan_news(group_id, pick.card, owner_id, speaker).facts)
+                    if draw_meta.get("shard_converted"):
+                        shards_gained += int(draw_meta.get("shards_gained") or 1)
+                        draws_exchanged += int(draw_meta.get("draws_exchanged") or 0)
+                        rows.append((pick.card, 0))
+                    else:
+                        rows.append((pick.card, copies))
+                        facts.extend(self._fan_news(group_id, pick.card, owner_id, speaker).facts)
                     break
                 else:
                     raise DrawUnavailable("限量卡库存发生变化，请重试。")
-        return rows, charges.total, facts
+        shard_summary = {
+            "shards_gained": shards_gained,
+            "draws_exchanged": draws_exchanged,
+            "shards_now": charges.astral_shards,
+        }
+        return rows, charges.total, facts, shard_summary
 
     async def _act_draw_batch(
         self, group_id: str, owner_id: str, speaker: str, count: int,
     ) -> dict[str, Any]:
         label = BATCH_NAMES[count]
         try:
-            rows, remaining, facts = self._settle_batch(group_id, owner_id, speaker, _now(), count)
+            rows, remaining, facts, shard_summary = self._settle_batch(group_id, owner_id, speaker, _now(), count)
         except DrawUnavailable as exc:
             return _ok(f"{exc}未扣次数。")
         except NoCharges:
             return _ok(f"次数不足，{label}已取消，未扣次数。")
 
+        shards_gained = shard_summary["shards_gained"]
+        draws_exchanged = shard_summary["draws_exchanged"]
+        shards_now = shard_summary["shards_now"]
+        shard_suffix = ""
+        if shards_gained > 0:
+            if draws_exchanged > 0:
+                shard_suffix = (
+                    f" · 满星转化星象碎片 +{shards_gained}"
+                    f"（已自动兑 +{draws_exchanged} 抽，当前碎片 {shards_now}/{SHARDS_PER_DRAW}）"
+                )
+            else:
+                shard_suffix = (
+                    f" · 满星转化星象碎片 +{shards_gained}"
+                    f"（当前碎片 {shards_now}/{SHARDS_PER_DRAW}，满 {SHARDS_PER_DRAW} 兑 1 抽）"
+                )
+
         # Deliver only committed results. A broken image must not invite a second spend.
-        lines = [f"【{label}成功】新增 {sum(n == 1 for _, n in rows)} 张，剩余 {remaining} 抽"]
+        lines = [f"【{label}成功】新增 {sum(n == 1 for _, n in rows)} 张，剩余 {remaining} 抽{shard_suffix}"]
         if facts:
             lines.append("里程碑喜报：" + "；".join(facts))
         try:
-            png = await asyncio.to_thread(render_draw_batch, rows, remaining, self._resolve_art_bytes)
+            png = await asyncio.to_thread(
+                render_draw_batch,
+                rows,
+                remaining,
+                self._resolve_art_bytes,
+                shards_gained=shards_gained,
+                draws_exchanged=draws_exchanged,
+                shards_now=shards_now,
+            )
             lines.append("图片路径：" + self._save_render(png, prefix=f"draw{count}"))
         except Exception:
             log.exception("%s image failed after settlement", label)
             for card, copies in rows:
-                badge = "NEW" if copies == 1 else f"持有 {copies} 张"
+                badge = "星象碎片 +1" if copies == 0 else ("NEW" if copies == 1 else f"持有 {copies} 张")
                 lines.append(f"{card.label} {card.rarity} {card.name} · {badge}")
         return _ok("\n".join(lines))
 
@@ -1922,9 +1961,11 @@ class GachaService:
                         result = draw(pool, self.rng, pity=pity, lucky=False)
                     if result is None:
                         return _ok("当前卡池里还没有可抽的卡（群里大家多聊几句，后台很快就会铸出来啦）。")
+                    draw_meta: dict[str, Any] = {}
                     copies, _, rem_charges = self.store.record_draw(
                         group_id=group_id, owner_id=owner_id, card=result.card,
                         pity_after=result.pity_after, now=now.isoformat(), name=speaker,
+                        out_meta=draw_meta,
                     )
                     drawn_deck = result.deck or (self.store.deck(group_id, result.card.deck_id) if active else None)
                     owned = self.store.owned(group_id, owner_id, result.card.card_id)
@@ -1942,11 +1983,24 @@ class GachaService:
 
         card = result.card
         rel = await self._render_card_to_home(card, owned, prefix="draw")
-        news = self._fan_news(group_id, card, owner_id, speaker)
+        news = FanNews() if draw_meta.get("shard_converted") else self._fan_news(group_id, card, owner_id, speaker)
 
         stars = owned.stars if owned else 1
         is_self = card.kind != KIND_MOMENT and card.subject_id == owner_id
-        if card.kind == KIND_PERSONAL_SP:
+        if draw_meta.get("shard_converted"):
+            exchanged = int(draw_meta.get("draws_exchanged") or 0)
+            shards_now = int(draw_meta.get("astral_shards") or 0)
+            if exchanged > 0:
+                status = (
+                    f"满星转化！该卡已满 {MAX_STARS}★，直接转化为【星象碎片 +1】"
+                    f"→ 集满 {SHARDS_PER_DRAW} 枚自动兑换【+{exchanged} 次抽卡机会】（当前碎片 {shards_now}/{SHARDS_PER_DRAW}）！"
+                )
+            else:
+                status = (
+                    f"满星转化！该卡已满 {MAX_STARS}★，直接转化为【星象碎片 +1】"
+                    f"（当前 {shards_now}/{SHARDS_PER_DRAW}，集满 {SHARDS_PER_DRAW} 枚自动兑 1 抽）"
+                )
+        elif card.kind == KIND_PERSONAL_SP:
             if copies > 1:
                 if stars >= MAX_STARS or (card.rarity or "").upper() == SSP:
                     status = f"元旦专属【SSP】已满星典藏（当前持有 {copies} 张）"
@@ -1973,10 +2027,20 @@ class GachaService:
             status = "抽到了自己！" if is_self else "全新解锁入图鉴！"
         rem_delta = rem_charges.next_regen_delta(now)
         if rem_charges.total > 0:
-            bonus_note = f"（含活动赠抽 {rem_charges.bonus}）" if rem_charges.bonus > 0 else ""
-            rem_line = f"剩余次数：剩 {rem_charges.total} 抽{bonus_note}"
+            extra_notes: list[str] = []
+            if rem_charges.bonus > 0:
+                extra_notes.append(f"含赠抽 {rem_charges.bonus}")
+            if rem_charges.astral_shards > 0:
+                extra_notes.append(f"星象碎片 {rem_charges.astral_shards}/{SHARDS_PER_DRAW}")
+            extra_suffix = f"（{' · '.join(extra_notes)}）" if extra_notes else ""
+            rem_line = f"剩余次数：剩 {rem_charges.total} 抽{extra_suffix}"
         else:
-            rem_line = f"剩余次数：剩 0 抽（{format_duration_cn(rem_delta)}后+1）"
+            shard_suffix = (
+                f" · 星象碎片 {rem_charges.astral_shards}/{SHARDS_PER_DRAW}"
+                if rem_charges.astral_shards > 0
+                else ""
+            )
+            rem_line = f"剩余次数：剩 0 抽（{format_duration_cn(rem_delta)}后+1{shard_suffix}）"
         lines = [
             f"【抽卡成功】抽卡人：{speaker}" + (f" | 来自卡组：《{drawn_deck.name}》" if drawn_deck else ""),
             f"结果：{status}{unified_hint}",
@@ -3738,7 +3802,9 @@ def _format_slash_reply(raw_text: str) -> dict[str, Any]:
         elif action_kind == "draw":
             head_bits: list[str] = []
             if draw_status:
-                if draw_status.startswith("全新"):
+                if draw_status.startswith("满星转化"):
+                    head_bits.append("💠 " + draw_status.rstrip("！!"))
+                elif draw_status.startswith("全新"):
                     head_bits.append("✨ " + draw_status.rstrip("！!"))
                 elif draw_status.startswith("抽到了自己"):
                     head_bits.append("🪞 " + draw_status.rstrip("！!"))

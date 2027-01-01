@@ -38,7 +38,14 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from .charges import REGEN_MAX, ChargeState, parse_utc, settle_charges, spend_one_charge
+from .charges import (
+    REGEN_MAX,
+    ChargeState,
+    add_astral_shards,
+    parse_utc,
+    settle_charges,
+    spend_one_charge,
+)
 
 KIND_MEMBER = "member"
 KIND_MOOD = "mood"
@@ -243,6 +250,7 @@ _ADDED_COLUMNS = {
         "last_interact_day": "TEXT NOT NULL DEFAULT ''",
         "bonus_charges": "INTEGER NOT NULL DEFAULT 0",
         "claimed_bonus_grants": "TEXT NOT NULL DEFAULT '[]'",
+        "astral_shards": "INTEGER NOT NULL DEFAULT 0",
     },
     "group_settings": {
         "default_deck": "TEXT NOT NULL DEFAULT ''",
@@ -360,6 +368,7 @@ _PG_SCHEMA_STATEMENTS: tuple[str, ...] = (
         last_interact_day    TEXT NOT NULL DEFAULT '',
         bonus_charges        INTEGER NOT NULL DEFAULT 0,
         claimed_bonus_grants JSONB NOT NULL DEFAULT '[]'::jsonb,
+        astral_shards        INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (group_id, owner_id)
     )""",
     """CREATE TABLE IF NOT EXISTS group_settings (
@@ -464,6 +473,7 @@ _PG_ADDED_COLUMNS: dict[str, dict[str, str]] = {
         "last_interact_day": "TEXT NOT NULL DEFAULT ''",
         "bonus_charges": "INTEGER NOT NULL DEFAULT 0",
         "claimed_bonus_grants": "JSONB NOT NULL DEFAULT '[]'::jsonb",
+        "astral_shards": "INTEGER NOT NULL DEFAULT 0",
     },
     "group_settings": {
         "default_deck": "TEXT NOT NULL DEFAULT ''",
@@ -2527,10 +2537,20 @@ class GachaStore:
             return ChargeState(initialized=False)
         keys = set(row.keys())
         bonus = max(0, int(row["bonus_charges"])) if "bonus_charges" in keys and row["bonus_charges"] is not None else 0
+        astral_shards = (
+            max(0, int(row["astral_shards"]))
+            if "astral_shards" in keys and row["astral_shards"] is not None
+            else 0
+        )
         claimed = tuple(_json_list(row["claimed_bonus_grants"])) if "claimed_bonus_grants" in keys else ()
         init_flag = bool(int(row["charges_init"])) if "charges_init" in keys else False
         if not init_flag:
-            return ChargeState(bonus=bonus, claimed_bonus_ids=claimed, initialized=False)
+            return ChargeState(
+                bonus=bonus,
+                claimed_bonus_ids=claimed,
+                astral_shards=astral_shards,
+                initialized=False,
+            )
         return ChargeState(
             regen=int(row["regen_charges"]) if "regen_charges" in keys else REGEN_MAX,
             regen_anchor_at=str(row["regen_anchor_at"] or "") if "regen_anchor_at" in keys else "",
@@ -2540,6 +2560,7 @@ class GachaStore:
             last_interact_day=str(row["last_interact_day"] or "") if "last_interact_day" in keys else "",
             bonus=bonus,
             claimed_bonus_ids=claimed,
+            astral_shards=astral_shards,
             initialized=True,
         )
 
@@ -2568,7 +2589,7 @@ class GachaStore:
         *,
         name: str = "",
     ) -> None:
-        """Persist settled charges (including independent bonus bucket) for a player."""
+        """Persist settled charges (including independent bonus bucket & astral shards) for a player."""
         claimed_json = _json_dumps(list(charges.claimed_bonus_ids))
         with self._connect() as conn:
             conn.execute(
@@ -2577,8 +2598,8 @@ class GachaStore:
                     charges_init, regen_charges, regen_anchor_at,
                     daily_chat_charges, last_chat_day,
                     bot_interact_charges, last_interact_day,
-                    bonus_charges, claimed_bonus_grants
-                ) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)
+                    bonus_charges, claimed_bonus_grants, astral_shards
+                ) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (group_id, owner_id) DO UPDATE SET
                     name = CASE WHEN excluded.name != '' THEN excluded.name ELSE players.name END,
                     charges_init = 1,
@@ -2589,7 +2610,8 @@ class GachaStore:
                     bot_interact_charges = excluded.bot_interact_charges,
                     last_interact_day = excluded.last_interact_day,
                     bonus_charges = excluded.bonus_charges,
-                    claimed_bonus_grants = excluded.claimed_bonus_grants""",
+                    claimed_bonus_grants = excluded.claimed_bonus_grants,
+                    astral_shards = excluded.astral_shards""",
                 (
                     group_id,
                     owner_id,
@@ -2602,6 +2624,7 @@ class GachaStore:
                     charges.last_interact_day,
                     max(0, int(charges.bonus)),
                     claimed_json,
+                    max(0, int(charges.astral_shards)),
                 ),
             )
 
@@ -2644,10 +2667,15 @@ class GachaStore:
         pity_after: int,
         now: str,
         name: str = "",
+        out_meta: dict[str, Any] | None = None,
     ) -> tuple[int, str, ChargeState]:
         """Atomically deduct 1 draw charge (regen -> daily_chat -> bot_interact -> bonus), claim supply, and grant card.
 
-        Returns `(copies, spent_bucket, remaining_charges)`.
+        If the player already owns this card at max stars (`stars >= MAX_STARS`), the duplicate is NOT
+        added to `owned.copies` (and does not consume limited supply); instead it converts directly into
+        +1 Astral Shard (星象碎片), and every 3 shards automatically exchange into +1 independent bonus draw.
+
+        Returns `(copies, spent_bucket, remaining_charges)` and optionally populates `out_meta`.
         Raises `NoCharges` if no charges are available, or `SoldOut` if limited supply is exhausted.
         """
         now_dt = parse_utc(now) or datetime.now(timezone.utc)
@@ -2670,14 +2698,30 @@ class GachaStore:
             )
             if settled.total <= 0:
                 raise NoCharges()
-            if card.supply > 0:
+
+            existing_owned = conn.execute(
+                "SELECT copies, stars FROM owned WHERE group_id = ? AND owner_id = ? AND card_id = ?",
+                (group_id, owner_id, card.card_id),
+            ).fetchone()
+            is_maxed_dup = (
+                existing_owned is not None
+                and int(existing_owned["copies"] or 0) > 0
+                and int(existing_owned["stars"] or 1) >= MAX_STARS
+            )
+
+            if not is_maxed_dup and card.supply > 0:
                 taken = conn.execute(
                     "UPDATE cards SET issued = issued + 1 WHERE card_id = ? AND issued < supply",
                     (card.card_id,),
                 ).rowcount
                 if not taken:
                     raise SoldOut(card.card_id)
+
             after, spent_bucket = spend_one_charge(settled, now=now_dt)
+            exchanged_draws = 0
+            if is_maxed_dup:
+                after, exchanged_draws = add_astral_shards(after, 1)
+
             claimed_json = _json_dumps(list(after.claimed_bonus_ids))
             conn.execute(
                 """INSERT INTO players (
@@ -2685,8 +2729,8 @@ class GachaStore:
                     charges_init, regen_charges, regen_anchor_at,
                     daily_chat_charges, last_chat_day,
                     bot_interact_charges, last_interact_day,
-                    bonus_charges, claimed_bonus_grants
-                ) VALUES (?, ?, ?, 1, 1, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)
+                    bonus_charges, claimed_bonus_grants, astral_shards
+                ) VALUES (?, ?, ?, 1, 1, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (group_id, owner_id) DO UPDATE SET
                     draw_date = excluded.draw_date,
                     draws_today = players.draws_today + 1,
@@ -2701,7 +2745,8 @@ class GachaStore:
                     bot_interact_charges = excluded.bot_interact_charges,
                     last_interact_day = excluded.last_interact_day,
                     bonus_charges = excluded.bonus_charges,
-                    claimed_bonus_grants = excluded.claimed_bonus_grants""",
+                    claimed_bonus_grants = excluded.claimed_bonus_grants,
+                    astral_shards = excluded.astral_shards""",
                 (
                     group_id,
                     owner_id,
@@ -2716,13 +2761,22 @@ class GachaStore:
                     after.last_interact_day,
                     max(0, int(after.bonus)),
                     claimed_json,
+                    max(0, int(after.astral_shards)),
                 ),
             )
-            _give(conn, group_id, owner_id, card.card_id, now)
-            copies = conn.execute(
-                "SELECT copies FROM owned WHERE group_id = ? AND owner_id = ? AND card_id = ?",
-                (group_id, owner_id, card.card_id),
-            ).fetchone()[0]
+            if is_maxed_dup:
+                copies = int(existing_owned["copies"])
+            else:
+                _give(conn, group_id, owner_id, card.card_id, now)
+                copies = conn.execute(
+                    "SELECT copies FROM owned WHERE group_id = ? AND owner_id = ? AND card_id = ?",
+                    (group_id, owner_id, card.card_id),
+                ).fetchone()[0]
+        if out_meta is not None:
+            out_meta["shard_converted"] = is_maxed_dup
+            out_meta["shards_gained"] = 1 if is_maxed_dup else 0
+            out_meta["draws_exchanged"] = exchanged_draws
+            out_meta["astral_shards"] = after.astral_shards
         return int(copies), spent_bucket, after
 
     def remember_name(self, group_id: str, owner_id: str, name: str) -> None:

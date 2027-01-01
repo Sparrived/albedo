@@ -507,11 +507,13 @@ def migrate_gacha_db(
                     INSERT INTO players (
                         group_id, owner_id, draw_date, draws_today, total, pity,
                         name, selected_deck, charges_init, regen_charges, regen_anchor_at,
-                        daily_chat_charges, last_chat_day, bot_interact_charges, last_interact_day
+                        daily_chat_charges, last_chat_day, bot_interact_charges, last_interact_day,
+                        bonus_charges, claimed_bonus_grants, astral_shards
                     ) VALUES (
                         %s, %s, %s, %s, %s, %s,
                         %s, %s, %s, %s, %s,
-                        %s, %s, %s, %s
+                        %s, %s, %s, %s,
+                        %s, %s, %s
                     )
                     ON CONFLICT (group_id, owner_id) DO UPDATE SET
                         draw_date = EXCLUDED.draw_date,
@@ -526,7 +528,10 @@ def migrate_gacha_db(
                         daily_chat_charges = EXCLUDED.daily_chat_charges,
                         last_chat_day = EXCLUDED.last_chat_day,
                         bot_interact_charges = EXCLUDED.bot_interact_charges,
-                        last_interact_day = EXCLUDED.last_interact_day
+                        last_interact_day = EXCLUDED.last_interact_day,
+                        bonus_charges = EXCLUDED.bonus_charges,
+                        claimed_bonus_grants = EXCLUDED.claimed_bonus_grants,
+                        astral_shards = EXCLUDED.astral_shards
                     """,
                     [
                         (
@@ -545,6 +550,9 @@ def migrate_gacha_db(
                             sanitize_text(r.get("last_chat_day")),
                             sanitize_int(r.get("bot_interact_charges"), 0),
                             sanitize_text(r.get("last_interact_day")),
+                            sanitize_int(r.get("bonus_charges"), 0),
+                            normalize_json(r.get("claimed_bonus_grants"), "[]"),
+                            sanitize_int(r.get("astral_shards"), 0),
                         )
                         for r in rows
                     ],
@@ -563,14 +571,15 @@ def migrate_gacha_db(
                     """
                     INSERT INTO group_settings (
                         group_id, refresh_times, manual_refresh_at,
-                        default_deck, last_organic_at, charges_enabled_at
-                    ) VALUES (%s, %s, %s, %s, %s, %s)
+                        default_deck, last_organic_at, charges_enabled_at, bonus_grants
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s)
                     ON CONFLICT (group_id) DO UPDATE SET
                         refresh_times = EXCLUDED.refresh_times,
                         manual_refresh_at = EXCLUDED.manual_refresh_at,
                         default_deck = EXCLUDED.default_deck,
                         last_organic_at = EXCLUDED.last_organic_at,
-                        charges_enabled_at = EXCLUDED.charges_enabled_at
+                        charges_enabled_at = EXCLUDED.charges_enabled_at,
+                        bonus_grants = EXCLUDED.bonus_grants
                     """,
                     [
                         (
@@ -580,6 +589,7 @@ def migrate_gacha_db(
                             sanitize_text(r.get("default_deck")),
                             sanitize_text(r.get("last_organic_at")),
                             sanitize_text(r.get("charges_enabled_at")),
+                            normalize_json(r.get("bonus_grants"), "[]"),
                         )
                         for r in rows
                     ],

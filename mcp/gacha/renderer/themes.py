@@ -289,9 +289,113 @@ def _hero_html(
     return f'<div class="av-stage"><div class="hero-initial">{initial}</div></div>', False, "initial"
 
 
+def _star_tier(stars: int) -> int:
+    """Normalize star level into visual craft tier: 1 (base), 2 (gilded foil), 3 (prismatic max)."""
+    if stars >= 3:
+        return 3
+    if stars == 2:
+        return 2
+    return 1
+
+
 def _stars_html(stars: int) -> str:
     cnt = max(1, min(stars, 5))
-    return f'<span class="stars">{"★" * cnt}</span>'
+    if cnt >= 3:
+        return '<span class="stars stars-3">✦ ★★★ MAX</span>'
+    if cnt == 2:
+        return '<span class="stars stars-2">✦ ★★</span>'
+    return '<span class="stars stars-1">★</span>'
+
+
+def _star_fx_html(stars: int) -> str:
+    """Physical foil/filigree/prismatic overlay layer for 2★ and 3★ upgraded cards."""
+    tier = _star_tier(stars)
+    if tier <= 1:
+        return ""
+    if tier == 2:
+        return (
+            '<div class="star-fx star-fx-2">'
+            '<svg viewBox="0 0 512 782" width="512" height="782" xmlns="http://www.w3.org/2000/svg">'
+            '<defs>'
+            '  <linearGradient id="s2g" x1="0" y1="0" x2="1" y2="1">'
+            '    <stop offset="0%" stop-color="#fff6d4" stop-opacity="0.96"/>'
+            '    <stop offset="48%" stop-color="#e9bd62" stop-opacity="0.72"/>'
+            '    <stop offset="100%" stop-color="#fff1c0" stop-opacity="0.94"/>'
+            '  </linearGradient>'
+            '</defs>'
+            '<rect x="5.5" y="5.5" width="501" height="771" rx="17" fill="none" stroke="url(#s2g)" stroke-width="1.8"/>'
+            '<rect x="9.2" y="9.2" width="493.6" height="763.6" rx="13.5" fill="none" stroke="#ffebb2" stroke-opacity="0.45" stroke-width="0.8"/>'
+            '<g fill="none" stroke="url(#s2g)" stroke-width="2" stroke-linecap="round">'
+            '  <path d="M5.5 34 L5.5 21 Q5.5 5.5 21 5.5 L34 5.5"/>'
+            '  <path d="M506.5 34 L506.5 21 Q506.5 5.5 491 5.5 L478 5.5"/>'
+            '  <path d="M5.5 748 L5.5 761 Q5.5 776.5 21 776.5 L34 776.5"/>'
+            '  <path d="M506.5 748 L506.5 761 Q506.5 776.5 491 776.5 L478 776.5"/>'
+            '</g>'
+            '<g fill="#ffefc0" opacity="0.96">'
+            '  <path d="M10.5 5.8 L11.7 9.3 L15.2 10.5 L11.7 11.7 L10.5 15.2 L9.3 11.7 L5.8 10.5 L9.3 9.3 Z"/>'
+            '  <path d="M501.5 5.8 L502.7 9.3 L506.2 10.5 L502.7 11.7 L501.5 15.2 L500.3 11.7 L496.8 10.5 L500.3 9.3 Z"/>'
+            '  <path d="M10.5 766.8 L11.7 770.3 L15.2 771.5 L11.7 772.7 L10.5 776.2 L9.3 772.7 L5.8 771.5 L9.3 770.3 Z"/>'
+            '  <path d="M501.5 766.8 L502.7 770.3 L506.2 771.5 L502.7 772.7 L501.5 776.2 L500.3 772.7 L496.8 771.5 L500.3 770.3 Z"/>'
+            '</g>'
+            '<g fill="#fff5d2" opacity="0.86">'
+            '  <polygon points="256,2.5 259,5.5 256,8.5 253,5.5"/>'
+            '  <polygon points="256,773.5 259,776.5 256,779.5 253,776.5"/>'
+            '  <polygon points="5.5,388 8.5,391 5.5,394 2.5,391"/>'
+            '  <polygon points="506.5,388 509.5,391 506.5,394 503.5,391"/>'
+            '</g>'
+            '</svg>'
+            '</div>'
+        )
+    # tier >= 3: Starlight Rare prismatic bezel filigree + double celestial rim + edge glints (strictly on 10px bezel)
+    return (
+        '<div class="star-fx star-fx-3">'
+        '<svg viewBox="0 0 512 782" width="512" height="782" xmlns="http://www.w3.org/2000/svg">'
+        '<defs>'
+        '  <linearGradient id="s3gold" x1="0" y1="0" x2="1" y2="1">'
+        '    <stop offset="0%" stop-color="#fff8d6" stop-opacity="0.98"/>'
+        '    <stop offset="28%" stop-color="#f7c868" stop-opacity="0.94"/>'
+        '    <stop offset="56%" stop-color="#9cf0ff" stop-opacity="0.92"/>'
+        '    <stop offset="80%" stop-color="#ffb4e0" stop-opacity="0.90"/>'
+        '    <stop offset="100%" stop-color="#fff1b8" stop-opacity="0.98"/>'
+        '  </linearGradient>'
+        '  <linearGradient id="s3in" x1="1" y1="0" x2="0" y2="1">'
+        '    <stop offset="0%" stop-color="#aeefff" stop-opacity="0.72"/>'
+        '    <stop offset="50%" stop-color="#ffe5a0" stop-opacity="0.64"/>'
+        '    <stop offset="100%" stop-color="#ffc2e4" stop-opacity="0.72"/>'
+        '  </linearGradient>'
+        '</defs>'
+        '<rect x="4.5" y="4.5" width="503" height="773" rx="18" fill="none" stroke="url(#s3gold)" stroke-width="2.2"/>'
+        '<rect x="8.8" y="8.8" width="494.4" height="764.4" rx="14.2" fill="none" stroke="url(#s3in)" stroke-width="1.05"/>'
+        '<g fill="none" stroke="url(#s3gold)" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">'
+        '  <path d="M5.2 42 L5.2 20 Q5.2 5.2 20 5.2 L44 5.2"/>'
+        '  <path d="M506.8 42 L506.8 20 Q506.8 5.2 492 5.2 L468 5.2"/>'
+        '  <path d="M5.2 740 L5.2 762 Q5.2 776.8 20 776.8 L44 776.8"/>'
+        '  <path d="M506.8 740 L506.8 762 Q506.8 776.8 492 776.8 L468 776.8"/>'
+        '</g>'
+        '<g fill="#fff8d6">'
+        '  <path d="M10.5 5.0 L11.9 9.1 L16.0 10.5 L11.9 11.9 L10.5 16.0 L9.1 11.9 L5.0 10.5 L9.1 9.1 Z"/>'
+        '  <path d="M501.5 5.0 L502.9 9.1 L507.0 10.5 L502.9 11.9 L501.5 16.0 L500.1 11.9 L496.0 10.5 L500.1 9.1 Z"/>'
+        '  <path d="M10.5 766.0 L11.9 770.1 L16.0 771.5 L11.9 772.9 L10.5 777.0 L9.1 772.9 L5.0 771.5 L9.1 770.1 Z"/>'
+        '  <path d="M501.5 766.0 L502.9 770.1 L507.0 771.5 L502.9 772.9 L501.5 777.0 L500.1 772.9 L496.0 771.5 L500.1 770.1 Z"/>'
+        '</g>'
+        '<g fill="#e8f9ff" opacity="0.94">'
+        '  <path d="M256 0.6 L257.5 4.2 L261.2 5.6 L257.5 7.0 L256 10.6 L254.5 7.0 L250.8 5.6 L254.5 4.2 Z"/>'
+        '  <path d="M256 771.4 L257.5 775.0 L261.2 776.4 L257.5 777.8 L256 781.4 L254.5 777.8 L250.8 776.4 L254.5 775.0 Z"/>'
+        '  <path d="M5.6 225 L6.9 228.5 L10.4 229.8 L6.9 231.1 L5.6 234.6 L4.3 231.1 L0.8 229.8 L4.3 228.5 Z"/>'
+        '  <path d="M506.4 225 L507.7 228.5 L511.2 229.8 L507.7 231.1 L506.4 234.6 L505.1 231.1 L501.6 229.8 L505.1 228.5 Z"/>'
+        '  <path d="M5.6 547 L6.9 550.5 L10.4 551.8 L6.9 553.1 L5.6 556.6 L4.3 553.1 L0.8 551.8 L4.3 550.5 Z"/>'
+        '  <path d="M506.4 547 L507.7 550.5 L511.2 551.8 L507.7 553.1 L506.4 556.6 L505.1 553.1 L501.6 551.8 L505.1 550.5 Z"/>'
+        '</g>'
+        '<g fill="#ffe6a3" opacity="0.88">'
+        '  <circle cx="96" cy="5.5" r="1.8"/><circle cx="416" cy="5.5" r="1.8"/>'
+        '  <circle cx="96" cy="776.5" r="1.8"/><circle cx="416" cy="776.5" r="1.8"/>'
+        '  <circle cx="5.5" cy="391" r="2.2"/><circle cx="506.5" cy="391" r="2.2"/>'
+        '  <circle cx="5.5" cy="128" r="1.5"/><circle cx="506.5" cy="128" r="1.5"/>'
+        '  <circle cx="5.5" cy="654" r="1.5"/><circle cx="506.5" cy="654" r="1.5"/>'
+        '</g>'
+        '</svg>'
+        '</div>'
+    )
 
 
 def _tags_html(card: Card, style: str) -> str:
@@ -316,9 +420,9 @@ def _whispers_html(persona_name: str, note: str, extra_notes: list[str] | None) 
     clean_note = _clean(note)
     if clean_note:
         parts.append(f'<div class="note-main">—— {_esc(persona_name)}：{_esc(clean_note)}</div>')
-    for w in (extra_notes or [])[:1]:
-        if _clean(w):
-            parts.append(f'<div class="note-whisper">✦ 批注：{_esc(w)}</div>')
+    valid_whispers = [_clean(w) for w in (extra_notes or []) if _clean(w)]
+    for w in valid_whispers[-1:]:
+        parts.append(f'<div class="note-whisper">✦ 批注：{_esc(w)}</div>')
     return "".join(parts)
 
 
@@ -636,6 +740,175 @@ html, body {{
   letter-spacing: 2px;
   font-size: 14px;
   text-shadow: 0 1px 4px rgba(0,0,0,0.55);
+  display: inline-flex;
+  align-items: center;
+  vertical-align: middle;
+  white-space: nowrap;
+  flex-shrink: 0;
+  line-height: 1.2;
+}}
+.stars.stars-2 {{
+  margin-left: 4px;
+  padding: 1.5px 7.5px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 900;
+  letter-spacing: 1px;
+  color: #241604;
+  text-shadow: none;
+  background: linear-gradient(135deg, #fff5cc 0%, #f3c464 56%, #ffe699 100%);
+  border: 1px solid rgba(255, 245, 200, 0.88);
+  box-shadow: 0 1px 6px rgba(244, 198, 96, 0.52), inset 0 1px 0 rgba(255,255,255,0.75);
+}}
+.stars.stars-3 {{
+  margin-left: 4px;
+  padding: 1.5px 8.5px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 900;
+  letter-spacing: 0.8px;
+  color: #191005;
+  text-shadow: none;
+  background: linear-gradient(125deg, #fff9dd 0%, #ffd872 34%, #a6f0ff 68%, #ffc0e4 100%);
+  border: 1px solid rgba(255, 250, 224, 0.96);
+  box-shadow: 0 0 10px rgba(255, 212, 122, 0.68), 0 0 16px rgba(130, 228, 255, 0.38), inset 0 1px 0 rgba(255,255,255,0.85);
+}}
+
+/* ── 2★ Gilded Foil & 3★ Prismatic Starlight Collector Effects ── */
+.card-slab.star-2 {{
+  box-shadow:
+    0 0 0 2px rgba(255, 226, 146, 0.82),
+    0 0 20px rgba(244, 198, 96, 0.38),
+    0 3px 0 var(--card-edge, #1a1820),
+    0 12px 24px rgba(0, 0, 0, 0.54);
+}}
+.card-slab.star-2 .card-inner {{
+  box-shadow: inset 0 0 0 1px rgba(255, 228, 150, 0.44);
+}}
+.card-slab.star-2 .tex-foil,
+.card-slab.star-3 .tex-foil {{
+  opacity: 0.28;
+}}
+.card-slab.star-2 .edge-chamfer {{
+  box-shadow:
+    inset 0 2px 0 rgba(255, 242, 194, 0.78),
+    inset 1.5px 0 0 rgba(255, 226, 148, 0.50),
+    inset 0 -2px 0 rgba(120, 82, 18, 0.58),
+    inset -1.5px 0 0 rgba(120, 82, 18, 0.40);
+}}
+.card-slab.star-2 .hero-wrap,
+.card-slab.star-2 .hud-frame,
+.card-slab.star-2 .gallery-box,
+.card-slab.star-2 .ny-stage,
+.card-slab.star-2 .photo-box,
+.card-slab.star-2 .art-window {{
+  box-shadow: 0 0 0 1.8px rgba(255, 224, 144, 0.68), 0 0 18px rgba(248, 204, 110, 0.32);
+}}
+
+.card-slab.star-3 {{
+  box-shadow:
+    0 0 0 2.2px rgba(255, 236, 172, 0.94),
+    0 0 24px rgba(255, 200, 116, 0.48),
+    0 0 38px rgba(126, 226, 255, 0.34),
+    0 3px 0 var(--card-edge, #1a1820),
+    0 12px 26px rgba(0, 0, 0, 0.58);
+}}
+.card-slab.star-3 .card-inner {{
+  box-shadow: inset 0 0 0 1.2px rgba(255, 238, 180, 0.54);
+}}
+.card-slab.star-3 .edge-chamfer {{
+  box-shadow:
+    inset 0 2px 0 rgba(255, 248, 214, 0.88),
+    inset 2px 0 0 rgba(162, 238, 255, 0.62),
+    inset 0 -2px 0 rgba(255, 170, 218, 0.54),
+    inset -2px 0 0 rgba(245, 202, 112, 0.58);
+}}
+.card-slab.star-3 .hero-wrap,
+.card-slab.star-3 .hud-frame,
+.card-slab.star-3 .gallery-box,
+.card-slab.star-3 .ny-stage,
+.card-slab.star-3 .photo-box,
+.card-slab.star-3 .art-window {{
+  box-shadow:
+    0 0 0 2px rgba(255, 232, 162, 0.86),
+    0 0 20px rgba(255, 206, 118, 0.40),
+    0 0 34px rgba(128, 232, 255, 0.28);
+}}
+.card-slab.star-3 .holo-seal {{
+  background: linear-gradient(135deg, #fff8dc 0%, #ffd670 38%, #9ef0ff 72%, #ffbce2 100%);
+  box-shadow: 0 0 8px rgba(255, 218, 128, 0.72), inset 0 1px 1px rgba(255,255,255,0.85);
+}}
+
+.star-fx {{
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 22;
+  border-radius: 22px;
+  overflow: hidden;
+}}
+.star-fx svg {{
+  position: relative;
+  z-index: 2;
+  display: block;
+  width: 100%;
+  height: 100%;
+}}
+.star-fx-2::before {{
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  background: linear-gradient(
+    128deg,
+    rgba(255, 242, 198, 0.24) 0%,
+    transparent 11%,
+    transparent 42%,
+    rgba(255, 224, 138, 0.14) 46.5%,
+    rgba(255, 252, 232, 0.24) 49%,
+    rgba(244, 196, 98, 0.12) 51.5%,
+    transparent 56%,
+    transparent 88%,
+    rgba(255, 234, 170, 0.20) 96%,
+    transparent 100%
+  );
+  mix-blend-mode: overlay;
+  -webkit-mask-image: radial-gradient(ellipse 68% 60% at 50% 45%, rgba(0,0,0,0.16) 0%, rgba(0,0,0,0.52) 68%, rgba(0,0,0,1) 100%);
+  mask-image: radial-gradient(ellipse 68% 60% at 50% 45%, rgba(0,0,0,0.16) 0%, rgba(0,0,0,0.52) 68%, rgba(0,0,0,1) 100%);
+}}
+.star-fx-3::before {{
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  background:
+    repeating-linear-gradient(
+      134deg,
+      rgba(255, 255, 255, 0.0) 0px,
+      rgba(255, 246, 215, 0.055) 1px,
+      rgba(155, 240, 255, 0.04) 2px,
+      rgba(255, 255, 255, 0.0) 5px
+    ),
+    linear-gradient(
+      124deg,
+      rgba(255, 248, 220, 0.26) 0%,
+      transparent 10%,
+      transparent 29%,
+      rgba(255, 138, 198, 0.16) 33%,
+      rgba(255, 228, 136, 0.22) 37%,
+      rgba(122, 240, 255, 0.20) 41%,
+      transparent 45%,
+      transparent 66%,
+      rgba(198, 152, 255, 0.15) 70%,
+      rgba(126, 240, 255, 0.18) 73%,
+      rgba(255, 226, 134, 0.18) 76%,
+      transparent 81%,
+      rgba(255, 234, 166, 0.22) 93%,
+      transparent 100%
+    );
+  mix-blend-mode: screen;
+  -webkit-mask-image: radial-gradient(ellipse 68% 60% at 50% 45%, rgba(0,0,0,0.12) 0%, rgba(0,0,0,0.44) 66%, rgba(0,0,0,1) 100%);
+  mask-image: radial-gradient(ellipse 68% 60% at 50% 45%, rgba(0,0,0,0.12) 0%, rgba(0,0,0,0.44) 66%, rgba(0,0,0,1) 100%);
 }}
 .clamp-2 {{
   display: -webkit-box;
@@ -654,7 +927,7 @@ html, body {{
 .serial-rim {{
   flex: 0 0 auto;
   height: 22px;
-  padding: 0 10px;
+  padding: 0 18px;
   margin-top: auto;
   display: flex;
   align-items: center;
@@ -814,7 +1087,7 @@ def _render_starlight(ctx: dict[str, Any]) -> str:
     sub_title_html = f'<div class="char-title">「{_esc(ctx["subtitle_title"])}」</div>' if ctx["subtitle_title"] else ""
     return f"""<!doctype html><html><head><meta charset="utf-8"><style>{css}</style></head>
     <body><div id="card-root">
-      <div class="card-slab rarity-{ctx['rarity']}">
+      <div class="card-slab rarity-{ctx['rarity']} star-{_star_tier(ctx['stars'])}">
         <div class="card-inner">
           <div class="star-field"></div>
           <div class="body-pad">
@@ -844,6 +1117,7 @@ def _render_starlight(ctx: dict[str, Any]) -> str:
         </div>
         <div class="tex-grain"></div>
         <div class="tex-foil"></div>
+        {_star_fx_html(ctx['stars'])}
         <div class="edge-chamfer"></div>
       </div>
     </div></body></html>"""
@@ -975,7 +1249,7 @@ def _render_cyber_terminal(ctx: dict[str, Any]) -> str:
     sub_title_html = f'<div class="char-title">// {_esc(ctx["subtitle_title"])}</div>' if ctx["subtitle_title"] else ""
     return f"""<!doctype html><html><head><meta charset="utf-8"><style>{css}</style></head>
     <body><div id="card-root">
-      <div class="card-slab rarity-{ctx['rarity']}">
+      <div class="card-slab rarity-{ctx['rarity']} star-{_star_tier(ctx['stars'])}">
         <div class="screw s-tl"></div><div class="screw s-tr"></div>
         <div class="screw s-bl"></div><div class="screw s-br"></div>
         <div class="card-inner">
@@ -1014,6 +1288,7 @@ def _render_cyber_terminal(ctx: dict[str, Any]) -> str:
         </div>
         <div class="tex-grain"></div>
         <div class="tex-foil"></div>
+        {_star_fx_html(ctx['stars'])}
         <div class="edge-chamfer"></div>
       </div>
     </div></body></html>"""
@@ -1122,14 +1397,14 @@ def _render_polaroid_zine(ctx: dict[str, Any]) -> str:
     }}
     .note-main {{ font-size: 13px; color: #5b4837; }}
     .note-whisper {{ font-size: 13px; color: #b45309; font-weight: 700; }}
-    .stars {{ color: #d97706; text-shadow: none; }}
+    .stars.stars-1 {{ color: #d97706; text-shadow: none; }}
     {ctx['custom_css']}
     """
     quote_html = f'<div class="quote-hl clamp-2"><span class="hl-mark">“{_esc(ctx["quote"])}”</span></div>' if ctx["quote"] else ""
     sub_title_html = f'<div class="char-title">「{_esc(ctx["subtitle_title"])}」</div>' if ctx["subtitle_title"] else ""
     return f"""<!doctype html><html><head><meta charset="utf-8"><style>{css}</style></head>
     <body><div id="card-root">
-      <div class="card-slab rarity-{ctx['rarity']}">
+      <div class="card-slab rarity-{ctx['rarity']} star-{_star_tier(ctx['stars'])}">
         <div class="card-inner">
           <div class="body-pad">
             <div class="zine-top">
@@ -1162,6 +1437,7 @@ def _render_polaroid_zine(ctx: dict[str, Any]) -> str:
         </div>
         <div class="tex-grain"></div>
         <div class="tex-foil"></div>
+        {_star_fx_html(ctx['stars'])}
         <div class="edge-chamfer"></div>
       </div>
     </div></body></html>"""
@@ -1273,7 +1549,7 @@ def _render_festive_seal(ctx: dict[str, Any]) -> str:
     quote_html = f'<div class="scroll-quote clamp-2">“{_esc(ctx["quote"])}”</div>' if ctx["quote"] else ""
     return f"""<!doctype html><html><head><meta charset="utf-8"><style>{css}</style></head>
     <body><div id="card-root">
-      <div class="card-slab rarity-{ctx['rarity']}">
+      <div class="card-slab rarity-{ctx['rarity']} star-{_star_tier(ctx['stars'])}">
         <div class="card-inner">
           <div class="kf kf-tl">{_KEYFRET_CORNER_SVG}</div>
           <div class="kf kf-tr">{_KEYFRET_CORNER_SVG}</div>
@@ -1311,6 +1587,7 @@ def _render_festive_seal(ctx: dict[str, Any]) -> str:
         </div>
         <div class="tex-grain"></div>
         <div class="tex-foil"></div>
+        {_star_fx_html(ctx['stars'])}
         <div class="edge-chamfer"></div>
       </div>
     </div></body></html>"""
@@ -1439,7 +1716,7 @@ def _render_magazine_full(ctx: dict[str, Any]) -> str:
     )
     return f"""<!doctype html><html><head><meta charset="utf-8"><style>{css}</style></head>
     <body><div id="card-root">
-      <div class="card-slab rarity-{ctx['rarity']}">
+      <div class="card-slab rarity-{ctx['rarity']} star-{_star_tier(ctx['stars'])}">
         <div class="card-inner">
           <div class="bg-art">{ctx['hero_html']}</div>
           <div class="cover-scrim"></div>
@@ -1473,6 +1750,7 @@ def _render_magazine_full(ctx: dict[str, Any]) -> str:
         </div>
         <div class="tex-grain"></div>
         <div class="tex-foil"></div>
+        {_star_fx_html(ctx['stars'])}
         <div class="edge-chamfer"></div>
       </div>
     </div></body></html>"""
@@ -1592,7 +1870,7 @@ def _render_museum_relic(ctx: dict[str, Any]) -> str:
     sub_title_html = f'<div class="char-title">「{_esc(ctx["subtitle_title"])}」</div>' if ctx["subtitle_title"] else ""
     return f"""<!doctype html><html><head><meta charset="utf-8"><style>{css}</style></head>
     <body><div id="card-root">
-      <div class="card-slab rarity-{ctx['rarity']}">
+      <div class="card-slab rarity-{ctx['rarity']} star-{_star_tier(ctx['stars'])}">
         <div class="card-inner">
           <div class="body-pad">
             <div class="exhibit-top">
@@ -1623,6 +1901,7 @@ def _render_museum_relic(ctx: dict[str, Any]) -> str:
         </div>
         <div class="tex-grain"></div>
         <div class="tex-foil"></div>
+        {_star_fx_html(ctx['stars'])}
         <div class="edge-chamfer"></div>
       </div>
     </div></body></html>"""
@@ -1707,13 +1986,14 @@ def _render_custom_template(ctx: dict[str, Any], raw_template: str) -> str:
     rim = "" if "{{serial_rim_html}}" in tpl else _serial_rim_html(ctx, light=is_light)
     return f"""<!doctype html><html><head><meta charset="utf-8"><style>{css}</style></head>
     <body><div id="card-root">
-      <div class="card-slab rarity-{ctx['rarity']}">
+      <div class="card-slab rarity-{ctx['rarity']} star-{_star_tier(ctx['stars'])}">
         <div class="card-inner">
           <div class="custom-body">{body_html}</div>
           {rim}
         </div>
         <div class="tex-grain"></div>
         <div class="tex-foil"></div>
+        {_star_fx_html(ctx['stars'])}
         <div class="edge-chamfer"></div>
       </div>
     </div></body></html>"""
@@ -2079,8 +2359,9 @@ def _binder_mini_card_html(
         hero_inner = f'<div class="mc-av-stage"><div class="mc-init">{init_txt}</div></div>'
 
     rar_cls = f"rar-{rar.lower()}"
+    st_tier = _star_tier(item.stars)
     return (
-        f'<div class="pocket pocket-owned {rar_cls}" style="--m-rar:{rar_a};--m-rar2:{rar_b}">'
+        f'<div class="pocket pocket-owned {rar_cls} star-{st_tier}" style="--m-rar:{rar_a};--m-rar2:{rar_b}">'
         '  <div class="sleeve-lip"></div>'
         '  <div class="mini-card">'
         '    <div class="mc-hero">'
@@ -2194,7 +2475,13 @@ def build_collection_html(
             ("S0", cur_slug == "s0"),
         ]
         if deck is not None and cur_slug not in ("core", "bots", "liaozhai", "s0", ""):
-            tabs_data.insert(0, (deck.name[:3], True))
+            nm = (deck.name or "").strip()
+            yr_m = re.match(r"^\d{4}\s*(.+)$", nm)
+            if yr_m and yr_m.group(1).strip():
+                tab_lbl = yr_m.group(1).strip()[:2]
+            else:
+                tab_lbl = nm[:4] if re.match(r"^\d{4}\b", nm) else nm[:3]
+            tabs_data.insert(0, (tab_lbl or nm[:3], True))
             tabs_data = tabs_data[:5]
     tab_els: list[str] = []
     for lbl, is_act in tabs_data[:5]:
@@ -2429,7 +2716,7 @@ def build_collection_html(
       overflow: hidden; text-overflow: ellipsis;
     }}
     .hd-deck {{
-      font-size: 23px; font-weight: 900; letter-spacing: 0.4px; color: {prof['page_fg']};
+      font-size: {'19px' if len(deck_title) > 15 else '23px'}; font-weight: 900; letter-spacing: 0.4px; color: {prof['page_fg']};
       min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
     }}
     .st-seal {{
@@ -2559,6 +2846,46 @@ def build_collection_html(
     .pocket-owned.rar-ur .mini-card {{
       border-color: #ff9de2;
       box-shadow: 0 5px 16px rgba(255,157,226,0.42), 0 0 0 1px rgba(126,232,250,0.55);
+    }}
+    .pocket.pocket-owned.star-2 {{
+      border-color: rgba(244, 198, 96, 0.56);
+      box-shadow:
+        0 0 11px rgba(244, 198, 96, 0.28),
+        inset 0 2px 7px rgba(0,0,0,{'0.14' if is_light_page else '0.52'});
+    }}
+    .pocket.pocket-owned.star-3 {{
+      border-color: rgba(255, 230, 156, 0.72);
+      box-shadow:
+        0 0 12px rgba(255, 210, 118, 0.36),
+        0 0 18px rgba(132, 232, 255, 0.26),
+        inset 0 2px 7px rgba(0,0,0,{'0.14' if is_light_page else '0.52'});
+    }}
+    .pocket-owned.star-2 .mini-card {{
+      border-color: #eab955 !important;
+      box-shadow: 0 3px 9px rgba(244,198,96,0.34), inset 0 0 0 1px rgba(255,238,180,0.58);
+    }}
+    .pocket-owned.star-2 .mc-stars {{
+      color: #ffd875;
+      text-shadow: 0 0 6px rgba(244, 198, 96, 0.55);
+    }}
+    .pocket-owned.star-3 .mini-card {{
+      border: 2px solid transparent !important;
+      background-image:
+        linear-gradient({plate_bg}, {plate_bg}),
+        linear-gradient(135deg, #ffe58f 0%, #98f0ff 38%, #ffb4e2 72%, #ffe58f 100%);
+      background-origin: border-box;
+      background-clip: padding-box, border-box;
+      box-shadow: 0 4px 12px rgba(255,204,112,0.42), inset 0 0 0 1px rgba(255,244,200,0.68);
+    }}
+    .pocket-owned.star-2 .sleeve-sheen {{
+      background: linear-gradient(128deg, rgba(255,236,178,0.20) 0%, transparent 24%, transparent 48%, rgba(255,224,136,0.16) 53%, transparent 60%, rgba(255,238,184,0.12) 100%);
+    }}
+    .pocket-owned.star-3 .sleeve-sheen {{
+      background: linear-gradient(124deg, rgba(255,246,214,0.22) 0%, transparent 20%, transparent 38%, rgba(255,148,202,0.14) 44%, rgba(255,228,136,0.18) 50%, rgba(128,240,255,0.18) 56%, transparent 66%, rgba(255,238,184,0.14) 100%);
+    }}
+    .pocket-owned.star-3 .mc-stars {{
+      color: #fff0ad;
+      text-shadow: 0 0 8px rgba(255, 212, 112, 0.85), 0 0 12px rgba(132, 232, 255, 0.55);
     }}
     .mc-hero {{
       position: relative; width: 100%; height: 152px; flex-shrink: 0; overflow: hidden;
@@ -3392,7 +3719,7 @@ def build_help_html(
                   <div class="cmd-list">
                     <div class="cmd-row">
                       <span class="cmd-k">/升星 <span class="cmd-arg">&lt;编号&gt;</span></span>
-                      <span class="cmd-v">消耗 1 张重复卡升星（最高 3★），解锁专属悄悄话</span>
+                      <span class="cmd-v">耗重复卡升星（最高 3★），解锁 2★/3★ 卡面特效与悄悄话；满 3★ 再抽转星象碎片（3 碎片自动兑 1 抽）</span>
                     </div>
                     <div class="cmd-row">
                       <span class="cmd-k">/觉醒 <span class="cmd-arg">&lt;编号&gt;</span></span>

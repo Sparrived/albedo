@@ -1001,9 +1001,15 @@ BATCH_NAMES = {n: f"{name}连" for n, name in enumerate("二三四五六七八�
 
 
 def render_draw_batch(
-    rows: list[tuple[Card, int]], remaining: int, load_art: Callable[[Card], bytes | None],
+    rows: list[tuple[Card, int]],
+    remaining: int,
+    load_art: Callable[[Card], bytes | None],
+    *,
+    shards_gained: int = 0,
+    draws_exchanged: int = 0,
+    shards_now: int = 0,
 ) -> bytes:
-    """Up to five cards per row in draw order. Copies are snapshots, not final collection counts."""
+    """Up to five cards per row in draw order. Copies == 0 marks a maxed-3★ pull converted into an Astral Shard."""
     if len(rows) not in BATCH_NAMES:
         raise ValueError("expected 2 to 10 draws")
     count = len(rows)
@@ -1012,13 +1018,43 @@ def render_draw_batch(
     width = 30 + 258 * columns
     image = Image.new("RGB", (width, 100 + 380 * height_rows), _NIGHT_TOP)
     pen = _FallbackDraw(ImageDraw.Draw(image))
+    title_font = _font(36)
     title = f"{BATCH_NAMES[count]}抽"
-    if columns > 2:
+    if columns > 2 and not (columns == 3 and shards_gained > 0):
         title = "群友图鉴  /  " + title
-    pen.text((25, 20), title, font=_font(36), fill=_GOLD)
-    summary = f"新卡 {sum(n == 1 for _, n in rows)} 张   剩余 {remaining} 抽"
-    font = _font(26)
-    pen.text((width - 25 - pen.textlength(summary, font), 26), summary, font=font, fill=_SILVER)
+    pen.text((25, 20), title, font=title_font, fill=_GOLD)
+    title_right = 25 + pen.textlength(title, title_font)
+
+    shard_color = (120, 224, 255)
+    summary_segs: list[tuple[str, tuple[int, int, int]]] = [
+        (f"新卡 {sum(n == 1 for _, n in rows)} 张", _SILVER),
+    ]
+    if shards_gained > 0:
+        if draws_exchanged > 0:
+            ex_txt = f"已自动兑 +{draws_exchanged} 抽" if columns >= 4 else f"兑+{draws_exchanged}抽"
+            sh_txt = f"星象碎片 +{shards_gained}（{ex_txt}）"
+        else:
+            sh_txt = f"星象碎片 +{shards_gained}"
+        summary_segs.append((sh_txt, shard_color))
+    summary_segs.append((f"剩余 {remaining} 抽", _SILVER))
+
+    sep = "   " if columns >= 4 else "  "
+    sum_size = 26
+    font = _font(sum_size)
+    while sum_size > 18:
+        font = _font(sum_size)
+        total_w = sum(pen.textlength(t, font) for t, _ in summary_segs) + pen.textlength(sep, font) * (len(summary_segs) - 1)
+        if title_right + 20 <= width - 25 - total_w:
+            break
+        sum_size -= 2
+    total_w = sum(pen.textlength(t, font) for t, _ in summary_segs) + pen.textlength(sep, font) * (len(summary_segs) - 1)
+    sx = width - 25 - total_w
+    sy = 28 + (26 - sum_size) // 2
+    sep_w = pen.textlength(sep, font)
+    for idx_s, (seg_txt, seg_col) in enumerate(summary_segs):
+        pen.text((sx, sy), seg_txt, font=font, fill=seg_col)
+        sx += pen.textlength(seg_txt, font) + (sep_w if idx_s + 1 < len(summary_segs) else 0)
+
     panels = {}
     for index, (card, copies) in enumerate(rows):
         row, col = divmod(index, columns)
@@ -1034,16 +1070,36 @@ def render_draw_batch(
             panels[card.card_id] = panel or _avatar(None, card.name, 168)
         panel = panels[card.card_id]
         image.paste(panel, (x + 123 - panel.width // 2, y + 136 - panel.height // 2), panel)
-        badge = "NEW" if copies == 1 else f"持有 {copies} 张"
-        pen.rounded_rectangle((x + 14, y + 310, x + 232, y + 350), 14, _GOLD if copies == 1 else color)
-        for text, offset, size, ink in (
-            (card.name, 238, 27, _SILVER), (card.title, 275, 21, _SOFT), (badge, 315, 26, _NIGHT_TOP),
+        if copies == 0:
+            badge = "星象碎片 +1"
+            pen.rounded_rectangle((x + 14, y + 310, x + 232, y + 350), 14, shard_color)
+            badge_ink = _NIGHT_TOP
+        elif copies == 1:
+            badge = "NEW"
+            pen.rounded_rectangle((x + 14, y + 310, x + 232, y + 350), 14, _GOLD)
+            badge_ink = _NIGHT_TOP
+        else:
+            badge = f"持有 {copies} 张"
+            pen.rounded_rectangle((x + 14, y + 310, x + 232, y + 350), 14, (20, 30, 58), color, 2)
+            badge_ink = color
+
+        for text, offset, size, ink, is_pill in (
+            (card.name, 238, 27, _SILVER, False),
+            (card.title, 275, 21, _SOFT, False),
+            (badge, 330, 23 if copies == 0 else 25, badge_ink, True),
         ):
             font = _font(size)
-            line = _clean_text(text).replace("\n", " ")[:24]
-            while line and pen.textlength(line, font) > 212:
-                line = line[:-1]
-            pen.text((x + 123 - pen.textlength(line, font) / 2, y + offset), line, font=font, fill=ink)
+            line = _clean_text(text).replace("\n", " ")[:28]
+            if pen.textlength(line, font) > 212:
+                while line and pen.textlength(line + "…", font) > 212:
+                    line = line[:-1]
+                line = (line + "…") if line else ""
+            if is_pill:
+                bbox = font.getbbox(line)
+                ty = y + offset - (bbox[1] + bbox[3]) / 2
+            else:
+                ty = y + offset
+            pen.text((x + 123 - pen.textlength(line, font) / 2, ty), line, font=font, fill=ink)
     out = io.BytesIO()
     image.save(out, format="PNG")
     return out.getvalue()

@@ -118,7 +118,7 @@ async def render_card_v2(
         scale=2,
         omit_background=True,
         cache_dir=cache_dir,
-        cache_tag=f"card_v2_db2:{card.card_id}:{stars}:{style_hash}",
+        cache_tag=f"card_v2_db4:{card.card_id}:{stars}:{style_hash}",
     )
     if png:
         return png
@@ -212,7 +212,7 @@ async def render_collection_v2(
         scale=2,
         omit_background=True,
         cache_dir=cache_dir,
-        cache_tag=f"col_binder_v2:{col_hash}",
+        cache_tag=f"col_binder_v4:{col_hash}",
     )
     if png:
         return png

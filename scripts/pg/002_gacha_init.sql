@@ -131,6 +131,7 @@ CREATE TABLE IF NOT EXISTS players (
     last_interact_day    TEXT NOT NULL DEFAULT '',
     bonus_charges        INTEGER NOT NULL DEFAULT 0,
     claimed_bonus_grants JSONB NOT NULL DEFAULT '[]'::jsonb,
+    astral_shards        INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (group_id, owner_id)
 );
 
