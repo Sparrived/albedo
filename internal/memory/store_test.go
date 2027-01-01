@@ -137,10 +137,49 @@ func TestLastActivityTimeIgnoresBystanderGroupMessages(t *testing.T) {
 		t.Fatalf("expected assistant activity %v, got %v", base, got)
 	}
 
-	// Self-wake event advances LastActivityTime even if the being stays silent.
+	// Zero-LLM briefing and slash fast-path replies must not reset LastActivityTime or LastChatReplyTime.
+	if err := store.AppendEvent(HistoryEntry{
+		ID: "brief-1", Source: "qq", Channel: "qq:group:1", Role: "assistant", ActorID: "self", Kind: "briefing", Content: "tech briefing", Timestamp: base.Add(2*time.Hour + 10*time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AppendEvent(HistoryEntry{
+		ID: "slash-1", Source: "qq", Channel: "qq:group:1", Role: "assistant", ActorID: "self", Kind: "slash", Content: "gacha draw", Timestamp: base.Add(2*time.Hour + 20*time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AppendEvent(HistoryEntry{
+		ID: "slash-legacy-2", Source: "qq", Channel: "qq:group:1", Role: "assistant", ActorID: "self", Kind: "message", Content: "legacy slash", Timestamp: base.Add(2*time.Hour + 25*time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, err = store.LastActivityTime()
+	if err != nil {
+		t.Fatalf("LastActivityTime after briefing/slash: %v", err)
+	}
+	if !got.Equal(base) {
+		t.Fatalf("expected briefing/slash ignored, got %v want %v", got, base)
+	}
+	gotReply, err := store.LastChatReplyTime()
+	if err != nil {
+		t.Fatalf("LastChatReplyTime: %v", err)
+	}
+	if !gotReply.Equal(base) {
+		t.Fatalf("expected LastChatReplyTime=%v, got %v", base, gotReply)
+	}
+	chChat, err := store.RecentChannelChatSince("qq:group:1", base.Add(-time.Minute), 20)
+	if err != nil {
+		t.Fatalf("RecentChannelChatSince: %v", err)
+	}
+	if len(chChat) != 2 || chChat[0].ID != "a1" || chChat[1].ID != "u1" {
+		t.Fatalf("expected briefing/slash excluded from RecentChannelChatSince, got %+v", chChat)
+	}
+
+	// Self-wake event advances LastActivityTime even if the being stays silent,
+	// while LastChatReplyTime still reflects the last real external chat reply.
 	wakeTime := base.Add(3 * time.Hour)
 	if err := store.AppendEvent(HistoryEntry{
-		ID: "w1", Source: "wake", Channel: "internal", Role: "event", ActorID: "self", Kind: "wake_due", Content: "wander", Timestamp: wakeTime,
+		ID: "wander:1798470961", Source: "wake", Channel: "internal", Role: "event", ActorID: "self", Kind: "wake_due", Content: "wander", Timestamp: wakeTime,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -150,6 +189,43 @@ func TestLastActivityTimeIgnoresBystanderGroupMessages(t *testing.T) {
 	}
 	if !got.Equal(wakeTime) {
 		t.Fatalf("expected wake activity %v, got %v", wakeTime, got)
+	}
+	gotWander, err := store.LastWanderTime()
+	if err != nil || !gotWander.Equal(wakeTime) {
+		t.Fatalf("expected LastWanderTime=%v, got %v err=%v", wakeTime, gotWander, err)
+	}
+	gotReply, err = store.LastChatReplyTime()
+	if err != nil || !gotReply.Equal(base) {
+		t.Fatalf("expected internal wander not to advance LastChatReplyTime, got %v err=%v", gotReply, err)
+	}
+}
+
+func TestWorkspaceReadMindAndLegacyFallback(t *testing.T) {
+	dir := t.TempDir()
+	ws, err := NewWorkspace(dir, filepath.Join(dir, "home"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, src := ws.ReadMind(1000); got != "" || src != "" {
+		t.Fatalf("expected empty ReadMind, got %q (%q)", got, src)
+	}
+	if err := ws.WriteNote("memory/ongoing.md", "- 旧待办", false); err != nil {
+		t.Fatal(err)
+	}
+	if got := ws.ReadMindOnly(1000); got != "" {
+		t.Fatalf("ReadMindOnly must not fall back to ongoing.md, got %q", got)
+	}
+	if got, src := ws.ReadMind(1000); src != "memory/ongoing.md" || !strings.Contains(got, "旧待办") {
+		t.Fatalf("ReadMind fallback failed: got %q (%q)", got, src)
+	}
+	if err := ws.WriteNote("memory/mind.md", "- 跨年想准备动画", false); err != nil {
+		t.Fatal(err)
+	}
+	if got := ws.ReadMindOnly(1000); !strings.Contains(got, "跨年想准备动画") {
+		t.Fatalf("ReadMindOnly failed: got %q", got)
+	}
+	if got, src := ws.ReadMind(1000); src != "memory/mind.md" || !strings.Contains(got, "跨年想准备动画") {
+		t.Fatalf("ReadMind should prefer mind.md over ongoing.md: got %q (%q)", got, src)
 	}
 }
 

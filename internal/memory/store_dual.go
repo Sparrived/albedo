@@ -86,6 +86,10 @@ func (d *dualStore) RecentChannelEvents(channel string, limit int) ([]HistoryEnt
 	return d.primary.RecentChannelEvents(channel, limit)
 }
 
+func (d *dualStore) RecentChannelChatSince(channel string, since time.Time, limit int) ([]HistoryEntry, error) {
+	return d.primary.RecentChannelChatSince(channel, since, limit)
+}
+
 func (d *dualStore) ChannelEventsAfterSeq(channel string, afterSeq int64, limit int) ([]HistoryEntry, error) {
 	return d.primary.ChannelEventsAfterSeq(channel, afterSeq, limit)
 }
@@ -167,36 +171,16 @@ func (d *dualStore) SaveJob(j BackgroundJob) error {
 	return nil
 }
 
-func (d *dualStore) UpsertFeedItem(item FeedItem) (bool, error) {
-	inserted, err := d.primary.UpsertFeedItem(item)
-	if err != nil {
-		return false, err
-	}
-	if inserted {
-		_, serr := d.secondary.UpsertFeedItem(item)
-		d.warnSecondary("UpsertFeedItem", serr)
-	}
-	return inserted, nil
-}
-
-func (d *dualStore) ListFeedItems(onlyUnread bool, limit int) ([]FeedItem, error) {
-	return d.primary.ListFeedItems(onlyUnread, limit)
-}
-
-func (d *dualStore) MarkFeedRead(ids []string) error {
-	if err := d.primary.MarkFeedRead(ids); err != nil {
-		return err
-	}
-	d.warnSecondary("MarkFeedRead", d.secondary.MarkFeedRead(ids))
-	return nil
-}
-
-func (d *dualStore) CountUnreadFeed() (int, error) {
-	return d.primary.CountUnreadFeed()
-}
-
 func (d *dualStore) LastActivityTime() (time.Time, error) {
 	return d.primary.LastActivityTime()
+}
+
+func (d *dualStore) LastChatReplyTime() (time.Time, error) {
+	return d.primary.LastChatReplyTime()
+}
+
+func (d *dualStore) LastWanderTime() (time.Time, error) {
+	return d.primary.LastWanderTime()
 }
 
 func (d *dualStore) CountUserMessagesAfterSeq(channel string, afterSeq int64) (int, error) {

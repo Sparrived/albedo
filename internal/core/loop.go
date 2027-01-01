@@ -493,16 +493,11 @@ func (b *Being) runWakeTicker(ctx context.Context) {
 		}
 
 		pending, _ := b.Store.ListPendingWakes()
-		if len(due) == 0 && !hasImminentOneShotWake(pending, nowUTC, 30*time.Minute) && wanderCooldown > 0 && b.isAwakeLocalHour(nowUTC) {
-			if lastAct, lerr := b.Store.LastActivityTime(); lerr == nil && !lastAct.IsZero() && nowUTC.Sub(lastAct) >= wanderCooldown {
+		if len(due) == 0 {
+			if ok, quietMins, sinceWanderMins := b.shouldTriggerWander(nowUTC, pending, wanderCooldown); ok {
 				wanderCooldown = b.nextWanderDuration()
-				unread, _ := b.Store.CountUnreadFeed()
-				note := "有一阵子没自己动静了，现在是你自己的自由时间。"
-				if unread > 0 {
-					note += fmt.Sprintf("桌上攒了 %d 条新订阅动态，想翻翻订阅、拿起专属手机随便逛逛、上网搜点好玩的、折腾家目录、找宿主机邻居小墨串个门，或者想到什么有趣的事顺手发给临雀或群里聊两句，全随你心情！", unread)
-				} else {
-					note += "想拿起专属手机随便逛逛、上网搜点好玩的、折腾家目录、找宿主机邻居小墨串个门，或者想到什么有趣的事顺手发给临雀或群里聊两句，全随你心情！"
-				}
+				_ = b.Store.SetMeta("last_wander_at", nowUTC.Format(time.RFC3339Nano))
+				note := "外面暂时安静下来了，现在是一段只属于你自己的自由空隙。桌上有此刻的时间、各处刚才的一点动静，以及你自己记下的惦记本。想接着琢磨什么、顺手记个小念头、定个未来的自唤醒、在家目录悄悄准备点小东西，或者找临雀或群里聊两句，全随你心情；如果此刻没什么特别想干的、想安静摸鱼，直接结束什么都不做也完全自然（不必例行汇报或给自己定打卡清单）。"
 				wanderID := fmt.Sprintf("wander:%d", nowUTC.Unix())
 				b.RecordAuditEventDetail(memory.AuditEvent{
 					Category:  "wake",
@@ -510,9 +505,9 @@ func (b *Being) runWakeTicker(ctx context.Context) {
 					Channel:   "internal",
 					Target:    wanderID,
 					Status:    "ok",
-					Summary:   fmt.Sprintf("idle wander triggered (unread_feed=%d)", unread),
+					Summary:   fmt.Sprintf("quiet moment triggered (quiet=%dm, since_last=%dm)", quietMins, sinceWanderMins),
 					Timestamp: nowUTC,
-				}, map[string]any{"unread_feed": unread, "idle_minutes": int(nowUTC.Sub(lastAct).Minutes())})
+				}, map[string]any{"quiet_minutes": quietMins, "since_wander_minutes": sinceWanderMins})
 				b.Submit(Event{
 					ID:        wanderID,
 					Source:    "wake",
@@ -590,30 +585,9 @@ func (b *Being) maybeTriggerDailyConsolidation(nowUTC time.Time) {
 	if err != nil || last == today {
 		return
 	}
-	items, err := b.Store.RecentChatSince(nowUTC.Add(-24*time.Hour), 120)
-	if err != nil {
-		return
-	}
+	digest, totalMsgs := b.BuildConsolidationDigest(nowUTC, local.Location())
 	_ = b.Store.SetMeta("last_consolidated_date", today)
-	if len(items) < 4 {
-		return
-	}
-	var sb strings.Builder
-	for _, h := range items {
-		ts := h.Timestamp.In(local.Location()).Format("15:04")
-		who := h.ActorName
-		if h.Role == "assistant" {
-			who = b.Config.Name + "(你)"
-		} else if who == "" {
-			who = h.ActorID
-		}
-		body := truncate(strings.ReplaceAll(strings.TrimSpace(h.Content), "\n", " "), 160)
-		if body == "" {
-			continue
-		}
-		sb.WriteString(fmt.Sprintf("[%s | %s] %s: %s\n", ts, h.Channel, who, body))
-	}
-	if sb.Len() == 0 {
+	if digest == "" || totalMsgs < 4 {
 		return
 	}
 	b.RecordAuditEventDetail(memory.AuditEvent{
@@ -622,16 +596,16 @@ func (b *Being) maybeTriggerDailyConsolidation(nowUTC time.Time) {
 		Channel:   "internal",
 		Target:    "consolidate:" + today,
 		Status:    "ok",
-		Summary:   fmt.Sprintf("daily memory consolidation triggered (%d recent messages)", len(items)),
+		Summary:   fmt.Sprintf("daily memory consolidation triggered (%d recent messages across channels)", totalMsgs),
 		Timestamp: nowUTC,
-	}, map[string]any{"date": today, "messages": len(items)})
+	}, map[string]any{"date": today, "messages": totalMsgs})
 	b.Submit(Event{
 		ID:        "consolidate:" + today,
 		Source:    "memory",
 		Channel:   "internal",
 		Actor:     Actor{ID: "self", Name: b.Config.Name},
 		Kind:      "consolidate",
-		Content:   sb.String(),
+		Content:   digest,
 		Timestamp: nowUTC,
 	})
 }
@@ -763,8 +737,10 @@ func (b *Being) ProcessBatch(ctx context.Context, batch []Event) {
 	} else if primary.Source == "sensor:pet" {
 		addPreload("pet")
 	} else if primary.Kind == "wake_due" || primary.Kind == "consolidate" {
-		addPreload("world", "workspace", "phone", "pet")
+		addPreload("workspace", "phone", "pet")
 	}
+
+	scheduledWake := primary.Kind == "wake_due" && !strings.HasPrefix(primary.ID, "wander:")
 
 	systemPrompt := b.buildSystemPrompt()
 	messages, cacheKey := b.buildTurnMessages(batch, now, partnerTurn, includeWorkContext, preloadedGroupList)
@@ -790,6 +766,7 @@ func (b *Being) ProcessBatch(ctx context.Context, batch []Event) {
 		TriggerActorID:  primary.Actor.ID,
 		TriggerIsMaster: allMaster,
 		DirectTrigger:   directTrigger,
+		ScheduledWake:   scheduledWake,
 		AddressedTurn:   anyAddressed,
 		PartnerTurn:     partnerTurn,
 		TriggerActors:   humanActors,
@@ -1260,7 +1237,7 @@ func (b *Being) buildSystemPrompt() string {
 
 	// Keep the entire system prompt 100% static across turns, channels, and event sources
 	// (SOUL -> static env -> MEMORY) so upstream KV/prompt caches stay warm across minutes/hours.
-	// Volatile state (timestamps, portrait catalog, pending wakes, $HOME overview, unread feed)
+	// Volatile state (timestamps, portrait catalog, pending wakes, mind note, desk horizon, $HOME overview)
 	// is injected strictly in the triggering user message tail instead.
 	var env strings.Builder
 	env.WriteString("# 基本环境\n")
@@ -1330,11 +1307,17 @@ func (b *Being) buildTurnMessages(
 	var eventMedia []llm.ContentPart
 	nowStamp := now.Format("2006-01-02 15:04 (Mon)")
 
+	isWander := primary.Kind == "wake_due" && strings.HasPrefix(primary.ID, "wander:")
+
 	switch primary.Kind {
 	case "consolidate":
-		textBuf.WriteString(fmt.Sprintf("[每日静默记忆整理 | 时间=%s]\n以下是过去 24 小时真实发生过的聊天摘要。请安静翻看：\n- 如有真正值得长期记住的新事实、重要约定、群友或临雀的新变化，用 memory_read / memory_write 精炼更新到 MEMORY.md 或 memory/people/*.md；\n- 顺手清理已完成的 memory/ongoing.md 条目；\n- 如果今天只是普通闲聊没什么必须沉淀的，直接结束即可；现在是深夜静默整理，不需要向任何 QQ 通道发消息。\n\n%s", nowStamp, primary.Content))
+		textBuf.WriteString(fmt.Sprintf("[每日静默记忆整理 | 时间=%s]\n以下是过去 24 小时各通道真实聊天摘选。请安静翻看：\n- 如有真正值得长期记住的新事实、重要约定、群友或临雀的新变化，用 memory_read / memory_write 精炼更新到 MEMORY.md 或 memory/people/*.md；\n- 顺手整理你的惦记本 memory/mind.md（划掉已完成或不再挂念的条目，若旧的 memory/ongoing.md 还有值得留着的也可以迁过来并清理陈旧项）；\n- 如果对照今天的日期或昨天的对话，心里冒出白天想悄悄准备、跟进或提前约好时间的事，可以随手记进 memory/mind.md，或用 schedule_wake 给自己定一个白天合适时间的自唤醒；\n- 现在是深夜，不要向任何 QQ 通道发消息打扰大家；如果今天没什么必须沉淀或惦记的，直接安静结束即可。\n\n%s", nowStamp, primary.Content))
 	case "wake_due":
-		textBuf.WriteString(fmt.Sprintf("[自唤醒到点 | 时间=%s | 通道=%s]\n你之前给自己留下的备忘：%s", nowStamp, primary.Channel, primary.Content))
+		if isWander {
+			textBuf.WriteString(fmt.Sprintf("[独处空隙 | 时间=%s]\n%s", nowStamp, primary.Content))
+		} else {
+			textBuf.WriteString(fmt.Sprintf("[自唤醒到点 | 时间=%s | 通道=%s]\n你之前给自己留下的备忘：%s", nowStamp, primary.Channel, primary.Content))
+		}
 	case "job_done":
 		label := "后台命令已完成"
 		if primary.Actor.Name == "spawn_task" || primary.Actor.Name == "generate_image" {
@@ -1439,10 +1422,22 @@ func (b *Being) buildTurnMessages(
 			dynSections = append(dynSections, strings.TrimSpace(wb.String()))
 		}
 	}
-	if includeWorkContext {
-		if unread, err := b.Store.CountUnreadFeed(); err == nil && unread > 0 {
-			dynSections = append(dynSections, fmt.Sprintf("[世界动态桌面] 桌上多了 %d 条未读订阅内容（可用 call_extension 调用 browse_world_feed 翻翻看，也可用 manage_subscriptions 调整订阅源）。", unread))
+	if isWander || primary.Kind == "consolidate" {
+		dynSections = append(dynSections, FormatTemporalHorizon(now))
+	}
+	if isWander {
+		if warmth := b.BuildSocialWarmthSnapshot(now); warmth != "" {
+			dynSections = append(dynSections, warmth)
 		}
+	}
+	if isWander || primary.Kind == "consolidate" {
+		if mind, src := b.Workspace.ReadMind(2000); mind != "" {
+			dynSections = append(dynSections, fmt.Sprintf("[你的惦记本 (%s)]\n%s", src, mind))
+		}
+	} else if mind := b.Workspace.ReadMindOnly(1200); mind != "" {
+		dynSections = append(dynSections, "[你的惦记本 (memory/mind.md)]\n"+mind)
+	}
+	if includeWorkContext {
 		if notes := b.Workspace.ListNotes(); len(notes) > 0 {
 			dynSections = append(dynSections, "[记忆与技能文件]\n- "+strings.Join(notes, "\n- "))
 		}

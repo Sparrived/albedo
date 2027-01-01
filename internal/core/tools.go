@@ -27,6 +27,7 @@ type TurnContext struct {
 	TriggerActorID  string
 	TriggerIsMaster bool     // strictly true only when every triggering event in the batch came from Master
 	DirectTrigger   bool     // true when replying inside a direct or active conversation on TriggerChannel
+	ScheduledWake   bool     // true when triggered by an explicit self-scheduled wake (not idle wander)
 	AddressedTurn   bool     // true when at least one triggering event explicitly addressed the being
 	PartnerTurn     bool     // true when addressed OR continuing with an active conversation partner
 	TriggerActors   []string // human actor IDs in the triggering batch

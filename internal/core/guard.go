@@ -418,6 +418,22 @@ func (g *Guard) AllowSend(targetChannel string, inConversation bool, now time.Ti
 	return true, ""
 }
 
+// AllowScheduledSend checks whether an explicit self-scheduled wake may send to targetChannel.
+// It still strictly honors group hush requests, but decouples deliberate pre-scheduled wakes
+// (such as countdowns or promised reminders) from ambient glance cooldowns and hourly quotas.
+func (g *Guard) AllowScheduledSend(targetChannel string, now time.Time) (bool, string) {
+	if !strings.Contains(targetChannel, ":group:") {
+		return true, ""
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	st := g.stateLocked(targetChannel)
+	if now.Before(st.hushUntil) {
+		return false, "该群近期要求安静一会儿，先不主动发言"
+	}
+	return true, ""
+}
+
 // RecordProactiveGroupSend logs an unprompted group send in the sliding hourly window.
 func (g *Guard) RecordProactiveGroupSend(targetChannel string, now time.Time) {
 	if !strings.Contains(targetChannel, ":group:") {
@@ -428,6 +444,37 @@ func (g *Guard) RecordProactiveGroupSend(targetChannel string, now time.Time) {
 	st := g.stateLocked(targetChannel)
 	st.proactiveTimes = append(st.proactiveTimes, now)
 	st.lastProactiveAt = now
+}
+
+// RecordScheduledGroupSend updates the last proactive send timestamp after a scheduled wake
+// speaks in a group so ambient glances politely cool down afterward without counting against
+// or being blocked by prior ambient glances.
+func (g *Guard) RecordScheduledGroupSend(targetChannel string, now time.Time) {
+	if !strings.Contains(targetChannel, ":group:") {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	st := g.stateLocked(targetChannel)
+	st.lastProactiveAt = now
+}
+
+// HasAnyActiveWindow reports whether any group currently has an open global or partner
+// conversation window, so background quiet-moment turns avoid firing mid-conversation.
+func (g *Guard) HasAnyActiveWindow(now time.Time) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for _, st := range g.grp {
+		if now.Before(st.activeUntil) {
+			return true
+		}
+		for _, until := range st.partnerActiveUntil {
+			if now.Before(until) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (g *Guard) proactiveAllowedLocked(st *groupState, now time.Time) bool {

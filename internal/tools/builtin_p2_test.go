@@ -20,7 +20,6 @@ import (
 	"github.com/Sparrived/albedo/internal/core"
 	"github.com/Sparrived/albedo/internal/llm"
 	"github.com/Sparrived/albedo/internal/memory"
-	"github.com/Sparrived/albedo/internal/sensor"
 	"github.com/Sparrived/albedo/internal/tools"
 )
 
@@ -96,12 +95,7 @@ func TestSendMessagePersistsMediaJSONAndMemoryReadQueryFilters(t *testing.T) {
 		t.Fatalf("unexpected filtered memory_read output: %q", mres.Output)
 	}
 
-	// 3. ParseFeedXML rejects HTML error/redirect pages clearly
-	if _, err := sensor.ParseFeedXML("NASA APOD", []byte("<!doctype html><html><body>Moved</body></html>")); err == nil || !strings.Contains(err.Error(), "HTML") {
-		t.Fatalf("expected clear HTML rejection error, got %v", err)
-	}
-
-	// 4. search_history with has_media=true returns persisted image paths directly
+	// 3. search_history with has_media=true returns persisted image paths directly
 	shArgs, _ := json.Marshal(map[string]any{"channel": "qq:group:100", "has_media": true})
 	shRes := being.Tools.Execute(context.Background(), tc, "search_history", string(shArgs))
 	if shRes.IsError || !strings.Contains(shRes.Output, "test_out.png") {
@@ -141,12 +135,17 @@ func TestLoadToolsAndCallExtensionEnforcesExclusions(t *testing.T) {
 	for _, d := range being.Tools.DefinitionsFor(nil) {
 		eagerNames[d.Function.Name] = true
 	}
-	for _, expectedEager := range []string{"send_message", "load_tools", "call_extension", "read_image", "generate_image"} {
+	for _, expectedEager := range []string{"send_message", "load_tools", "call_extension", "read_image", "generate_image", "schedule_wake", "cancel_wake"} {
 		if !eagerNames[expectedEager] {
 			t.Fatalf("expected %q to be eager, got %v", expectedEager, eagerNames)
 		}
 	}
-	for _, expectedDeferred := range []string{"file_read", "file_write", "watch_video", "browse_world_feed", "schedule_wake"} {
+	for _, removed := range []string{"browse_world_feed", "manage_subscriptions"} {
+		if eagerNames[removed] {
+			t.Fatalf("expected removed RSS tool %q not to be registered", removed)
+		}
+	}
+	for _, expectedDeferred := range []string{"file_read", "file_write", "watch_video", "manage_meme", "send_briefing"} {
 		if eagerNames[expectedDeferred] {
 			t.Fatalf("expected %q to be deferred, not eager", expectedDeferred)
 		}
@@ -155,7 +154,7 @@ func TestLoadToolsAndCallExtensionEnforcesExclusions(t *testing.T) {
 	tc := &core.TurnContext{
 		Being:          being,
 		TriggerChannel: "qq:private:10001",
-		ExcludedTools:  map[string]bool{"send_message": true, "schedule_wake": true},
+		ExcludedTools:  map[string]bool{"send_message": true, "schedule_wake": true, "manage_meme": true},
 	}
 
 	// 1. load_tools returns full JSON schema spec without exposing excluded tools.
@@ -163,11 +162,11 @@ func TestLoadToolsAndCallExtensionEnforcesExclusions(t *testing.T) {
 	if ltRes.IsError {
 		t.Fatalf("load_tools failed: %s", ltRes.Output)
 	}
-	if !strings.Contains(ltRes.Output, "file_write") || !strings.Contains(ltRes.Output, "browse_world_feed") {
+	if !strings.Contains(ltRes.Output, "file_write") || !strings.Contains(ltRes.Output, "send_briefing") {
 		t.Fatalf("expected disclosed specs for workspace and world, got %q", ltRes.Output)
 	}
-	if strings.Contains(ltRes.Output, "schedule_wake") {
-		t.Fatalf("expected excluded tool schedule_wake to be filtered out of spec, got %q", ltRes.Output)
+	if strings.Contains(ltRes.Output, "manage_meme") {
+		t.Fatalf("expected excluded tool manage_meme to be filtered out of spec, got %q", ltRes.Output)
 	}
 
 	// 2. call_extension invokes deferred file_write and file_read cleanly.

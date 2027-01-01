@@ -39,7 +39,7 @@
                         ▼                       ▼                       ▼                       ▼
                [ $HOME 工作区 ]         [ 网络与世界感知 ]       [ 视觉 / 文档 / 绘图 ]     [ 外部 MCP 桥接 ]
                bash / file_* /         web_search / fetch /     read_image / doc /      Browser (Playwright)
-               background_exec         RSS & Atom Feeds         generate_image + 立绘库  Hermes 宿主机协作
+               background_exec         Poll / Webhook           generate_image + 立绘库  Hermes 宿主机协作
 ```
 
 ---
@@ -49,7 +49,7 @@
 ### 1. 统一事件驱动内核 (`internal/core`)
 - **单一 Event Primitive**：无论来自 QQ 的群聊/私聊消息、戳一戳、`schedule_wake` 到点唤醒、耗时命令 `background_exec` 结束回调，还是外部 `sensor` 触发的 `world_change`，全部归约成同一套 `core.Event`。
 - **防抖合并与单写者循环**：同通道短时连发消息自动聚合防抖；长任务执行期间堆积的同通道消息在醒来时自动合并，避免“攒了一堆后疯狂刷屏”。
-- **有机节律**：支持空闲时间自动触发的“闲逛漫游”（`idle_wander_hours`，跳过深夜时段并带随机抖动）以及每日凌晨的静默记忆整理（`consolidate_hour`）。
+- **有机节律**：支持按“自我独处间隔 + 对话静默间隙”触发的自由独处空隙（`idle_wander_hours` / `wander_quiet_minutes`，跳过深夜并带随机抖动，醒来时自带时间地平线、各处近期余温与个人惦记本 `memory/mind.md`）以及每日凌晨的分通道采样记忆整理（`consolidate_hour`）。
 
 ### 2. 自然拟真的注意力门控 (`internal/core/guard.go`)
 不做机械的“逢消息必回”或“概率随机插嘴”，而是模拟真人在群聊里的注意状态：
@@ -59,7 +59,7 @@
 
 ### 3. File-First 透明记忆与纯 Go 归档 (`internal/memory`)
 - **明文人格与笔记**：`SOUL.md`、`MEMORY.md`、`memory/*`、`skills/*` 全部以标准 Markdown 存储，随时可查阅、可编辑、可版本管理。
-- **零 CGO SQLite 持久化**：使用纯 Go `modernc.org/sqlite` 驱动 `state.db`，完整支持 **FTS5 全文检索 + 中文子串回退**（`search_history`），同时持久化保存自唤醒计划与 RSS 订阅状态。
+- **零 CGO SQLite / PostgreSQL 持久化**：支持 SQLite（纯 Go `modernc.org/sqlite` + FTS5）与 PostgreSQL，完整支持全文检索与中文子串回退（`search_history`），同时持久化保存自唤醒计划与审计轨迹。
 
 ### 4. 零耦合通道与原生 QQ 交互 (`internal/channel/napcat`)
 - OneBot v11 / NapCat 适配器与核心完全解耦，支持本地终端 `cli` 通道无缝切换。
@@ -78,7 +78,7 @@
 | **本地算力与文件** | `bash`, `background_exec`, `file_read`, `file_write`, `file_list` | 在受控的 `$HOME` 内运行 Python/Shell 脚本、后台异步长任务与文件管理 |
 | **记忆与节律** | `memory_read`, `memory_write`, `search_history`, `schedule_wake`, `cancel_wake` | 读写个人记忆、检索过往归档、自主预约未来唤醒时间 |
 | **文档与多模态** | `read_document`, `read_image`, `generate_image`, `manage_portraits` | 直读 PDF / Word / Excel / PPT / Markdown / CSV / JSON；识图、生图并自动关联人物立绘参考库保持画风一致 |
-| **互联网与订阅** | `web_search`, `web_fetch`, `manage_subscriptions`, `browse_world_feed` | 支持 Tavily / SearXNG / DuckDuckGo 搜索、网页正文抓取，以及自主增删和翻看 RSS / Atom / GitHub Releases |
+| **互联网与网络** | `web_search`, `web_fetch` | 支持 Tavily / SearXNG / DuckDuckGo 并发搜索与网页正文定向抓取 |
 | **QQ 原生操作** | `qq_action`, `send_message` | 群成员/群文件/合并转发读取、点赞与多模态消息发送 |
 | **MCP 浏览器** | `mcp/browser_mcp.py` | 基于 Playwright 的无头/持久上下文真实浏览器，支持页面快照编号、批量操作与截图 |
 | **MCP 宿主机桥** | `mcp/hermes_mcp.py` | 连接宿主机运维伙伴（小墨 / Hermes），支持异步任务派发与带熔断节流的日常串门聊天 |
@@ -97,7 +97,7 @@ albedo/
 │   ├── llm/                 # AMKR 原生客户端、SSE 流式聚合与 Task 自动同步
 │   ├── mcp/                 # 标准输入输出 & Streamable HTTP MCP 客户端
 │   ├── memory/              # Workspace Markdown 管理、表情包缓存与 SQLite FTS5 存储
-│   ├── sensor/              # HTTP Diff 轮询、Webhook 接收器与 RSS/Atom Feed 抓取器
+│   ├── sensor/              # HTTP Diff 轮询、Webhook 接收器与快讯抓取器
 │   └── tools/               # 全部内置工具实现（文件、Shell、多格式文档、图像、网络与 QQ）
 ├── mcp/
 │   ├── browser_mcp.py       # Playwright 浏览器自动化 MCP 服务

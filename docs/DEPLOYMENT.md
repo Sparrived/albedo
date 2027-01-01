@@ -82,8 +82,7 @@ flowchart LR
         ├── sticker_captions.json # 表情包 SHA-256 视觉描述缓存
         ├── media_cache/          # 群聊图片/表情本地缓存（自动限额 500MB / 7天清理）
         ├── memory/
-        │   ├── ongoing.md
-        │   ├── subscriptions.yaml # RSS/Atom 订阅列表
+        │   ├── mind.md           # 伙伴自己维护的轻量「惦记本」（临时念头/想悄悄准备的事）
         │   └── people/
         ├── skills/               # 伙伴自建技能/笔记
         ├── assets/
@@ -170,6 +169,7 @@ loop:
   glance_min_messages: 5
   glance_cooldown_seconds: 180
   idle_wander_hours: 3
+  wander_quiet_minutes: 15
   consolidate_hour: 3
 
 guard:
@@ -234,12 +234,11 @@ mcp:
 sensors:
   webhook_listen: "127.0.0.1:8930"
   webhook_secret: "${ALBEDO_WEBHOOK_SECRET}"
-  feed_poll_minutes: 120
   tavily_api_key: "${ALBEDO_TAVILY_API_KEY}"
   search_endpoint: ""
   polls: []
 
-# 可选：被动记忆（events / meme_* / wakes / jobs / feed_items / kv / sticker_captions / audit_*）存储后端
+# 可选：被动记忆（events / meme_* / wakes / jobs / kv / sticker_captions / audit_*）存储后端
 # 主动记忆（SOUL.md / MEMORY.md / memory/* / skills/*）始终保留本地 Markdown。
 # 渐进迁移顺序：sqlite -> dual(read_backend: sqlite) -> dual(read_backend: postgres) -> postgres
 storage:
@@ -439,7 +438,7 @@ docker exec albedo albedo audit events -config /app/data/yuebai/config.yaml -cat
 docker exec albedo albedo audit trace -config /app/data/yuebai/config.yaml -id <trace_id> -full
 ```
 
-- **热更新人设与记忆**：直接编辑 `data/yuebai/SOUL.md`、`data/yuebai/MEMORY.md`、`data/yuebai/memory/subscriptions.yaml`，下一轮对话自动读取，**无需重启容器**。
+- **热更新人设与记忆**：直接编辑 `data/yuebai/SOUL.md`、`data/yuebai/MEMORY.md`、`data/yuebai/memory/mind.md`，下一轮对话自动读取，**无需重启容器**。
 - **缓存自动回收**：`albedo` 启动时及每 6 小时自动清理 `media_cache/`（7 天 / 500 MB 上限）与 `home/generated/`（30 天 / 500 MB 上限），无需手动清盘。
 
 ### 数据备份建议
@@ -464,5 +463,4 @@ cp -a /root/albedo/data/yuebai/{config.yaml,SOUL.md,MEMORY.md,memory,skills,asse
 | 语音消息只显示 `[语音消息]` 占位 | 日志出现 `voice: get_record failed` 或 `voice: converted file unreadable`：NapCat 解码出的 MP3 要能被 albedo 读到，需让 `get_record` 返回的文件路径在 albedo 侧可访问（如把 NapCat 的临时目录共享挂载进 albedo 容器） |
 | 手机工具报“手机暂时离线” | 确认手机 Wi-Fi 与服务器同网段、`ALBEDO_PHONE_ADB_TARGET` IP 未变；手机重启后需重新插线执行 `adb tcpip 5555` |
 | 图鉴卡片部分生僻字/符号显示方框 | 确认 `mcp/gacha/assets/` 下已放置完整中文字体（如 `LXGWWenKai-Medium.ttf`）并重建 `gacha-mcp` |
-| 世界订阅轮询报 `WARN world feed poll finished with errors` | 查看日志中的 `details=` 字段，排查对应订阅源是否失效（HTML 重定向）或触发限流（HTTP 429），编辑 `data/yuebai/memory/subscriptions.yaml` 替换即可 |
 | 群里回复或后台任务偏慢 | 检查 `turn finished` 日志的 `llm_ms` vs `tool_ms`：若 `llm_ms` 占大头，可在 AMKR 下调 `response_generate` 思考档位，并给 `task_worker` 绑定更快的工具调用模型 |

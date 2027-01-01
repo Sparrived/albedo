@@ -82,18 +82,6 @@ CREATE TABLE IF NOT EXISTS jobs (
 	ended_at   TEXT NOT NULL DEFAULT ''
 );
 
-CREATE TABLE IF NOT EXISTS feed_items (
-	id           TEXT PRIMARY KEY,
-	source       TEXT NOT NULL,
-	title        TEXT NOT NULL,
-	link         TEXT NOT NULL DEFAULT '',
-	summary      TEXT NOT NULL DEFAULT '',
-	published_at TEXT NOT NULL DEFAULT '',
-	fetched_at   TEXT NOT NULL,
-	seen         INTEGER NOT NULL DEFAULT 0
-);
-CREATE INDEX IF NOT EXISTS idx_feed_seen_fetched ON feed_items(seen, fetched_at DESC);
-
 CREATE TABLE IF NOT EXISTS kv (
 	k TEXT PRIMARY KEY,
 	v TEXT NOT NULL
@@ -434,6 +422,38 @@ func (s *sqliteStore) SearchHistoryWithOptions(opts HistorySearchOptions) ([]His
 	return scanSQLiteHistory(rows)
 }
 
+func (s *sqliteStore) RecentChannelChatSince(channel string, since time.Time, limit int) ([]HistoryEntry, error) {
+	if limit <= 0 {
+		limit = 40
+	}
+	if limit > 300 {
+		limit = 300
+	}
+	rows, err := s.db.Query(
+		`SELECT seq, id, source, channel, role, actor_id, actor_name, kind, content, media_json, ts
+		 FROM events
+		 WHERE channel = ?
+		   AND role IN ('user', 'assistant')
+		   AND kind NOT IN ('briefing', 'slash')
+		   AND id NOT LIKE 'slash-%'
+		   AND ts >= ?
+		 ORDER BY seq DESC LIMIT ?`,
+		channel, since.UTC().Format(time.RFC3339Nano), limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items, err := scanSQLiteHistory(rows)
+	if err != nil {
+		return nil, err
+	}
+	for i, j := 0, len(items)-1; i < j; i, j = i+1, j-1 {
+		items[i], items[j] = items[j], items[i]
+	}
+	return items, nil
+}
+
 func (s *sqliteStore) RecentChatSince(since time.Time, limit int) ([]HistoryEntry, error) {
 	if limit <= 0 || limit > 300 {
 		limit = 120
@@ -441,7 +461,10 @@ func (s *sqliteStore) RecentChatSince(since time.Time, limit int) ([]HistoryEntr
 	rows, err := s.db.Query(
 		`SELECT seq, id, source, channel, role, actor_id, actor_name, kind, content, media_json, ts
 		 FROM events
-		 WHERE role IN ('user', 'assistant') AND ts >= ?
+		 WHERE role IN ('user', 'assistant')
+		   AND kind NOT IN ('briefing', 'slash')
+		   AND id NOT LIKE 'slash-%'
+		   AND ts >= ?
 		 ORDER BY seq DESC LIMIT ?`,
 		since.UTC().Format(time.RFC3339Nano), limit,
 	)
@@ -665,91 +688,62 @@ func (s *sqliteStore) SaveJob(j BackgroundJob) error {
 	return err
 }
 
-func (s *sqliteStore) UpsertFeedItem(item FeedItem) (bool, error) {
-	if item.FetchedAt.IsZero() {
-		item.FetchedAt = time.Now().UTC()
-	}
-	pub := ""
-	if !item.PublishedAt.IsZero() {
-		pub = item.PublishedAt.UTC().Format(time.RFC3339)
-	}
-	seenInt := 0
-	if item.Seen {
-		seenInt = 1
-	}
-	res, err := s.db.Exec(
-		`INSERT OR IGNORE INTO feed_items (id, source, title, link, summary, published_at, fetched_at, seen)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		item.ID, item.Source, item.Title, item.Link, item.Summary, pub, item.FetchedAt.UTC().Format(time.RFC3339Nano), seenInt,
-	)
-	if err != nil {
-		return false, err
-	}
-	n, _ := res.RowsAffected()
-	return n > 0, nil
-}
-
-func (s *sqliteStore) ListFeedItems(onlyUnread bool, limit int) ([]FeedItem, error) {
-	if limit <= 0 || limit > 40 {
-		limit = 15
-	}
-	query := `SELECT id, source, title, link, summary, published_at, fetched_at, seen FROM feed_items`
-	if onlyUnread {
-		query += ` WHERE seen = 0`
-	}
-	query += ` ORDER BY fetched_at DESC LIMIT ?`
-	rows, err := s.db.Query(query, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []FeedItem
-	for rows.Next() {
-		var it FeedItem
-		var pubStr, fetchStr string
-		var seenInt int
-		if err := rows.Scan(&it.ID, &it.Source, &it.Title, &it.Link, &it.Summary, &pubStr, &fetchStr, &seenInt); err != nil {
-			return nil, err
-		}
-		if pubStr != "" {
-			it.PublishedAt = parseSQLiteTime(pubStr)
-		}
-		it.FetchedAt = parseSQLiteTime(fetchStr)
-		it.Seen = seenInt != 0
-		out = append(out, it)
-	}
-	return out, rows.Err()
-}
-
-func (s *sqliteStore) MarkFeedRead(ids []string) error {
-	if len(ids) == 0 {
-		return nil
-	}
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	for _, id := range ids {
-		if _, err := tx.Exec(`UPDATE feed_items SET seen = 1 WHERE id = ?`, id); err != nil {
-			return err
-		}
-	}
-	return tx.Commit()
-}
-
-func (s *sqliteStore) CountUnreadFeed() (int, error) {
-	var n int
-	err := s.db.QueryRow(`SELECT COUNT(*) FROM feed_items WHERE seen = 0`).Scan(&n)
-	return n, err
-}
-
 func (s *sqliteStore) LastActivityTime() (time.Time, error) {
 	var tsStr string
-	err := s.db.QueryRow(`SELECT ts FROM events WHERE role = 'assistant' OR source IN ('wake', 'job') ORDER BY seq DESC LIMIT 1`).Scan(&tsStr)
+	err := s.db.QueryRow(
+		`SELECT ts FROM events
+		 WHERE (role = 'assistant' AND kind NOT IN ('briefing', 'slash') AND id NOT LIKE 'slash-%')
+		    OR source IN ('wake', 'job')
+		 ORDER BY seq DESC LIMIT 1`,
+	).Scan(&tsStr)
 	if err == sql.ErrNoRows {
-		err = s.db.QueryRow(`SELECT ts FROM events ORDER BY seq DESC LIMIT 1`).Scan(&tsStr)
+		err = s.db.QueryRow(
+			`SELECT ts FROM events
+			 WHERE kind NOT IN ('briefing', 'slash') AND id NOT LIKE 'slash-%'
+			 ORDER BY seq DESC LIMIT 1`,
+		).Scan(&tsStr)
 	}
+	if err == sql.ErrNoRows {
+		return time.Time{}, nil
+	}
+	if err != nil {
+		return time.Time{}, err
+	}
+	t, err := time.Parse(time.RFC3339Nano, tsStr)
+	if err != nil {
+		t, err = time.Parse(time.RFC3339, tsStr)
+	}
+	return t, err
+}
+
+func (s *sqliteStore) LastChatReplyTime() (time.Time, error) {
+	var tsStr string
+	err := s.db.QueryRow(
+		`SELECT ts FROM events
+		 WHERE role = 'assistant'
+		   AND channel != '' AND channel != 'internal'
+		   AND kind NOT IN ('briefing', 'slash')
+		   AND id NOT LIKE 'slash-%'
+		 ORDER BY seq DESC LIMIT 1`,
+	).Scan(&tsStr)
+	if err == sql.ErrNoRows {
+		return time.Time{}, nil
+	}
+	if err != nil {
+		return time.Time{}, err
+	}
+	t, err := time.Parse(time.RFC3339Nano, tsStr)
+	if err != nil {
+		t, err = time.Parse(time.RFC3339, tsStr)
+	}
+	return t, err
+}
+
+func (s *sqliteStore) LastWanderTime() (time.Time, error) {
+	var tsStr string
+	err := s.db.QueryRow(
+		`SELECT ts FROM events WHERE id LIKE 'wander:%' ORDER BY seq DESC LIMIT 1`,
+	).Scan(&tsStr)
 	if err == sql.ErrNoRows {
 		return time.Time{}, nil
 	}

@@ -65,18 +65,6 @@ type BackgroundJob struct {
 	EndedAt   time.Time
 }
 
-// FeedItem is one entry fetched from the being's subscribed RSS/Atom feeds.
-type FeedItem struct {
-	ID          string
-	Source      string
-	Title       string
-	Link        string
-	Summary     string
-	PublishedAt time.Time
-	FetchedAt   time.Time
-	Seen        bool
-}
-
 // StoreOptions controls which storage backend(s) back a memory.Store.
 type StoreOptions struct {
 	Backend           string // "sqlite" (default) | "dual" | "postgres"
@@ -94,6 +82,7 @@ type storeBackend interface {
 	AppendEvent(e HistoryEntry) error
 	UpdateEventStickerCaption(eventID, stickerPath, caption string) error
 	RecentChannelEvents(channel string, limit int) ([]HistoryEntry, error)
+	RecentChannelChatSince(channel string, since time.Time, limit int) ([]HistoryEntry, error)
 	ChannelEventsAfterSeq(channel string, afterSeq int64, limit int) ([]HistoryEntry, error)
 	SearchHistoryWithOptions(opts HistorySearchOptions) ([]HistoryEntry, error)
 	RecentChatSince(since time.Time, limit int) ([]HistoryEntry, error)
@@ -105,11 +94,9 @@ type storeBackend interface {
 	ClaimDueWakes(now time.Time) ([]Wake, error)
 	CountWakesSince(since time.Time) (int, error)
 	SaveJob(j BackgroundJob) error
-	UpsertFeedItem(item FeedItem) (bool, error)
-	ListFeedItems(onlyUnread bool, limit int) ([]FeedItem, error)
-	MarkFeedRead(ids []string) error
-	CountUnreadFeed() (int, error)
 	LastActivityTime() (time.Time, error)
+	LastChatReplyTime() (time.Time, error)
+	LastWanderTime() (time.Time, error)
 	CountUserMessagesAfterSeq(channel string, afterSeq int64) (int, error)
 	UserMessagesAfterSeq(channel string, afterSeq int64, limit int) ([]HistoryEntry, error)
 	LatestChannelUserMessageTime(channel string) (time.Time, int64, error)
@@ -307,6 +294,12 @@ func (s *Store) RecentChannelEvents(channel string, limit int) ([]HistoryEntry, 
 	return s.backend.RecentChannelEvents(channel, limit)
 }
 
+// RecentChannelChatSince returns up to limit real chat messages in one channel since the given time,
+// ordered chronologically and excluding automated zero-LLM briefings and slash fast-path replies.
+func (s *Store) RecentChannelChatSince(channel string, since time.Time, limit int) ([]HistoryEntry, error) {
+	return s.backend.RecentChannelChatSince(channel, since, limit)
+}
+
 // ChannelEventsAfterSeq returns up to limit events for one channel strictly after afterSeq in chronological order.
 func (s *Store) ChannelEventsAfterSeq(channel string, afterSeq int64, limit int) ([]HistoryEntry, error) {
 	return s.backend.ChannelEventsAfterSeq(channel, afterSeq, limit)
@@ -442,31 +435,22 @@ func EncodeMedia(v any) string {
 	return string(b)
 }
 
-// UpsertFeedItem inserts a feed item if unseen by ID. Returns true when newly inserted.
-func (s *Store) UpsertFeedItem(item FeedItem) (bool, error) {
-	return s.backend.UpsertFeedItem(item)
-}
-
-// ListFeedItems returns unread or recent feed items ordered newest first.
-func (s *Store) ListFeedItems(onlyUnread bool, limit int) ([]FeedItem, error) {
-	return s.backend.ListFeedItems(onlyUnread, limit)
-}
-
-// MarkFeedRead marks the specified feed item IDs as read.
-func (s *Store) MarkFeedRead(ids []string) error {
-	return s.backend.MarkFeedRead(ids)
-}
-
-// CountUnreadFeed returns how many unread world feed items are waiting on the desk.
-func (s *Store) CountUnreadFeed() (int, error) {
-	return s.backend.CountUnreadFeed()
-}
-
 // LastActivityTime returns the timestamp of the being's own most recent activity
-// (an outgoing reply, a self-wake / wander turn, or a completed background job).
-// Bystander group messages that did not involve the being do not reset idle wander.
+// (a real outgoing reply, a self-wake / wander turn, or a completed background job).
+// Bystander group messages, zero-LLM briefings, and slash fast-path replies do not reset idle timers.
 func (s *Store) LastActivityTime() (time.Time, error) {
 	return s.backend.LastActivityTime()
+}
+
+// LastChatReplyTime returns the timestamp of the being's most recent real conversational reply
+// on an external channel (excluding zero-LLM briefings and slash fast-path replies).
+func (s *Store) LastChatReplyTime() (time.Time, error) {
+	return s.backend.LastChatReplyTime()
+}
+
+// LastWanderTime returns the timestamp of the most recent recorded wander event, if any.
+func (s *Store) LastWanderTime() (time.Time, error) {
+	return s.backend.LastWanderTime()
 }
 
 // CountUserMessagesAfterSeq counts persisted user chat messages in channel with seq > afterSeq.

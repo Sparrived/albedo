@@ -14,43 +14,6 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// Subscription defines one RSS/Atom/GitHub feed the being follows on her own.
-type Subscription struct {
-	Name string   `yaml:"name"`
-	URL  string   `yaml:"url"`
-	Tags []string `yaml:"tags,omitempty"`
-}
-
-type subscriptionsFile struct {
-	Subscriptions []Subscription `yaml:"subscriptions"`
-}
-
-// LoadSubscriptions reads memory/subscriptions.yaml (returns empty slice if absent).
-func (w *Workspace) LoadSubscriptions() ([]Subscription, error) {
-	path := filepath.Join(w.DataDir, "memory", "subscriptions.yaml")
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	var doc subscriptionsFile
-	if err := yaml.Unmarshal(raw, &doc); err != nil {
-		return nil, err
-	}
-	return doc.Subscriptions, nil
-}
-
-// SaveSubscriptions atomically persists memory/subscriptions.yaml.
-func (w *Workspace) SaveSubscriptions(subs []Subscription) error {
-	raw, err := yaml.Marshal(subscriptionsFile{Subscriptions: subs})
-	if err != nil {
-		return err
-	}
-	return w.WriteNote("memory/subscriptions.yaml", string(raw), false)
-}
-
 // Workspace manages a Being's transparent Markdown memory files and home overview.
 type Workspace struct {
 	DataDir string
@@ -99,6 +62,51 @@ func (w *Workspace) ReadCoreMemory(maxChars int) string {
 		}
 	}
 	return text
+}
+
+// ReadMindOnly returns memory/mind.md (truncated cleanly to maxChars runes) if present and non-empty.
+// Does not fall back to legacy memory/ongoing.md so casual chat turns stay lean until mind.md is authored.
+func (w *Workspace) ReadMindOnly(maxChars int) string {
+	b, err := os.ReadFile(filepath.Join(w.DataDir, "memory", "mind.md"))
+	if err != nil {
+		return ""
+	}
+	text := strings.TrimSpace(string(b))
+	if text == "" {
+		return ""
+	}
+	if maxChars > 0 {
+		runes := []rune(text)
+		if len(runes) > maxChars {
+			text = string(runes[:maxChars]) + "\n...（惦记本较长已截断，建议划掉已完成或不再挂念的条目保持精简）"
+		}
+	}
+	return text
+}
+
+// ReadMind returns the being's lightweight self-authored intentions/working-mind note
+// (memory/mind.md, falling back to legacy memory/ongoing.md if mind.md does not exist yet),
+// truncated cleanly to maxChars runes. Returns ("", "") when neither has content.
+func (w *Workspace) ReadMind(maxChars int) (content string, source string) {
+	candidates := []string{"memory/mind.md", "memory/ongoing.md"}
+	for _, rel := range candidates {
+		b, err := os.ReadFile(filepath.Join(w.DataDir, filepath.FromSlash(rel)))
+		if err != nil {
+			continue
+		}
+		text := strings.TrimSpace(string(b))
+		if text == "" {
+			continue
+		}
+		if maxChars > 0 {
+			runes := []rune(text)
+			if len(runes) > maxChars {
+				text = string(runes[:maxChars]) + "\n...（惦记本较长已截断，建议划掉已完成或不再挂念的条目保持精简）"
+			}
+		}
+		return text, rel
+	}
+	return "", ""
 }
 
 // ResolveMemoryPath validates a relative path inside MEMORY.md, memory/, or skills/.

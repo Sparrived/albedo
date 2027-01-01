@@ -36,6 +36,8 @@ func RegisterBuiltin(b *core.Being) {
 	b.Tools.Register(&generateImageTool{})
 	b.Tools.Register(&managePortraitsTool{})
 	b.Tools.Register(&qqActionTool{})
+	b.Tools.Register(&scheduleWakeTool{})
+	b.Tools.Register(&cancelWakeTool{})
 
 	const workspaceSummary = "读写家目录文件与提交后台长命令（file_read/file_write/file_list/background_exec）"
 	b.Tools.RegisterDeferred("workspace", workspaceSummary, &fileReadTool{})
@@ -47,13 +49,9 @@ func RegisterBuiltin(b *core.Being) {
 	b.Tools.RegisterDeferred("media", mediaSummary, &readDocumentTool{})
 	b.Tools.RegisterDeferred("media", mediaSummary, &watchVideoTool{})
 
-	const worldSummary = "翻阅世界动态订阅、管理订阅源、维护群黑话词典、发快讯小卡片（含带链接合并转发）与定时/周期自唤醒（browse_world_feed/manage_subscriptions/manage_meme/send_briefing/schedule_wake/cancel_wake）"
-	b.Tools.RegisterDeferred("world", worldSummary, &browseWorldFeedTool{})
-	b.Tools.RegisterDeferred("world", worldSummary, &manageSubscriptionsTool{})
+	const worldSummary = "维护群黑话词典与发送结构化快讯小卡片（manage_meme/send_briefing）"
 	b.Tools.RegisterDeferred("world", worldSummary, &manageMemeTool{})
 	b.Tools.RegisterDeferred("world", worldSummary, &sendBriefingTool{})
-	b.Tools.RegisterDeferred("world", worldSummary, &scheduleWakeTool{})
-	b.Tools.RegisterDeferred("world", worldSummary, &cancelWakeTool{})
 }
 
 func schema(props map[string]any, required ...string) map[string]any {
@@ -142,7 +140,15 @@ func (t *sendMessageTool) Execute(ctx context.Context, tc *core.TurnContext, raw
 
 	now := time.Now().UTC()
 	sameDirect := tc.DirectTrigger && target == tc.TriggerChannel
-	if ok, reason := tc.Being.Guard.AllowSend(target, sameDirect, now); !ok {
+	scheduledBypass := tc.ScheduledWake && !sameDirect
+	var ok bool
+	var reason string
+	if scheduledBypass {
+		ok, reason = tc.Being.Guard.AllowScheduledSend(target, now)
+	} else {
+		ok, reason = tc.Being.Guard.AllowSend(target, sameDirect, now)
+	}
+	if !ok {
 		tc.Being.RecordAuditEventDetail(memory.AuditEvent{
 			TraceID:     tc.TraceID,
 			RootTraceID: tc.RootTraceID,
@@ -153,7 +159,7 @@ func (t *sendMessageTool) Execute(ctx context.Context, tc *core.TurnContext, raw
 			ActorName:   tc.TriggerActor,
 			Status:      "denied",
 			Summary:     reason,
-		}, map[string]any{"direct_trigger": sameDirect})
+		}, map[string]any{"direct_trigger": sameDirect, "scheduled_wake": tc.ScheduledWake})
 		return core.ToolResult{Output: "未发送：" + reason, IsError: true}
 	}
 
@@ -208,7 +214,9 @@ func (t *sendMessageTool) Execute(ctx context.Context, tc *core.TurnContext, raw
 
 	tc.SentCount++
 	if strings.Contains(target, ":group:") {
-		if !sameDirect {
+		if scheduledBypass {
+			tc.Being.Guard.RecordScheduledGroupSend(target, now)
+		} else if !sameDirect {
 			tc.Being.Guard.RecordProactiveGroupSend(target, now)
 		}
 		tc.Being.Guard.MarkSpoke(
@@ -918,9 +926,9 @@ func (t *memoryWriteTool) Definition() llm.ToolDefinition {
 		Type: "function",
 		Function: llm.ToolFunction{
 			Name:        "memory_write",
-			Description: "更新或追加你自己的记忆或技能文档（MEMORY.md、memory/* 或 skills/*）。只记真实发生的重要事实、默契、进行中的事或学到的技能。",
+			Description: "更新或追加你自己的记忆、惦记本或技能文档（MEMORY.md、memory/mind.md、memory/people/*.md 或 skills/*）。长期重要事实与关系记在 MEMORY.md 或 memory/people/*；临时冒出、想悄悄筹备或改天跟进的小念头随手记在 memory/mind.md（定期划掉已完成或不再挂念的条目，保持精简）。",
 			Parameters: schema(map[string]any{
-				"path":    map[string]any{"type": "string", "description": "如 MEMORY.md、memory/people/linque.md、memory/ongoing.md、skills/xxx.md"},
+				"path":    map[string]any{"type": "string", "description": "如 MEMORY.md、memory/mind.md、memory/people/linque.md、skills/xxx.md"},
 				"content": map[string]any{"type": "string", "description": "Markdown 内容"},
 				"append":  map[string]any{"type": "boolean", "description": "true 追加，false 覆盖（默认 false）"},
 			}, "path", "content"),
@@ -1159,7 +1167,8 @@ func (t *scheduleWakeTool) Definition() llm.ToolDefinition {
 		Type: "function",
 		Function: llm.ToolFunction{
 			Name: "schedule_wake",
-			Description: "给自己定一个一次性或持久化的周期唤醒/定时推送任务（支持传已有 id 原地修改，永不因单次失败断链）。" +
+			Description: "给自己定一个一次性或持久化的周期自唤醒（支持传已有 id 原地修改，永不因单次失败断链）。" +
+				"既可以用来记下你自己想在未来某个时间点做的事（如准点祝福、悄悄准备惊喜、过一会儿再回来看看某件事或自己写的定时抓取脚本），也可以替群友定提醒或周期任务。" +
 				"可选配 exec_cmd 到点自动执行脚本或内置命令（如 `albedo fetch qqnews -channel tech -limit 12`）：" +
 				"exec_mode=attach 会把命令结果直接附在唤醒消息里叫醒你思考；" +
 				"exec_mode=direct_card 会零模型直接渲染「快讯小卡片 PNG + 带链接合并转发」发到目标通道，并把完整编号/标题/链接写入聊天历史方便后续追问。",

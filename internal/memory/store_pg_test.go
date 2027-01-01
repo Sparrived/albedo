@@ -16,7 +16,7 @@ func resetPGTestTables(t *testing.T, s *Store) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_, err := s.PGPool().Exec(ctx, `
-		TRUNCATE TABLE events, wakes, jobs, feed_items, kv, sticker_captions, audit_turns, audit_tool_calls, audit_logs RESTART IDENTITY
+		TRUNCATE TABLE events, wakes, jobs, kv, sticker_captions, audit_turns, audit_tool_calls, audit_logs RESTART IDENTITY
 	`)
 	if err != nil {
 		t.Fatalf("truncate pg tables: %v", err)
@@ -138,25 +138,31 @@ func TestPGStoreEndToEnd(t *testing.T) {
 		t.Fatalf("CancelWake: ok=%v err=%v", ok, err)
 	}
 
-	// Jobs & Feed items (including invalid UTF-8 + NUL bytes from shell output).
+	// Jobs (including invalid UTF-8 + NUL bytes from shell output).
 	dirtyOut := "ok\x00" + string([]byte{0xff, 0xfe}) + "done"
 	if err := store.SaveJob(BackgroundJob{ID: "j1", Command: "echo hi", Channel: "internal", Status: "done", Output: dirtyOut, StartedAt: base, EndedAt: base.Add(time.Second)}); err != nil {
 		t.Fatalf("SaveJob with dirty UTF-8/NUL: %v", err)
 	}
-	if inserted, err := store.UpsertFeedItem(FeedItem{ID: "f1", Source: "GH", Title: "v1.0", FetchedAt: base}); err != nil || !inserted {
-		t.Fatalf("UpsertFeedItem first: inserted=%v err=%v", inserted, err)
+
+	// Briefing and slash fast-path events must not reset LastActivityTime or LastChatReplyTime.
+	if err := store.AppendEvent(HistoryEntry{
+		ID: "brief-pg-1", Source: "qq", Channel: "qq:group:100", Role: "assistant", ActorID: "self", Kind: "briefing", Content: "tech digest", Timestamp: base.Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("AppendEvent briefing: %v", err)
 	}
-	if inserted, err := store.UpsertFeedItem(FeedItem{ID: "f1", Source: "GH", Title: "v1.0", FetchedAt: base}); err != nil || inserted {
-		t.Fatalf("UpsertFeedItem dup: inserted=%v err=%v", inserted, err)
+	if err := store.AppendEvent(HistoryEntry{
+		ID: "slash-pg-1", Source: "qq", Channel: "qq:group:100", Role: "assistant", ActorID: "self", Kind: "slash", Content: "gacha result", Timestamp: base.Add(2 * time.Hour),
+	}); err != nil {
+		t.Fatalf("AppendEvent slash: %v", err)
 	}
-	if unread, err := store.CountUnreadFeed(); err != nil || unread != 1 {
-		t.Fatalf("CountUnreadFeed: %d err=%v", unread, err)
+	if lastAct, err := store.LastActivityTime(); err != nil || !lastAct.Equal(base.Add(2*time.Second)) {
+		t.Fatalf("LastActivityTime after briefing/slash: got %v want %v err=%v", lastAct, base.Add(2*time.Second), err)
 	}
-	if err := store.MarkFeedRead([]string{"f1"}); err != nil {
-		t.Fatalf("MarkFeedRead: %v", err)
+	if lastReply, err := store.LastChatReplyTime(); err != nil || !lastReply.Equal(base.Add(2*time.Second)) {
+		t.Fatalf("LastChatReplyTime after briefing/slash: got %v want %v err=%v", lastReply, base.Add(2*time.Second), err)
 	}
-	if unread, err := store.CountUnreadFeed(); err != nil || unread != 0 {
-		t.Fatalf("CountUnreadFeed after mark: %d err=%v", unread, err)
+	if chChat, err := store.RecentChannelChatSince("qq:group:100", base.Add(-time.Minute), 20); err != nil || len(chChat) != 3 {
+		t.Fatalf("RecentChannelChatSince should exclude briefing/slash: got %d err=%v", len(chChat), err)
 	}
 
 	// Sticker captions cache in PG mode.

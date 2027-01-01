@@ -101,7 +101,8 @@ type LoopConfig struct {
 	ActiveWindowSeconds   int     `yaml:"active_window_seconds"`   // sliding window after addressed/speaking where follow-ups need no @
 	GlanceMinMessages     int     `yaml:"glance_min_messages"`     // ambient group messages accumulated before a cheap glance
 	GlanceCooldownSeconds int     `yaml:"glance_cooldown_seconds"` // min gap between ambient glances; 0 disables ambient glance
-	IdleWanderHours       float64 `yaml:"idle_wander_hours"`       // organic wake after prolonged quiet (with jitter, skips deep night); 0 disables
+	IdleWanderHours       float64 `yaml:"idle_wander_hours"`       // organic quiet-moment rhythm (with jitter, skips deep night); 0 disables
+	WanderQuietMinutes    int     `yaml:"wander_quiet_minutes"`    // minimum minutes of quiet after last chat reply before a quiet moment fires (default 15)
 	ConsolidateHour       int     `yaml:"consolidate_hour"`        // local hour (0-23) for daily silent memory consolidation; <0 disables
 }
 
@@ -148,15 +149,14 @@ type MCPServer struct {
 	Eager         bool              `yaml:"eager"` // false (default): register as lazy deferred group via load_tools; true: always include in every turn
 }
 
-// SensorsConfig configures lightweight external world event inputs and RSS/Atom feeds.
+// SensorsConfig configures lightweight external world event inputs and web search.
 type SensorsConfig struct {
-	WebhookListen   string       `yaml:"webhook_listen"`
-	WebhookSecret   string       `yaml:"webhook_secret"`
-	FeedPollMinutes int          `yaml:"feed_poll_minutes"`
-	TavilyViaAMKR   bool         `yaml:"tavily_via_amkr"` // use the configured LLM gateway and inference key
-	TavilyAPIKey    string       `yaml:"tavily_api_key"`  // primary web_search backend (Tavily API)
-	SearchEndpoint  string       `yaml:"search_endpoint"` // optional SearXNG fallback; otherwise DuckDuckGo HTML
-	Polls           []PollSensor `yaml:"polls"`
+	WebhookListen  string       `yaml:"webhook_listen"`
+	WebhookSecret  string       `yaml:"webhook_secret"`
+	TavilyViaAMKR  bool         `yaml:"tavily_via_amkr"` // use the configured LLM gateway and inference key
+	TavilyAPIKey   string       `yaml:"tavily_api_key"`  // primary web_search backend (Tavily API)
+	SearchEndpoint string       `yaml:"search_endpoint"` // optional SearXNG fallback; otherwise DuckDuckGo HTML
+	Polls          []PollSensor `yaml:"polls"`
 }
 
 // PollSensor periodically checks an HTTP URL and emits a world_change Event on diff.
@@ -261,10 +261,8 @@ func Default() *Config {
 			GlanceMinMessages:     5,
 			GlanceCooldownSeconds: 180,
 			IdleWanderHours:       3,
+			WanderQuietMinutes:    15,
 			ConsolidateHour:       3,
-		},
-		Sensors: SensorsConfig{
-			FeedPollMinutes: 120,
 		},
 		Guard: GuardConfig{
 			MaxToolSteps:                25,

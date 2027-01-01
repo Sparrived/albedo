@@ -303,7 +303,7 @@ func (b *Being) tryHandleSlash(ctx context.Context, ev Event) bool {
 		Role:      "assistant",
 		ActorID:   "self",
 		ActorName: b.Config.Name,
-		Kind:      "message",
+		Kind:      "slash",
 		Content:   summary,
 		Timestamp: endedAt,
 	})

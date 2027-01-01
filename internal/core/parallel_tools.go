@@ -17,7 +17,7 @@ func isConcurrentSafeTool(name string) bool {
 	switch name {
 	case "load_tools", "web_search", "web_fetch", "search_history",
 		"read_image", "read_document", "file_read", "file_list",
-		"memory_read", "browse_world_feed":
+		"memory_read":
 		return true
 	}
 	return strings.HasPrefix(name, "mcp_arxiv_research_")

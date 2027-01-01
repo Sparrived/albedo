@@ -152,18 +152,6 @@ CREATE TABLE IF NOT EXISTS jobs (
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_channel_started ON jobs (channel, started_at DESC);
 
-CREATE TABLE IF NOT EXISTS feed_items (
-	id           TEXT PRIMARY KEY,
-	source       TEXT NOT NULL,
-	title        TEXT NOT NULL,
-	link         TEXT NOT NULL DEFAULT '',
-	summary      TEXT NOT NULL DEFAULT '',
-	published_at TIMESTAMPTZ,
-	fetched_at   TIMESTAMPTZ NOT NULL,
-	seen         BOOLEAN NOT NULL DEFAULT FALSE
-);
-CREATE INDEX IF NOT EXISTS idx_feed_seen_fetched ON feed_items (seen, fetched_at DESC);
-
 CREATE TABLE IF NOT EXISTS kv (
 	k TEXT PRIMARY KEY,
 	v TEXT NOT NULL
@@ -509,6 +497,41 @@ func (s *pgStore) SearchHistoryWithOptions(opts HistorySearchOptions) ([]History
 	return scanPGHistory(rows)
 }
 
+func (s *pgStore) RecentChannelChatSince(channel string, since time.Time, limit int) ([]HistoryEntry, error) {
+	if limit <= 0 {
+		limit = 40
+	}
+	if limit > 300 {
+		limit = 300
+	}
+	ctx, cancel := s.ctx()
+	defer cancel()
+
+	rows, err := s.pool.Query(ctx,
+		`SELECT seq, id, source, channel, role, actor_id, actor_name, kind, content, media_json::text, ts
+		 FROM events
+		 WHERE channel = $1
+		   AND role IN ('user', 'assistant')
+		   AND kind NOT IN ('briefing', 'slash')
+		   AND id NOT LIKE 'slash-%'
+		   AND ts >= $2
+		 ORDER BY seq DESC LIMIT $3`,
+		channel, since.UTC(), limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items, err := scanPGHistory(rows)
+	if err != nil {
+		return nil, err
+	}
+	for i, j := 0, len(items)-1; i < j; i, j = i+1, j-1 {
+		items[i], items[j] = items[j], items[i]
+	}
+	return items, nil
+}
+
 func (s *pgStore) RecentChatSince(since time.Time, limit int) ([]HistoryEntry, error) {
 	if limit <= 0 || limit > 300 {
 		limit = 120
@@ -519,7 +542,10 @@ func (s *pgStore) RecentChatSince(since time.Time, limit int) ([]HistoryEntry, e
 	rows, err := s.pool.Query(ctx,
 		`SELECT seq, id, source, channel, role, actor_id, actor_name, kind, content, media_json::text, ts
 		 FROM events
-		 WHERE role IN ('user', 'assistant') AND ts >= $1
+		 WHERE role IN ('user', 'assistant')
+		   AND kind NOT IN ('briefing', 'slash')
+		   AND id NOT LIKE 'slash-%'
+		   AND ts >= $1
 		 ORDER BY seq DESC LIMIT $2`,
 		since.UTC(), limit,
 	)
@@ -779,96 +805,63 @@ func (s *pgStore) SaveJob(j BackgroundJob) error {
 	return err
 }
 
-func (s *pgStore) UpsertFeedItem(item FeedItem) (bool, error) {
-	if item.FetchedAt.IsZero() {
-		item.FetchedAt = time.Now().UTC()
-	}
-	var pub *time.Time
-	if !item.PublishedAt.IsZero() {
-		t := item.PublishedAt.UTC()
-		pub = &t
-	}
-	ctx, cancel := s.ctx()
-	defer cancel()
-
-	tag, err := s.pool.Exec(ctx,
-		`INSERT INTO feed_items (id, source, title, link, summary, published_at, fetched_at, seen)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-		 ON CONFLICT (id) DO NOTHING`,
-		sanitizePGText(item.ID), sanitizePGText(item.Source), sanitizePGText(item.Title), sanitizePGText(item.Link), sanitizePGText(item.Summary), pub, item.FetchedAt.UTC(), item.Seen,
-	)
-	if err != nil {
-		return false, err
-	}
-	return tag.RowsAffected() > 0, nil
-}
-
-func (s *pgStore) ListFeedItems(onlyUnread bool, limit int) ([]FeedItem, error) {
-	if limit <= 0 || limit > 40 {
-		limit = 15
-	}
-	q := `SELECT id, source, title, link, summary, published_at, fetched_at, seen FROM feed_items`
-	if onlyUnread {
-		q += ` WHERE seen = FALSE`
-	}
-	q += ` ORDER BY fetched_at DESC LIMIT $1`
-
-	ctx, cancel := s.ctx()
-	defer cancel()
-
-	rows, err := s.pool.Query(ctx, q, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []FeedItem
-	for rows.Next() {
-		var it FeedItem
-		var pub *time.Time
-		var fetched time.Time
-		if err := rows.Scan(&it.ID, &it.Source, &it.Title, &it.Link, &it.Summary, &pub, &fetched, &it.Seen); err != nil {
-			return nil, err
-		}
-		if pub != nil {
-			it.PublishedAt = pub.UTC()
-		}
-		it.FetchedAt = fetched.UTC()
-		out = append(out, it)
-	}
-	return out, rows.Err()
-}
-
-func (s *pgStore) MarkFeedRead(ids []string) error {
-	if len(ids) == 0 {
-		return nil
-	}
-	ctx, cancel := s.ctx()
-	defer cancel()
-
-	_, err := s.pool.Exec(ctx, `UPDATE feed_items SET seen = TRUE WHERE id = ANY($1)`, ids)
-	return err
-}
-
-func (s *pgStore) CountUnreadFeed() (int, error) {
-	ctx, cancel := s.ctx()
-	defer cancel()
-
-	var n int
-	err := s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM feed_items WHERE seen = FALSE`).Scan(&n)
-	return n, err
-}
-
 func (s *pgStore) LastActivityTime() (time.Time, error) {
 	ctx, cancel := s.ctx()
 	defer cancel()
 
 	var ts time.Time
 	err := s.pool.QueryRow(ctx,
-		`SELECT ts FROM events WHERE role = 'assistant' OR source IN ('wake', 'job') ORDER BY seq DESC LIMIT 1`,
+		`SELECT ts FROM events
+		 WHERE (role = 'assistant' AND kind NOT IN ('briefing', 'slash') AND id NOT LIKE 'slash-%')
+		    OR source IN ('wake', 'job')
+		 ORDER BY seq DESC LIMIT 1`,
 	).Scan(&ts)
 	if errors.Is(err, pgx.ErrNoRows) {
-		err = s.pool.QueryRow(ctx, `SELECT ts FROM events ORDER BY seq DESC LIMIT 1`).Scan(&ts)
+		err = s.pool.QueryRow(ctx,
+			`SELECT ts FROM events
+			 WHERE kind NOT IN ('briefing', 'slash') AND id NOT LIKE 'slash-%'
+			 ORDER BY seq DESC LIMIT 1`,
+		).Scan(&ts)
 	}
+	if errors.Is(err, pgx.ErrNoRows) {
+		return time.Time{}, nil
+	}
+	if err != nil {
+		return time.Time{}, err
+	}
+	return ts.UTC(), nil
+}
+
+func (s *pgStore) LastChatReplyTime() (time.Time, error) {
+	ctx, cancel := s.ctx()
+	defer cancel()
+
+	var ts time.Time
+	err := s.pool.QueryRow(ctx,
+		`SELECT ts FROM events
+		 WHERE role = 'assistant'
+		   AND channel != '' AND channel != 'internal'
+		   AND kind NOT IN ('briefing', 'slash')
+		   AND id NOT LIKE 'slash-%'
+		 ORDER BY seq DESC LIMIT 1`,
+	).Scan(&ts)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return time.Time{}, nil
+	}
+	if err != nil {
+		return time.Time{}, err
+	}
+	return ts.UTC(), nil
+}
+
+func (s *pgStore) LastWanderTime() (time.Time, error) {
+	ctx, cancel := s.ctx()
+	defer cancel()
+
+	var ts time.Time
+	err := s.pool.QueryRow(ctx,
+		`SELECT ts FROM events WHERE id LIKE 'wander:%' ORDER BY seq DESC LIMIT 1`,
+	).Scan(&ts)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return time.Time{}, nil
 	}
