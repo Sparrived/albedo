@@ -50,6 +50,7 @@ __all__ = [
     "render_pool_v2",
     "render_help_v2",
     "render_help",
+    "get_renderer",
     "shutdown_renderer",
 ]
 
@@ -220,9 +221,11 @@ async def render_collection_v2(
         width=1520,
         min_height=880,
         scale=2,
-        omit_background=True,
+        omit_background=False,
+        image_format="jpeg",
+        jpeg_quality=91,
         cache_dir=cache_dir,
-        cache_tag=f"col_binder_v5:{col_hash}",
+        cache_tag=f"col_binder_v6:{col_hash}",
     )
     if png:
         return png
@@ -268,9 +271,11 @@ async def render_decks_v2(
         width=780,
         min_height=420,
         scale=2,
-        omit_background=True,
+        omit_background=False,
+        image_format="jpeg",
+        jpeg_quality=91,
         cache_dir=cache_dir,
-        cache_tag=f"decks:{scope}:{page}:{len(deck_rows)}:{hidden_closed_count}:{prob_sig}",
+        cache_tag=f"decks_v2:{scope}:{page}:{len(deck_rows)}:{hidden_closed_count}:{prob_sig}",
     )
 
 
@@ -304,9 +309,11 @@ async def render_pool_v2(
         width=920,
         min_height=520,
         scale=2,
-        omit_background=True,
+        omit_background=False,
+        image_format="jpeg",
+        jpeg_quality=91,
         cache_dir=cache_dir,
-        cache_tag=f"pool_treemap:{owner_name[:10]}:{hidden_closed_count}:{sig}",
+        cache_tag=f"pool_treemap_v2:{owner_name[:10]}:{hidden_closed_count}:{sig}",
     )
 
 

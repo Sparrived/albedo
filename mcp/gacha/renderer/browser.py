@@ -17,11 +17,11 @@ from typing import Any
 
 log = logging.getLogger("gacha-renderer.browser")
 
-IDLE_CLOSE_SECONDS = max(60, int(os.environ.get("GACHA_RENDERER_IDLE_SECONDS", "600")))
+IDLE_CLOSE_SECONDS = max(300, int(os.environ.get("GACHA_RENDERER_IDLE_SECONDS", "21600")))
+POOL_CONCURRENCY = max(1, min(6, int(os.environ.get("GACHA_RENDERER_CONCURRENCY", "3"))))
 MAX_CACHE_FILES = 800
 _VIRTUAL_ORIGIN = "http://gacha.local"
 _SHELL_URL = f"{_VIRTUAL_ORIGIN}/shell"
-_RENDER_URL = f"{_VIRTUAL_ORIGIN}/render"
 _ASSET_DIRS = (
     Path(__file__).resolve().parent.parent / "assets",
     Path("/app/sirius_pulse/tools/builtin/_internal/assets"),
@@ -53,13 +53,15 @@ def _build_shell_html() -> str:
     if _load_asset_bytes("LXGWWenKai-Medium.ttf") is not None:
         rules.append(
             "@font-face { font-family: 'GachaWenKai'; "
-            "src: url('http://gacha.local/assets/LXGWWenKai-Medium.ttf') format('truetype'); "
+            "src: local('LXGW WenKai Medium'), local('LXGW WenKai'), local('LXGWWenKai-Medium'), "
+            "url('http://gacha.local/assets/LXGWWenKai-Medium.ttf') format('truetype'); "
             "font-weight: 400 700; font-display: block; }"
         )
     if _load_asset_bytes("ZCOOLKuaiLe-Regular.ttf") is not None:
         rules.append(
             "@font-face { font-family: 'GachaCute'; "
-            "src: url('http://gacha.local/assets/ZCOOLKuaiLe-Regular.ttf') format('truetype'); "
+            "src: local('ZCOOL KuaiLe Regular'), local('ZCOOL KuaiLe'), local('ZCOOLKuaiLe-Regular'), "
+            "url('http://gacha.local/assets/ZCOOLKuaiLe-Regular.ttf') format('truetype'); "
             "font-weight: 400; font-display: block; }"
         )
     return (
@@ -80,26 +82,62 @@ def _extract_style_and_body(html: str) -> tuple[str, str] | None:
 
 
 class BrowserRenderer:
-    """Manages one warm headless Chromium instance for fast (~180ms) 2x Retina card rendering."""
+    """Manages a warm headless Chromium instance with a bounded multi-page pool for fast parallel rendering."""
 
-    def __init__(self, *, idle_seconds: int = IDLE_CLOSE_SECONDS) -> None:
+    def __init__(
+        self,
+        *,
+        idle_seconds: int = IDLE_CLOSE_SECONDS,
+        concurrency: int = POOL_CONCURRENCY,
+    ) -> None:
         self._idle_seconds = idle_seconds
-        self._lock = asyncio.Lock()
+        self._concurrency = max(1, int(concurrency))
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._init_lock: asyncio.Lock | None = None
+        self._sem: asyncio.Semaphore | None = None
         self._pw: Any = None
         self._browser: Any = None
-        self._page: Any = None
-        self._current_html: str = "<!doctype html><html><body></body></html>"
+        self._context: Any = None
+        self._free_pages: list[Any] = []
+        self._active_renders: int = 0
         self._last_used: float = 0.0
         self._reaper_task: asyncio.Task[None] | None = None
         self._unavailable: bool = False
 
-    async def _ensure_page(self, *, scale: int = 2) -> Any:
+    def _ensure_sync_primitives(self) -> tuple[asyncio.Lock, asyncio.Semaphore]:
+        cur_loop = asyncio.get_running_loop()
+        if self._loop is not cur_loop or self._init_lock is None or self._sem is None:
+            self._loop = cur_loop
+            self._init_lock = asyncio.Lock()
+            self._sem = asyncio.Semaphore(self._concurrency)
+            self._free_pages = []
+            self._active_renders = 0
+            self._reaper_task = None
+        return self._init_lock, self._sem
+
+    async def _create_warm_page(self) -> Any:
+        page = await self._context.new_page()
+        await page.goto(_SHELL_URL, wait_until="load", timeout=20000)
+        with contextlib.suppress(Exception):
+            await page.evaluate(
+                """async () => {
+                    if (!document.fonts) return;
+                    await Promise.all([
+                        document.fonts.load("500 24px GachaWenKai"),
+                        document.fonts.load("400 24px GachaCute"),
+                    ]);
+                    await document.fonts.ready;
+                }"""
+            )
+        return page
+
+    async def _ensure_browser_locked(self, *, scale: int = 2) -> bool:
         if self._unavailable:
-            return None
-        if self._page is not None:
+            return False
+        if self._browser is not None and self._context is not None:
             try:
-                if not self._page.is_closed():
-                    return self._page
+                if self._browser.is_connected():
+                    return True
             except Exception:
                 pass
             await self._close_locked()
@@ -109,7 +147,7 @@ class BrowserRenderer:
         except Exception as exc:
             log.info("Playwright unavailable (%s); using Pillow fallback", exc)
             self._unavailable = True
-            return None
+            return False
 
         try:
             self._pw = await async_playwright().start()
@@ -122,7 +160,7 @@ class BrowserRenderer:
                     "--font-render-hinting=none",
                 ],
             )
-            context = await self._browser.new_context(
+            self._context = await self._browser.new_context(
                 viewport={"width": 640, "height": 960},
                 device_scale_factor=scale,
             )
@@ -134,13 +172,6 @@ class BrowserRenderer:
                         status=200,
                         content_type="text/html; charset=utf-8",
                         body=_build_shell_html(),
-                    )
-                    return
-                if url == _RENDER_URL or url.startswith(f"{_RENDER_URL}?"):
-                    await route.fulfill(
-                        status=200,
-                        content_type="text/html; charset=utf-8",
-                        body=self._current_html,
                     )
                     return
                 prefix = f"{_VIRTUAL_ORIGIN}/assets/"
@@ -160,51 +191,98 @@ class BrowserRenderer:
                     return
                 await route.abort()
 
-            await context.route(f"{_VIRTUAL_ORIGIN}/**", _route_handler)
-            self._page = await context.new_page()
-            # Load shell once so heavy local CJK TTF fonts are decoded once per browser lifetime
-            await self._page.goto(_SHELL_URL, wait_until="load", timeout=20000)
-            with contextlib.suppress(Exception):
-                await self._page.evaluate(
-                    """async () => {
-                        if (!document.fonts) return;
-                        await Promise.all([
-                            document.fonts.load("500 24px GachaWenKai"),
-                            document.fonts.load("400 24px GachaCute"),
-                        ]);
-                        await document.fonts.ready;
-                    }"""
-                )
+            await self._context.route(f"{_VIRTUAL_ORIGIN}/**", _route_handler)
+            self._free_pages = []
             self._last_used = time.monotonic()
             if self._reaper_task is None or self._reaper_task.done():
                 self._reaper_task = asyncio.create_task(self._idle_reaper())
-            return self._page
+            return True
         except Exception as exc:
             log.warning("Chromium launch failed (%s); falling back to Pillow", exc)
             await self._close_locked()
             self._unavailable = True
-            return None
+            return False
+
+    async def _acquire_page(self, *, scale: int = 2) -> Any:
+        init_lock, _ = self._ensure_sync_primitives()
+        async with init_lock:
+            ok = await self._ensure_browser_locked(scale=scale)
+            if not ok:
+                return None
+            while self._free_pages:
+                p = self._free_pages.pop()
+                try:
+                    if not p.is_closed():
+                        return p
+                except Exception:
+                    pass
+            try:
+                return await self._create_warm_page()
+            except Exception as exc:
+                log.warning("Failed to create warm Chromium page (%s); resetting browser", exc)
+                await self._close_locked()
+                return None
+
+    async def _release_page(self, page: Any, *, broken: bool = False) -> None:
+        init_lock, _ = self._ensure_sync_primitives()
+        async with init_lock:
+            if broken:
+                with contextlib.suppress(Exception):
+                    await page.close()
+                if self._browser is not None:
+                    try:
+                        if not self._browser.is_connected():
+                            await self._close_locked()
+                    except Exception:
+                        await self._close_locked()
+                return
+            try:
+                if not page.is_closed() and len(self._free_pages) < self._concurrency:
+                    self._free_pages.append(page)
+                    self._last_used = time.monotonic()
+                    return
+            except Exception:
+                pass
+            with contextlib.suppress(Exception):
+                await page.close()
+
+    async def warmup(self) -> bool:
+        """Pre-launch Chromium and warm one shell page so first user request has zero cold-start lag."""
+        t0 = time.monotonic()
+        page = await self._acquire_page(scale=2)
+        if page is None:
+            return False
+        await self._release_page(page)
+        log.info("Chromium renderer pre-warmed in %dms (pool=%d)", int((time.monotonic() - t0) * 1000), self._concurrency)
+        return True
 
     async def _close_locked(self) -> None:
-        if self._page is not None:
+        for p in self._free_pages:
             with contextlib.suppress(Exception):
-                await self._page.close()
+                await p.close()
+        self._free_pages = []
+        if self._context is not None:
+            with contextlib.suppress(Exception):
+                await self._context.close()
         if self._browser is not None:
             with contextlib.suppress(Exception):
                 await self._browser.close()
         if self._pw is not None:
             with contextlib.suppress(Exception):
                 await self._pw.stop()
-        self._page = None
+        self._context = None
         self._browser = None
         self._pw = None
 
     async def _idle_reaper(self) -> None:
         while True:
             await asyncio.sleep(60)
-            async with self._lock:
+            init_lock, _ = self._ensure_sync_primitives()
+            async with init_lock:
                 if self._browser is None:
                     return
+                if self._active_renders > 0:
+                    continue
                 if (time.monotonic() - self._last_used) >= self._idle_seconds:
                     log.info("Closing idle gacha Chromium renderer after %ds", self._idle_seconds)
                     await self._close_locked()
@@ -213,7 +291,10 @@ class BrowserRenderer:
     async def close(self) -> None:
         if self._reaper_task is not None and not self._reaper_task.done():
             self._reaper_task.cancel()
-        async with self._lock:
+        if self._init_lock is not None:
+            async with self._init_lock:
+                await self._close_locked()
+        else:
             await self._close_locked()
 
     async def render_html(
@@ -224,27 +305,36 @@ class BrowserRenderer:
         min_height: int = 810,
         scale: int = 2,
         omit_background: bool = False,
+        image_format: str = "png",
+        jpeg_quality: int = 91,
         cache_dir: Path | None = None,
         cache_tag: str = "",
     ) -> bytes | None:
-        """Render `#card-root` inside `html` to a crisp PNG, using disk cache if `cache_dir` is given."""
+        """Render `#card-root` inside `html` to a crisp PNG or JPEG, using disk cache if `cache_dir` is given."""
+        fmt = "jpeg" if str(image_format or "").lower() in ("jpg", "jpeg") else "png"
+        ext = "jpg" if fmt == "jpeg" else "png"
         digest = hashlib.sha256(
-            f"{scale}:{width}:{int(omit_background)}:{cache_tag}:{html}".encode("utf-8")
+            f"{scale}:{width}:{int(omit_background)}:{fmt}:{jpeg_quality if fmt == 'jpeg' else 0}:{cache_tag}:{html}".encode("utf-8")
         ).hexdigest()[:24]
         cache_path: Path | None = None
         if cache_dir is not None:
             cache_dir.mkdir(parents=True, exist_ok=True)
-            cache_path = cache_dir / f"{digest}.png"
+            cache_path = cache_dir / f"{digest}.{ext}"
             if cache_path.is_file() and cache_path.stat().st_size > 200:
                 with contextlib.suppress(OSError):
                     os.utime(cache_path, None)
                     return cache_path.read_bytes()
 
-        async with self._lock:
-            page = await self._ensure_page(scale=scale)
-            if page is None:
-                return None
+        _, sem = self._ensure_sync_primitives()
+        img_bytes: bytes | None = None
+        async with sem:
+            self._active_renders += 1
+            page = None
+            broken = False
             try:
+                page = await self._acquire_page(scale=scale)
+                if page is None:
+                    return None
                 await page.set_viewport_size({"width": width, "height": max(min_height, 400)})
                 extracted = _extract_style_and_body(html)
                 if extracted is not None and page.url == _SHELL_URL:
@@ -264,33 +354,43 @@ class BrowserRenderer:
                         [css_text, body_html],
                     )
                 else:
-                    self._current_html = html
-                    await page.goto(_RENDER_URL, wait_until="load", timeout=15000)
+                    await page.set_content(html, wait_until="load", timeout=15000)
                     with contextlib.suppress(Exception):
                         await page.evaluate("() => document.fonts ? document.fonts.ready : true")
+
+                shot_kwargs: dict[str, Any] = {"type": fmt, "timeout": 15000}
+                if fmt == "jpeg":
+                    shot_kwargs["quality"] = int(jpeg_quality)
+                else:
+                    shot_kwargs["omit_background"] = omit_background
+
                 locator = page.locator("#card-root")
                 if await locator.count() > 0:
-                    png = await locator.first.screenshot(
-                        type="png", omit_background=omit_background, timeout=15000
-                    )
+                    img_bytes = await locator.first.screenshot(**shot_kwargs)
                 else:
-                    png = await page.screenshot(
-                        type="png", full_page=True, omit_background=omit_background, timeout=15000
-                    )
+                    img_bytes = await page.screenshot(full_page=True, **shot_kwargs)
                 self._last_used = time.monotonic()
             except Exception as exc:
-                log.warning("Playwright HTML render failed (%s); resetting browser", exc)
-                await self._close_locked()
-                return None
+                log.warning("Playwright HTML render failed (%s); recycling page", exc)
+                broken = True
+                img_bytes = None
+            finally:
+                self._active_renders = max(0, self._active_renders - 1)
+                if page is not None:
+                    await self._release_page(page, broken=broken)
 
-        if cache_path is not None and png:
+        if cache_path is not None and img_bytes:
             with contextlib.suppress(OSError):
-                cache_path.write_bytes(png)
-                existing = sorted(cache_dir.glob("*.png"), key=lambda p: p.stat().st_mtime, reverse=True)
+                cache_path.write_bytes(img_bytes)
+                existing = sorted(
+                    [p for p in cache_dir.iterdir() if p.is_file() and p.suffix in (".png", ".jpg")],
+                    key=lambda p: p.stat().st_mtime,
+                    reverse=True,
+                )
                 for old in existing[MAX_CACHE_FILES:]:
                     with contextlib.suppress(OSError):
                         old.unlink()
-        return png
+        return img_bytes
 
 
 _default_renderer = BrowserRenderer()

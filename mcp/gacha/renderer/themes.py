@@ -161,7 +161,8 @@ def _font_faces_css() -> str:
     if any(p.is_file() for p in wenkai_paths):
         rules.append(
             "@font-face { font-family: 'GachaWenKai'; "
-            "src: url('http://gacha.local/assets/LXGWWenKai-Medium.ttf') format('truetype'); "
+            "src: local('LXGW WenKai Medium'), local('LXGW WenKai'), local('LXGWWenKai-Medium'), "
+            "url('http://gacha.local/assets/LXGWWenKai-Medium.ttf') format('truetype'); "
             "font-weight: 400 700; font-display: block; }"
         )
     cute_paths = (
@@ -171,7 +172,8 @@ def _font_faces_css() -> str:
     if any(p.is_file() for p in cute_paths):
         rules.append(
             "@font-face { font-family: 'GachaCute'; "
-            "src: url('http://gacha.local/assets/ZCOOLKuaiLe-Regular.ttf') format('truetype'); "
+            "src: local('ZCOOL KuaiLe Regular'), local('ZCOOL KuaiLe'), local('ZCOOLKuaiLe-Regular'), "
+            "url('http://gacha.local/assets/ZCOOLKuaiLe-Regular.ttf') format('truetype'); "
             "font-weight: 400; font-display: block; }"
         )
     return "\n".join(rules)
@@ -2545,12 +2547,12 @@ def build_collection_html(
     {_font_faces_css()}
     * {{ box-sizing: border-box; margin: 0; padding: 0; }}
     html, body {{
-      width: 1520px; background: transparent;
+      width: 1520px; background: {'#1b1410' if is_light_page else '#0b1020'};
       font-family: 'GachaWenKai', 'WenQuanYi Zen Hei', 'Noto Color Emoji', sans-serif;
     }}
     #card-root {{
       width: 1520px; padding: 20px 48px 42px 24px; position: relative;
-      background: transparent;
+      background: {'radial-gradient(ellipse at 50% 42%, #291e16 0%, #1a130e 72%, #130d09 100%)' if is_light_page else 'radial-gradient(ellipse at 50% 42%, #141c34 0%, #0b1020 72%, #080c18 100%)'};
     }}
     /* Physical Hardcover Leather Binder Shell */
     .binder-cover {{
@@ -3217,7 +3219,7 @@ def build_decks_html(
     {_font_faces_css()}
     * {{ box-sizing: border-box; margin: 0; padding: 0; }}
     html, body {{
-      width: 780px; background: transparent;
+      width: 780px; background: #0b1020;
       font-family: 'GachaWenKai', 'WenQuanYi Zen Hei', 'Noto Color Emoji', sans-serif;
     }}
     #card-root {{

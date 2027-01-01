@@ -488,12 +488,13 @@ def build_pool_treemap_html(
     {font_faces_css}
     * {{ box-sizing: border-box; margin: 0; padding: 0; }}
     html, body {{
-      width: 920px; background: transparent;
+      width: 920px; background: #0b1020;
       -webkit-font-smoothing: antialiased;
       font-family: 'GachaWenKai', 'WenQuanYi Zen Hei', 'Noto Color Emoji', sans-serif;
     }}
     #card-root {{
-      width: 920px; padding: 18px 24px 30px; background: transparent;
+      width: 920px; padding: 18px 24px 30px;
+      background: radial-gradient(ellipse at 50% 40%, #141c34 0%, #0b1020 74%, #080c18 100%);
     }}
     .poster-slab {{
       width: 872px; border-radius: 24px; padding: 10px; position: relative; overflow: hidden;

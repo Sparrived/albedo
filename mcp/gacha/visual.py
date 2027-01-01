@@ -1161,5 +1161,5 @@ def render_draw_batch(
         pen.text((x + slot_w / 2 - pen.textlength(line, b_font) / 2, ty), line, font=b_font, fill=badge_ink)
 
     out = io.BytesIO()
-    image.convert("RGB").save(out, format="PNG")
+    image.convert("RGB").save(out, format="JPEG", quality=91, subsampling=0, optimize=True)
     return out.getvalue()

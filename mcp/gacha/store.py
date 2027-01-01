@@ -2473,6 +2473,18 @@ class GachaStore:
             "updated_players": updated,
         }
 
+    def high_star_owned(self, group_id: str, *, limit: int = 40) -> list[tuple[str, int, int, list[str]]]:
+        """Return distinct (card_id, copies, stars, notes) rows with stars >= 2 for render cache pre-warming."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT card_id, copies, stars, notes FROM owned WHERE group_id = ? AND stars >= 2 ORDER BY stars DESC, first_at DESC LIMIT ?",
+                (group_id, max(1, int(limit))),
+            ).fetchall()
+        out: list[tuple[str, int, int, list[str]]] = []
+        for r in rows:
+            out.append((str(r["card_id"]), int(r["copies"] or 1), int(r["stars"] or 2), _json_list(r["notes"])))
+        return out
+
     # ── 哪些群在玩 ────────────────────────────────────────────────────
 
     def mark_playing(self, group_id: str, now: str) -> None:

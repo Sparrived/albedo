@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import hmac
 import json
 import logging
@@ -85,6 +86,7 @@ from .renderer import (
     STYLE_CATALOG,
     deck_style_meta,
     extract_hue,
+    get_renderer,
     render_card_v2,
     render_collection_v2,
     render_decks_v2,
@@ -312,6 +314,8 @@ class GachaService:
         self._mint_lock = asyncio.Lock()
         self._art_lock = asyncio.Lock()
         self._art_wake: asyncio.Event | None = None
+        self._thumb_mem_cache: dict[str, bytes] = {}
+        self._art_opt_mem_cache: dict[str, bytes] = {}
         log.info(
             "gacha store ready (backend=%s%s)",
             self.store.backend,
@@ -549,13 +553,85 @@ class GachaService:
                 deck_totals[c.deck_id] = deck_totals.get(c.deck_id, 0) + 1
         return decks_by_id, deck_totals
 
-    def _save_render(self, png_bytes: bytes, prefix: str = "card") -> str:
+    def _optimize_art_for_card(self, raw_bytes: bytes | None, *, max_side: int = 1080) -> bytes | None:
+        """Downscale oversized raw AI art PNGs to native 2x card resolution (cached on disk + RAM)."""
+        if not raw_bytes or len(raw_bytes) <= 220_000:
+            return raw_bytes
+        key = hashlib.sha1(raw_bytes).hexdigest()[:24] + f"_{max_side}"
+        hit = self._art_opt_mem_cache.get(key)
+        if hit is not None:
+            return hit
+        cache_dir = self.data_dir / "render_cache" / "art_opt"
+        cache_file = cache_dir / f"{key}.jpg"
+        if cache_file.is_file() and cache_file.stat().st_size > 200:
+            with contextlib.suppress(OSError):
+                data = cache_file.read_bytes()
+                if len(self._art_opt_mem_cache) >= 256:
+                    self._art_opt_mem_cache.clear()
+                self._art_opt_mem_cache[key] = data
+                return data
+        try:
+            from io import BytesIO
+            from PIL import Image
+
+            with Image.open(BytesIO(raw_bytes)) as src:
+                has_alpha = src.mode in ("RGBA", "LA") or (src.mode == "P" and "transparency" in src.info)
+                if has_alpha:
+                    return raw_bytes
+                im = src.convert("RGB")
+                if max(im.size) > max_side:
+                    im.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+                out = BytesIO()
+                im.save(out, format="JPEG", quality=92, subsampling=0)
+                data = out.getvalue()
+            if len(data) < len(raw_bytes):
+                with contextlib.suppress(OSError):
+                    cache_dir.mkdir(parents=True, exist_ok=True)
+                    cache_file.write_bytes(data)
+                if len(self._art_opt_mem_cache) >= 256:
+                    self._art_opt_mem_cache.clear()
+                self._art_opt_mem_cache[key] = data
+                return data
+        except Exception:
+            pass
+        return raw_bytes
+
+    def _get_fullcard_thumb_sync(self, raw_bytes: bytes, *, max_height: int = 660) -> bytes:
+        """Return cached binder WebP/PNG thumbnail for a rendered full card (disk + in-RAM LRU)."""
+        key = f"{hashlib.sha1(raw_bytes).hexdigest()[:24]}_{max_height}"
+        hit = self._thumb_mem_cache.get(key)
+        if hit is not None:
+            return hit
+        cache_dir = self.data_dir / "render_cache" / "thumbs"
+        cache_file = cache_dir / f"{key}.webp"
+        if cache_file.is_file() and cache_file.stat().st_size > 200:
+            with contextlib.suppress(OSError):
+                data = cache_file.read_bytes()
+                if len(self._thumb_mem_cache) >= 512:
+                    self._thumb_mem_cache.clear()
+                self._thumb_mem_cache[key] = data
+                return data
+        data = self._make_fullcard_thumb(raw_bytes, max_height=max_height)
+        with contextlib.suppress(OSError):
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            cache_file.write_bytes(data)
+        if len(self._thumb_mem_cache) >= 512:
+            self._thumb_mem_cache.clear()
+        self._thumb_mem_cache[key] = data
+        return data
+
+    def _save_render(self, img_bytes: bytes, prefix: str = "card") -> str:
         out_dir = self.home_dir / "gacha_renders"
         out_dir.mkdir(parents=True, exist_ok=True)
-        fname = f"{prefix}_{int(time.time() * 1000)}_{self.rng.randint(100, 999)}.png"
-        (out_dir / fname).write_bytes(png_bytes)
+        ext = "jpg" if img_bytes[:3] == b"\xff\xd8\xff" else "png"
+        fname = f"{prefix}_{int(time.time() * 1000)}_{self.rng.randint(100, 999)}.{ext}"
+        (out_dir / fname).write_bytes(img_bytes)
         # Keep latest 40 rendered images
-        existing = sorted(out_dir.glob("*.png"), key=lambda p: p.stat().st_mtime, reverse=True)
+        existing = sorted(
+            [p for p in out_dir.iterdir() if p.is_file() and p.suffix in (".png", ".jpg")],
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
         for old in existing[40:]:
             with contextlib.suppress(OSError):
                 old.unlink()
@@ -584,7 +660,8 @@ class GachaService:
                     for c in self.store.cards(card.group_id, deck_id=deck.deck_id)
                     if c.kind not in {KIND_AWAKENED, KIND_PERSONAL_SP} and not c.dormant
                 )
-        art = self._resolve_art_bytes(card)
+        raw_art = self._resolve_art_bytes(card)
+        art = await asyncio.to_thread(self._optimize_art_for_card, raw_art) if raw_art else None
         # Portraits are strictly AI-art references (resolve_card_art_refs), NEVER pasted raw onto card faces.
         portrait = None
         avatar = None
@@ -611,6 +688,53 @@ class GachaService:
             fans=fans_line,
             cache_dir=self.data_dir / "render_cache",
         )
+
+    async def warmup_render_cache(self) -> None:
+        """Pre-warm Chromium on boot and gently cache active open-deck card faces + binder thumbs."""
+        warmed_browser = await get_renderer().warmup()
+        if not warmed_browser:
+            return
+        await asyncio.sleep(2.0)
+        groups = self.store.playing_groups()
+        warmed = 0
+        t0 = time.monotonic()
+        for gid in groups:
+            decks_by_id, deck_totals = self._deck_render_context(gid)
+            open_ids = {d.deck_id for d in decks_by_id.values() if d.drawable}
+            if not open_ids:
+                continue
+            all_cards = self.store.cards(gid)
+            cards_by_id = {c.card_id: c for c in all_cards}
+            jobs: list[tuple[Card, Owned | None]] = [
+                (c, None)
+                for c in all_cards
+                if c.deck_id in open_ids and not c.dormant
+            ][:80]
+            seen_var: set[tuple[str, int, tuple[str, ...]]] = set()
+            for cid, cp, st, notes in self.store.high_star_owned(gid, limit=50):
+                card_obj = cards_by_id.get(cid)
+                if card_obj is None or card_obj.deck_id not in open_ids:
+                    continue
+                sig = (cid, st, tuple(notes))
+                if sig in seen_var:
+                    continue
+                seen_var.add(sig)
+                jobs.append((card_obj, Owned(card=card_obj, copies=cp, stars=st, notes=notes)))
+
+            for i in range(0, len(jobs), 3):
+                batch = jobs[i : i + 3]
+
+                async def _warm_one(c: Card, ow: Owned | None) -> None:
+                    png = await self._render_card_png(
+                        c, ow, decks_by_id=decks_by_id, deck_totals=deck_totals
+                    )
+                    await asyncio.to_thread(self._get_fullcard_thumb_sync, png, max_height=660)
+
+                results = await asyncio.gather(*(_warm_one(c, ow) for c, ow in batch), return_exceptions=True)
+                warmed += sum(1 for r in results if not isinstance(r, Exception))
+                await asyncio.sleep(0.05)
+        if warmed:
+            log.info("Pre-warmed %d active card faces & binder thumbs in %.1fs", warmed, time.monotonic() - t0)
 
     async def _render_card_to_home(
         self,
@@ -1910,14 +2034,18 @@ class GachaService:
                     unique_cards.append(card)
             decks_by_id, deck_totals = self._deck_render_context(group_id)
             owned_by_id = {c.card_id: self.store.owned(group_id, owner_id, c.card_id) for c in unique_cards}
-            card_images: dict[str, bytes] = {}
-            for card in unique_cards:
-                card_images[card.card_id] = await self._render_card_png(
-                    card,
-                    owned_by_id.get(card.card_id),
-                    decks_by_id=decks_by_id,
-                    deck_totals=deck_totals,
+            rendered_list = await asyncio.gather(
+                *(
+                    self._render_card_png(
+                        card,
+                        owned_by_id.get(card.card_id),
+                        decks_by_id=decks_by_id,
+                        deck_totals=deck_totals,
+                    )
+                    for card in unique_cards
                 )
+            )
+            card_images = {c.card_id: png for c, png in zip(unique_cards, rendered_list)}
             png = await asyncio.to_thread(
                 render_draw_batch,
                 rows,
@@ -2310,22 +2438,22 @@ class GachaService:
         else:
             footer_hint = "发 /卡 <编号> 看实体卡面 · /图鉴 缺 看空槽 · /图鉴 可升星 看可养成"
 
-        # Render full physical card faces for owned cards on this spread (cached in render_cache)
+        # Render full physical card faces + cached WebP thumbs concurrently for owned cards on this spread
         decks_by_id, deck_totals = self._deck_render_context(group_id)
-        card_thumbs: dict[str, dict[str, bytes]] = {}
-        for card in page_pool:
-            owned_item = have_all.get(card.card_id)
-            if owned_item is None:
-                continue
+        owned_page_cards = [c for c in page_pool if c.card_id in have_all]
+
+        async def _build_pocket_thumb(c: Card) -> tuple[str, dict[str, bytes]]:
             full_png = await self._render_card_png(
-                card,
-                owned_item,
+                c,
+                have_all[c.card_id],
                 decks_by_id=decks_by_id,
                 deck_totals=deck_totals,
             )
-            card_thumbs[card.card_id] = {
-                "card_png": self._make_fullcard_thumb(full_png, max_height=660),
-            }
+            thumb = await asyncio.to_thread(self._get_fullcard_thumb_sync, full_png, max_height=660)
+            return c.card_id, {"card_png": thumb}
+
+        thumb_pairs = await asyncio.gather(*(_build_pocket_thumb(c) for c in owned_page_cards))
+        card_thumbs: dict[str, dict[str, bytes]] = dict(thumb_pairs)
 
         # Build right-edge die-cut index tabs from group's decks
         group_decks = self.store.decks(group_id, include_warming=False)
@@ -3653,6 +3781,7 @@ async def _loop_forever(
 
 @contextlib.asynccontextmanager
 async def lifespan(_app: Starlette):
+    _bg_tasks.append(asyncio.create_task(service.warmup_render_cache()))
     if AMKR_BASE_URL and AMKR_API_KEY:
         service._art_wake = asyncio.Event()
         _bg_tasks.append(asyncio.create_task(_loop_forever(service.mint_beat, MINT_INTERVAL_SEC, "mint_beat")))
