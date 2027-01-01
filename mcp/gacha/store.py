@@ -1926,8 +1926,28 @@ class GachaStore:
             and (card.card_id not in unpainted or card.card_id in mine)
         ]
 
+    def ssr_for_base(self, group_id: str, base_card: str) -> Card | None:
+        """常驻 R 卡满 3★ 对应的全群唯一共享 SSR 典藏卡（已生成过则后续满星直接复用同一张）。"""
+        if not base_card:
+            return None
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM cards WHERE group_id = ? AND kind = ? AND base_card = ? ORDER BY minted_at ASC, no ASC LIMIT 1",
+                (group_id, KIND_AWAKENED, base_card),
+            ).fetchone()
+        return Card.from_row(row) if row else None
+
+    def max_star_owner_ids(self, group_id: str, card_id: str) -> list[str]:
+        """本群中已将某张卡升至满星（>= MAX_STARS）的所有持有人 owner_id。"""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT owner_id FROM owned WHERE group_id = ? AND card_id = ? AND stars >= ? ORDER BY first_at ASC",
+                (group_id, card_id, MAX_STARS),
+            ).fetchall()
+        return [str(r["owner_id"]) for r in rows]
+
     def awakened_from(self, group_id: str, owner_id: str, base_card: str) -> Card | None:
-        """这个人从这张卡觉醒出来的那张（还在他手里的话）。"""
+        """这个人手里的某张常驻卡对应的满星赠予 SSR 卡（兼容旧调用名）。"""
         for item in self.collection(group_id, owner_id):
             if item.card.kind == KIND_AWAKENED and item.card.base_card == base_card:
                 return item.card
@@ -2211,6 +2231,20 @@ class GachaStore:
                 AND status = 'pending'""",
                 (group_id, owner_id, card_id),
             ).fetchone()
+        return row is not None
+
+    def pending_art_job_for_card(self, group_id: str, card_id: str, *, kind: str = "") -> bool:
+        with self._connect() as conn:
+            if kind:
+                row = conn.execute(
+                    "SELECT 1 FROM art_jobs WHERE group_id = ? AND card_id = ? AND kind = ? AND status = 'pending'",
+                    (group_id, card_id, kind),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT 1 FROM art_jobs WHERE group_id = ? AND card_id = ? AND status = 'pending'",
+                    (group_id, card_id),
+                ).fetchone()
         return row is not None
 
     def next_art_job(self) -> dict[str, Any] | None:

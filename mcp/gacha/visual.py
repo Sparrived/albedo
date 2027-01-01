@@ -413,8 +413,7 @@ def _version(card: Card) -> str:
     if card.kind == KIND_MOMENT:
         return f"名场面 · {stamp}" if stamp else "名场面"
     if card.kind == KIND_AWAKENED:
-        owner = card.cast_names[0] if card.cast_names else ""
-        return f"觉醒 · 专属给{owner[:8]}" if owner else "觉醒"
+        return "满星典藏"
     label = "心情卡" if card.kind == KIND_MOOD else "初版"
     return f"{label} · {stamp[:7]}" if stamp else label
 
@@ -970,7 +969,7 @@ def render_help(
     chips = [
         ("R", "常驻卡", "活跃群友基础卡"),
         ("SR", "进阶卡", "主题/搭档/梗物"),
-        ("SSR", "典藏卡", "主题插画与觉醒"),
+        ("SSR", "典藏卡", "主题插画/常驻满星赠"),
         ("UR", "限量卡", "稀有限量特装"),
     ]
     chip_w = (HELP_W - 2 * _HELP_PAD - 3 * 14) // 4

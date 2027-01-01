@@ -99,7 +99,7 @@ _TYPE_LABELS = {
     KIND_MOMENT: "名场面",
     KIND_RELIC: "梗物",
     KIND_SPECIAL: "特典",
-    KIND_AWAKENED: "觉醒",
+    KIND_AWAKENED: "满星典藏",
     KIND_PERSONAL_SP: "专属",
 }
 
@@ -2038,7 +2038,7 @@ def build_card_html(
     elif card.supply > 0 and card.kind != KIND_AWAKENED:
         limited_text = f"限量 {card.issued}/{card.supply}"
     elif card.kind == KIND_AWAKENED:
-        limited_text = "满星觉醒专属"
+        limited_text = "满星典藏"
 
     emblem = _clean(style_cfg.get("emblem") or "")
     raw_deck_badge = _clean(card_ovr.get("badge") or "") or (deck.name if deck else "常驻群友集")
@@ -3787,19 +3787,19 @@ def build_help_html(
                   <div class="cmd-list">
                     <div class="cmd-row">
                       <span class="cmd-k">/升星 <span class="cmd-arg">&lt;编号&gt;</span></span>
-                      <span class="cmd-v">耗重复卡升星（最高 3★），解锁 2★/3★ 卡面特效与悄悄话；满 3★ 再抽转星象碎片（3 碎片自动兑 1 抽）</span>
+                      <span class="cmd-v">耗重复卡升至 2★/3★ 解锁鎏金/全息特效与悄悄话；常驻池 R 卡满 3★ 自动赠对应共享 SSR；满 3★ 再抽转星象碎片（3 碎片自动兑 1 抽）</span>
                     </div>
                     <div class="cmd-row">
-                      <span class="cmd-k">/觉醒 <span class="cmd-arg">&lt;编号&gt;</span></span>
-                      <span class="cmd-v">满 3★ 卡觉醒为专属定制 SSR 插画超级卡</span>
+                      <span class="cmd-k">/送卡 <span class="cmd-arg">&lt;人&gt; &lt;编号&gt;</span></span>
+                      <span class="cmd-v">将多余普通卡送给群友（专属卡与满星典藏卡不可转赠）</span>
                     </div>
                     <div class="cmd-row">
-                      <span class="cmd-k">/送卡 <span class="cmd-arg">&lt;人&gt; &lt;编号&gt;</span><span class="cmd-sep">·</span>/换卡 <span class="cmd-arg">&lt;人&gt; &lt;我的&gt; &lt;他的&gt;</span></span>
-                      <span class="cmd-v">赠送非觉醒卡，或发起换卡（10 分钟内 /同意交换）</span>
+                      <span class="cmd-k">/换卡 <span class="cmd-arg">&lt;人&gt; &lt;我的&gt; &lt;他的&gt;</span></span>
+                      <span class="cmd-v">发起双向换卡，对方 10 分钟内发 /同意交换 即可成交</span>
                     </div>
                     <div class="cmd-row">
                       <span class="cmd-k">/我的卡 <span class="cmd-arg">[重铸 | 收藏家 | 画我·不画我 | 退出]</span></span>
-                      <span class="cmd-v">看自己的卡与收藏家、重铸卡面、设授权或随时退出</span>
+                      <span class="cmd-v">看自己的卡与收藏家、重铸卡面、设插画授权或随时退出</span>
                     </div>
                   </div>
                 </div>
@@ -3815,7 +3815,7 @@ def build_help_html(
                 <div class="rar-chip rc-r">
                   <div class="rar-code">R<span class="rar-rate">60%</span></div>
                   <div class="rar-name">磨砂常驻卡</div>
-                  <div class="rar-desc">熟悉群友基础卡 · 头像/立绘</div>
+                  <div class="rar-desc">基础群友卡 · 满 3★ 赠 SSR</div>
                 </div>
                 <div class="rar-chip rc-sr">
                   <div class="rar-code">★ SR<span class="rar-rate">30%</span></div>
@@ -3825,7 +3825,7 @@ def build_help_html(
                 <div class="rar-chip rc-ssr">
                   <div class="rar-code">✦ SSR<span class="rar-rate">8%</span></div>
                   <div class="rar-name">24K 烫金典藏</div>
-                  <div class="rar-desc">必配主题 AI 插画 / 满星觉醒</div>
+                  <div class="rar-desc">必配主题插画 · 常驻满星赠</div>
                 </div>
                 <div class="rar-chip rc-ur">
                   <div class="rar-code">❖ UR<span class="rar-rate">2%</span></div>

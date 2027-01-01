@@ -253,14 +253,14 @@ func TestSlashFastPathForwardsMentions(t *testing.T) {
 func TestSlashFastPathNoSpaceTolerance(t *testing.T) {
 	cfg := config.Default()
 	being := NewBeing(cfg, nil, nil, nil, nil)
-	being.RegisterSlashRoute([]string{"/升星", "/觉醒", "/卡", "/卡组"}, "http://127.0.0.1:8935/slash", nil)
+	being.RegisterSlashRoute([]string{"/升星", "/卡", "/卡组", "/图鉴"}, "http://127.0.0.1:8935/slash", nil)
 
-	for _, cmd := range []string{"/升星16", "/升星013", "/升星#16", "/觉醒6", "/卡44", "/卡组2", "/卡组 2"} {
+	for _, cmd := range []string{"/升星16", "/升星013", "/升星#16", "/图鉴2", "/卡44", "/卡组2", "/卡组 2"} {
 		if _, ok := being.matchSlashRoute(cmd); !ok {
 			t.Fatalf("expected %q to match slash route", cmd)
 		}
 	}
-	for _, nonCmd := range []string{"/卡片", "/卡池", "/升星吗", "/抽图"} {
+	for _, nonCmd := range []string{"/卡片", "/卡池", "/升星吗", "/抽图", "/觉醒6"} {
 		if _, ok := being.matchSlashRoute(nonCmd); ok {
 			t.Fatalf("did not expect %q to match slash route", nonCmd)
 		}

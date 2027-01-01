@@ -251,7 +251,7 @@ class TestGachaMCP(unittest.TestCase):
                 )
                 self.assertIn("临雀/ref.png", res["result"]["content"][0]["text"])
 
-                # Star-up with duplicate copies and custom whisper -> then max star -> awaken queued
+                # Star-up with duplicate copies and custom whisper -> legacy awaken action explains removal
                 svc.store.grant(group_id="1057020972", owner_id="qq_2388389247", card_id=c2.card_id, now=now_iso)
                 svc.store.grant(group_id="1057020972", owner_id="qq_2388389247", card_id=c2.card_id, now=now_iso)
                 svc.store.grant(group_id="1057020972", owner_id="qq_2388389247", card_id=c2.card_id, now=now_iso)
@@ -269,8 +269,7 @@ class TestGachaMCP(unittest.TestCase):
                     {"jsonrpc": "2.0", "id": 14, "method": "tools/call", "params": {"name": "gacha", "arguments": {"action": "awaken", "card": str(c2.no)}}},
                     master_h,
                 )
-                self.assertIn("觉醒任务已排入画板", res["result"]["content"][0]["text"])
-                self.assertIsNotNone(svc.store.next_art_job())
+                self.assertIn("觉醒指令已移除", res["result"]["content"][0]["text"])
 
                 # Default portrait likeness is allowed unless likeness_off is called
                 self.assertFalse(svc.store.likeness_denied("1057020972", "qq_2388389247"))
@@ -426,14 +425,28 @@ class TestGachaMCP(unittest.TestCase):
             ssr_cards = [c for c in svc.store.cards("1057020972") if c.kind == KIND_AWAKENED]
             self.assertEqual(len(ssr_cards), 1)
 
-            # 3) Repeatedly failing art job stops at ART_MAX_ATTEMPTS instead of looping forever
+            # 3) Repeatedly failing art job on a fresh card stops at ART_MAX_ATTEMPTS instead of looping forever
             failing_stub = _StubAMKR(b"")
             svc.amkr = failing_stub
-            svc.store.grant(group_id="1057020972", owner_id="qq_999", card_id=base.card_id, now=now_iso)
+            base2 = svc.store.add_card(
+                group_id="1057020972",
+                subject_id="qq_999",
+                subject_name="tester",
+                subject_uid="999",
+                rarity="R",
+                title="失败重试卡",
+                skill_name="重绘测试",
+                skill_text="测试失败次数上限。",
+                note="测试",
+                stats={},
+                now=now_iso,
+                kind=KIND_MEMBER,
+            )
+            svc.store.grant(group_id="1057020972", owner_id="qq_999", card_id=base2.card_id, now=now_iso)
             svc.store.add_art_job(
                 group_id="1057020972",
                 kind=KIND_AWAKENED,
-                card_id=base.card_id,
+                card_id=base2.card_id,
                 owner_id="qq_999",
                 owner_name="tester",
                 now=now_iso,
@@ -792,14 +805,15 @@ aliases:
                 self.assertIn("/升星", sres["text"])
                 self.assertIn("🏆", sres["text"])
 
-                # Star up to 3★ via /slash surfaces /觉醒 hint
+                # Star up to 3★ via /slash surfaces max-star FX/shards hint (no /觉醒)
                 svc.store.grant(group_id="1057020972", owner_id="qq_3001", card_id=c1.card_id, now=now_iso)
                 svc.store.grant(group_id="1057020972", owner_id="qq_3001", card_id=c1.card_id, now=now_iso)
                 svc.store.star_up(group_id="1057020972", owner_id="qq_3001", card_id=c1.card_id, note="二星")
                 code, sres = call_slash(f"/升星 {c1.no}", "3001", "Alice")
                 self.assertEqual(code, 200)
                 self.assertEqual(len(sres["images"]), 1)
-                self.assertIn(f"/觉醒 {c1.no}", sres["text"])
+                self.assertIn("已满星", sres["text"])
+                self.assertNotIn("/觉醒", sres["text"])
 
                 # Trade via /slash puts target QQ in mentions and strips internal prompt line
                 svc.store.remember_name("1057020972", "qq_3002", "Bob")
@@ -1182,7 +1196,9 @@ aliases:
             # 6) Forgiving slash command parser
             self.assertEqual(server.parse_slash_command("/升星16"), {"action": "star", "card": "16"})
             self.assertEqual(server.parse_slash_command("/升星013"), {"action": "star", "card": "013"})
-            self.assertEqual(server.parse_slash_command("/觉醒6"), {"action": "awaken", "card": "6"})
+            self.assertIsNone(server.parse_slash_command("/觉醒"))
+            self.assertIsNone(server.parse_slash_command("/觉醒6"))
+            self.assertIsNone(server.parse_slash_command("/觉醒 6"))
             self.assertEqual(server.parse_slash_command("/卡44"), {"action": "view", "card": "44"})
             self.assertEqual(server.parse_slash_command("/我的卡 44"), {"action": "view", "card": "44"})
             self.assertEqual(server.parse_slash_command("/重铸 我的卡"), {"action": "remint", "card": ""})
@@ -2761,14 +2777,14 @@ aliases:
             self.assertIn("升级为【SSP】", slash_star3["text"])
             self.assertEqual(svc.store.card("1057020972", sp_a.card_id).rarity, "SSP")
 
-            # /觉醒 on SP/SSP explains auto-upgrade
+            # Legacy action=awaken explains that /觉醒 has been removed
             aw_msg = asyncio.run(
                 svc.handle_action(
                     {"action": "awaken", "card": str(sp_a.no)},
                     channel="qq:group:1057020972", actor_id="2388389247", actor_name="临雀", is_master=True,
                 )
             )["content"][0]["text"]
-            self.assertIn("自动升级为【SSP】", aw_msg)
+            self.assertIn("觉醒指令已移除", aw_msg)
 
             # Art beat paints 临雀's SSP using her REGISTERED PORTRAIT first!
             asyncio.run(svc.art_beat())
@@ -3112,6 +3128,142 @@ aliases:
                 card_thumbs={card.card_id: {"card_png": fake_png}},
             )
             self.assertIn("▲ 可升星 · ×2", binder_html_up)
+
+    def test_v2_core_r_max_star_auto_grants_shared_ssr_and_awaken_removed(self) -> None:
+        """Permanent Core R card hitting 3★ auto-generates ONE shared SSR card and grants that same SSR to later players."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state_db = root / "state.db"
+            _seed_state_db(state_db, "1057020972")
+
+            # Build tiny valid 1x1 PNG for stubbed image generation
+            from io import BytesIO
+            from PIL import Image
+            buf = BytesIO()
+            Image.new("RGB", (64, 64), (30, 50, 90)).save(buf, format="PNG")
+            valid_png = buf.getvalue()
+
+            class _CoreSSRStubAMKR:
+                configured = True
+                chat_calls = 0
+                image_calls = 0
+
+                async def chat(self, system: str, user: str) -> str:
+                    self.chat_calls += 1
+                    return json.dumps(
+                        {
+                            "title": "月下星轨守望者",
+                            "skill_name": "星穹共鸣",
+                            "skill_text": "全群首位满星者铸成，后来者共享同辉。",
+                            "note": "献给每一位把临雀升满三星的收藏家～",
+                            "scene": "月夜星空下的梦幻书斋与温柔金辉",
+                        },
+                        ensure_ascii=False,
+                    )
+
+                async def generate_image(self, prompt: str, *, reference_paths=None, aspect_ratio="3:2", size="2K") -> bytes:
+                    self.image_calls += 1
+                    return valid_png
+
+                async def inspect_image(self, image_bytes: bytes, prompt: str) -> str:
+                    return json.dumps({"score": 9, "issues": []})
+
+                def find_portrait(self, name: str):
+                    return None
+
+            stub = _CoreSSRStubAMKR()
+            svc = server.GachaService(
+                data_dir=root / "gacha",
+                home_dir=root / "home",
+                state_db=state_db,
+                portraits_dir=root / "portraits",
+                amkr=stub,
+                rng=random.Random(19),
+            )
+            wake_ev = asyncio.Event()
+            svc._art_wake = wake_ev
+            webhooks: list[tuple[str, str]] = []
+
+            async def fake_wh(group_id: str, content: str) -> None:
+                webhooks.append((group_id, content))
+
+            svc._notify_webhook = fake_wh  # type: ignore[method-assign]
+            now_iso = datetime.now(timezone.utc).isoformat()
+            core = svc.store.ensure_core_deck("1057020972", now=now_iso)
+            r_card = svc.store.add_card(
+                group_id="1057020972",
+                subject_id="qq_2388389247",
+                subject_name="临雀",
+                subject_uid="2388389247",
+                rarity="R",
+                title="星轨记录者",
+                skill_name="星光笔记",
+                skill_text="把日常变成星辰。",
+                note="加油喵！",
+                stats={},
+                now=now_iso,
+                deck_id=core.deck_id,
+                deck_seq=1,
+            )
+
+            # 0) /觉醒 command is completely removed from parser & TOOLS enum
+            self.assertIsNone(server.parse_slash_command("/觉醒"))
+            self.assertIsNone(server.parse_slash_command(f"/觉醒 {r_card.no}"))
+            self.assertNotIn("awaken", server.TOOLS[0]["inputSchema"]["properties"]["action"]["enum"])
+
+            # 1) Player A & Player B BOTH reach 3★ BEFORE art_beat runs -> only ONE shared art_job is queued!
+            for uid in ("qq_1001", "qq_1002", "qq_1003"):
+                for _ in range(3):
+                    svc.store.grant(group_id="1057020972", owner_id=uid, card_id=r_card.card_id, now=now_iso)
+                svc.store.star_up(group_id="1057020972", owner_id=uid, card_id=r_card.card_id, note="二星")
+
+            res_a = asyncio.run(
+                svc.handle_action(
+                    {"action": "star", "card": str(r_card.no), "note": "A的三星"},
+                    channel="qq:group:1057020972", actor_id="1001", actor_name="甲", is_master=False,
+                )
+            )["content"][0]["text"]
+            self.assertIn("全群唯一的对应 SSR 典藏卡", res_a)
+            self.assertTrue(wake_ev.is_set())
+
+            # Player B hits 3★ while still painting -> does NOT enqueue a 2nd job!
+            res_b = asyncio.run(
+                svc.handle_action(
+                    {"action": "star", "card": str(r_card.no), "note": "B的三星"},
+                    channel="qq:group:1057020972", actor_id="1002", actor_name="乙", is_master=False,
+                )
+            )["content"][0]["text"]
+            self.assertIn("正在后台绘制中", res_b)
+
+            # 2) art_beat paints the ONE shared SSR and automatically grants it to BOTH A and B!
+            asyncio.run(svc.art_beat())
+            self.assertEqual(stub.image_calls, 1)
+            self.assertIsNone(svc.store.next_art_job())
+            shared_ssr = svc.store.ssr_for_base("1057020972", r_card.card_id)
+            self.assertIsNotNone(shared_ssr)
+            self.assertEqual(shared_ssr.rarity, "SSR")
+            self.assertEqual(shared_ssr.kind, KIND_AWAKENED)
+            self.assertIsNotNone(svc.store.owned("1057020972", "qq_1001", shared_ssr.card_id))
+            self.assertIsNotNone(svc.store.owned("1057020972", "qq_1002", shared_ssr.card_id))
+            self.assertIsNone(svc.store.owned("1057020972", "qq_1003", shared_ssr.card_id))
+            self.assertTrue(any("共享 SSR 典藏卡" in msg for _, msg in webhooks))
+
+            # 3) Player C later hits 3★ on the SAME Core R card -> NO new generation, IMMEDIATELY gifted the EXACT SAME SSR + 2 images!
+            res_c = asyncio.run(
+                svc.handle_action(
+                    {"action": "star", "card": str(r_card.no), "note": "C的三星"},
+                    channel="qq:group:1057020972", actor_id="1003", actor_name="丙", is_master=False,
+                )
+            )["content"][0]["text"]
+            self.assertIn("自动获赠对应共享 SSR 典藏卡", res_c)
+            self.assertIn(shared_ssr.label, res_c)
+            self.assertEqual(stub.image_calls, 1)  # NEVER painted a second time!
+            self.assertIsNone(svc.store.next_art_job())
+            all_ssr = [c for c in svc.store.cards("1057020972") if c.kind == KIND_AWAKENED and c.base_card == r_card.card_id]
+            self.assertEqual(len(all_ssr), 1)
+            self.assertIsNotNone(svc.store.owned("1057020972", "qq_1003", shared_ssr.card_id))
+            slash_c = server._format_slash_reply(res_c)
+            self.assertEqual(len(slash_c["images"]), 2)  # both 3★ R card and gifted SSR card!
 
 
 if __name__ == "__main__":

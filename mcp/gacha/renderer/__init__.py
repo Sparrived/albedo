@@ -119,7 +119,7 @@ async def render_card_v2(
         scale=2,
         omit_background=True,
         cache_dir=cache_dir,
-        cache_tag=f"card_v2_db4:{card.card_id}:{stars}:{style_hash}",
+        cache_tag=f"card_v2_db6:{card.card_id}:{stars}:{style_hash}",
     )
     if png:
         return png
@@ -359,7 +359,7 @@ async def render_help_v2(
         scale=2,
         omit_background=True,
         cache_dir=cache_dir,
-        cache_tag=f"help_v2:{persona_name}:{regen_hours}:{regen_max}:{daily_chat_max}:{bot_interact_max}:{pity_at}:{organic_ttl_days}:{max_organic_decks}:{pool_sig}",
+        cache_tag=f"help_v4:{persona_name}:{regen_hours}:{regen_max}:{daily_chat_max}:{bot_interact_max}:{pity_at}:{organic_ttl_days}:{max_organic_decks}:{pool_sig}",
     )
     if png:
         return png

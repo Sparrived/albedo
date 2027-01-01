@@ -270,16 +270,16 @@ def build_awaken_prompt(
         else ""
     )
     return (
-        "【觉醒】\n"
-        f"群友「{owner}」把你画的卡 {card_name}「{title}」收集到了三星，现在要让它觉醒成一张 SSR 超级卡。"
-        "这张觉醒卡只属于他一个人，你会专门为它画一张插画。" + _HER_VOICE
+        "【常驻满星 SSR 典藏卡】\n"
+        f"群里首次有群友将常驻卡 {card_name}「{title}」收集到了满星（3★），现在要为 {card_name} 铸造一张全群唯一的常驻满星对应 SSR 典藏卡并配专属插画。"
+        "这张 SSR 卡全群只会生成这一次，之后每一位将这张常驻 R 卡升满 3★ 的群友都会自动获赠同一张珍藏 SSR，因此文案要面向所有收藏家、不要只写给单个人。" + _HER_VOICE
         + style_hint
         + canvas_hint
         + "要写：\n"
-        f"- title：觉醒后的称号，{MAX_TITLE} 字以内，从原来的「{title}」升华而来；\n"
-        f"- skill_name：觉醒技能名，{MAX_SKILL_NAME} 字以内；原技能是「{skill}」；\n"
-        f"- skill_text：觉醒技能效果，{MAX_SKILL_TEXT} 字以内，写成卡牌游戏那样的效果描述；\n"
-        f"- note：写给「{owner}」的一句话，{MAX_NOTE} 字以内；你原来的批注是「{note}」；\n"
+        f"- title：SSR 典藏称号，{MAX_TITLE} 字以内，从原来的「{title}」华丽升华而来；\n"
+        f"- skill_name：SSR 进阶技能名，{MAX_SKILL_NAME} 字以内；原技能是「{skill}」；\n"
+        f"- skill_text：SSR 进阶技能效果，{MAX_SKILL_TEXT} 字以内，写成卡牌游戏那样的效果描述；\n"
+        f"- note：月白写给所有把这张卡升满三星的收藏家的卡角批注，{MAX_NOTE} 字以内；原批注是「{note}」；\n"
         f"- scene：这张插画画什么，{MAX_SCENE} 字以内，写清楚场景、构图、光线和氛围。\n"
         + bounds
         + _BOUNDS

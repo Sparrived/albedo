@@ -810,7 +810,7 @@ class GachaService:
         elif total >= 4 and got * 2 >= total:
             badges.append("图鉴过半")
         if any(item.card.kind == KIND_AWAKENED for item in owned):
-            badges.append("觉醒见证者")
+            badges.append("常驻满星典藏")
         if any(item.stars >= MAX_STARS for item in owned):
             badges.append("满星大师")
         if any(item.card.kind == KIND_MOMENT for item in owned):
@@ -972,7 +972,7 @@ class GachaService:
                 str(args.get("note") or ""),
             )
         if action == "awaken":
-            return self._act_awaken(group_id, owner_id, speaker, str(args.get("card") or ""))
+            return _ok("觉醒指令已移除啦～现在常驻群友卡池（core）的 R 卡升到满星 3★ 后，会自动获赠全群共享的对应 SSR 典藏卡！")
         if action == "remint":
             return await self._act_remint(group_id, owner_id, speaker, str(args.get("card") or ""), is_master)
         if action == "opt_out":
@@ -1858,15 +1858,14 @@ class GachaService:
                 ("/卡 <编号|卡组 序号|名字>", "查看已抽到的实体卡面（重名自动列紧凑编号目录）"),
             ]),
             ("互动与养成", [
-                ("/送卡 <人> <编号>", "把一张非觉醒卡送给群友"),
+                ("/送卡 <人> <编号>", "把一张可转让卡送给群友"),
                 ("/交换 <人> <我的> <他的>", "发起换卡（10 分钟内 /同意交换 或 /拒绝交换）"),
-                ("/升星 <编号>", f"消耗重复卡升星解锁2★/3★卡面特效与悄悄话；满3★再抽自动转星象碎片({SHARDS_PER_DRAW}碎片=1抽)"),
-                ("/觉醒 <编号>", "满星卡觉醒成专属 SSR 插画超级卡"),
+                ("/升星 <编号>", f"消耗重复卡升星解锁2★/3★卡面特效与悄悄话；常驻池R卡满3★自动赠对应SSR；满3★再抽自动转星象碎片({SHARDS_PER_DRAW}碎片=1抽)"),
             ]),
             ("我的卡与隐私", [
                 ("/我的卡", "看画着你的卡与头号收藏家（/我的卡 收藏家）"),
                 ("/我的卡 重铸", "按最近聊天与新梗重画自己的常驻卡（保留星级）"),
-                ("/我的卡 不画我 / 画我", "已登记立绘默认可用于立绘/觉醒图，随时开关"),
+                ("/我的卡 不画我 / 画我", "已登记立绘默认可用于立绘/SSR插画，随时开关"),
                 ("/我的卡 退出 / 加入", "退出并清理自己的卡 / 重新加入图鉴"),
             ]),
         ]
@@ -2221,18 +2220,9 @@ class GachaService:
                 status = f"首抽必得！解锁你的 2027 元旦专属【SP】卡（升至满星 {MAX_STARS}★ 自动进阶【SSP】并绘专属主题插画）！"
         elif copies > 1:
             if stars >= MAX_STARS:
-                can_awaken = (
-                    ART_PER_DAY > 0
-                    and card.kind in {KIND_MEMBER, KIND_MOOD}
-                    and self.store.awakened_from(group_id, owner_id, card.card_id) is None
-                )
-                dup_hint = (
-                    f"已满 {MAX_STARS}★，可发 /觉醒 {card.no} 画专属 SSR 插画"
-                    if can_awaken
-                    else f"已满 {MAX_STARS}★，当前持有 {copies} 张"
-                )
+                dup_hint = f"已满 {MAX_STARS}★，当前持有 {copies} 张"
             else:
-                dup_hint = f"已持有 {copies} 张，发 /升星 {card.no} 解锁悄悄话"
+                dup_hint = f"已持有 {copies} 张，发 /升星 {card.no} 解锁高星特效与悄悄话"
             status = f"抽到了自己！（{dup_hint}）" if is_self else f"重复卡（{dup_hint}）"
         else:
             status = "抽到了自己！" if is_self else "全新解锁入图鉴！"
@@ -2288,7 +2278,7 @@ class GachaService:
             filt_norm = "missing"
         elif filt_norm in ("已有", "已拥有", "owned"):
             filt_norm = "owned"
-        elif filt_norm in ("可升星", "升星", "可觉醒", "满星", "upgradable"):
+        elif filt_norm in ("可升星", "升星", "满星", "upgradable"):
             filt_norm = "upgradable"
         else:
             filt_norm = "all"
@@ -2361,22 +2351,14 @@ class GachaService:
         total_in_deck = len(pool)
         total_got = sum(1 for c in pool if c.card_id in have_all)
 
-        # Compute upgradable (can /升星) and awakenable (can /觉醒) badges
+        # Compute upgradable (can /升星) badges
         upgradable_ids: set[str] = set()
-        awakenable_ids: set[str] = set()
         for c in pool:
             it = have_all.get(c.card_id)
             if not it:
                 continue
             if it.copies >= 2 and it.stars < MAX_STARS and c.kind != KIND_AWAKENED:
                 upgradable_ids.add(c.card_id)
-            elif (
-                ART_PER_DAY > 0
-                and it.stars >= MAX_STARS
-                and c.kind in {KIND_MEMBER, KIND_MOOD}
-                and self.store.awakened_from(group_id, owner_id, c.card_id) is None
-            ):
-                awakenable_ids.add(c.card_id)
 
         # Smart ordering: story decks preserve chronological chapter sequence (personal SP/SSP first, then CH.01..13);
         # regular decks sort owned first (SSP -> SP -> UR -> SSR -> SR -> R -> seq), then unowned (seq).
@@ -2415,11 +2397,10 @@ class GachaService:
                 return _ok(f"{speaker} 在这个范围里还没有抽到任何卡片，发 /抽卡 来一发吧！")
             subtitle_override = f"仅看已收集（共 {len(filtered)} 张）"
         elif filt_norm == "upgradable":
-            actionable = upgradable_ids | awakenable_ids
-            filtered = [c for c in ordered if c.card_id in actionable]
+            filtered = [c for c in ordered if c.card_id in upgradable_ids]
             if not filtered:
-                return _ok(f"{speaker} 当前没有可升星或可觉醒的卡片哦（抽到重复卡可 /升星，满 3★ 可 /觉醒）。")
-            subtitle_override = f"可升星/可觉醒清单（共 {len(filtered)} 张）"
+                return _ok(f"{speaker} 当前没有可升星的卡片哦（抽到重复卡可 /升星，常驻池 R 卡满 3★ 会自动赠对应 SSR）。")
+            subtitle_override = f"可升星清单（共 {len(filtered)} 张）"
         else:
             filtered = ordered
 
@@ -2482,7 +2463,7 @@ class GachaService:
             subtitle_override=subtitle_override,
             deck_names_by_id=deck_names_by_id,
             upgradable_ids=upgradable_ids,
-            awakenable_ids=awakenable_ids,
+            awakenable_ids=set(),
             footer_hint=footer_hint,
             card_thumbs=card_thumbs,
             binder_tabs=binder_tabs,
@@ -2496,8 +2477,8 @@ class GachaService:
             extra.append(f"当前卡组：《{target_deck.name}》")
         if total_pages > 1:
             extra.append(f"分页：第 {page}/{total_pages} 页（发 /图鉴 {next_cmd_target}{filt_cmd_part} {min(page + 1, total_pages)} 翻页）")
-        if upgradable_ids or awakenable_ids:
-            extra.append(f"可养成：{len(upgradable_ids)} 张可升星，{len(awakenable_ids)} 张可觉醒")
+        if upgradable_ids:
+            extra.append(f"可养成：{len(upgradable_ids)} 张可升星（常驻 R 卡满 3★ 自动获赠对应 SSR）")
         if badges:
             extra.append("收集徽章：" + " / ".join(badges))
         extra_str = ("\n" + "\n".join(extra)) if extra else ""
@@ -2705,7 +2686,7 @@ class GachaService:
         if item is None:
             return _ok(f"{speaker} 手里没有「{card_q}」这张卡。")
         if item.card.kind == KIND_AWAKENED:
-            return _ok("觉醒后的 SSR 超级卡是专属绑定卡，不能赠送哦。")
+            return _ok("满星赠予的专属 SSR 典藏卡为个人绑定卡，不能赠送哦。")
         if item.card.kind == KIND_PERSONAL_SP:
             return _ok("元旦专属 SP/SSP 卡是本人专属绑定卡，不能赠送哦。")
         self.store.give(
@@ -2745,7 +2726,7 @@ class GachaService:
         if want is None:
             return _ok(f"{target[1]} 手里没有「{want_q}」这张卡。")
         if {give.card.kind, want.card.kind} & {KIND_AWAKENED, KIND_PERSONAL_SP}:
-            return _ok("觉醒 SSR 卡与元旦专属 SP/SSP 卡均为本人专属绑定卡，不能拿来交换哦。")
+            return _ok("满星赠予的 SSR 典藏卡与元旦专属 SP/SSP 卡均为个人绑定卡，不能拿来交换哦。")
         self.store.offer(
             group_id=group_id,
             from_id=owner_id,
@@ -2798,7 +2779,7 @@ class GachaService:
         if item.stars >= MAX_STARS:
             if item.card.kind == KIND_PERSONAL_SP:
                 return _ok(f"{item.card.label}({item.card.name}) 已经满 {MAX_STARS} 星进阶为【SSP】啦！")
-            return _ok(f"{item.card.label}({item.card.name}) 已经满 {MAX_STARS} 星啦！满星的卡可以发 /觉醒 {item.card.no} 觉醒成专属 SSR 超级卡。")
+            return _ok(f"{item.card.label}({item.card.name}) 已经满 {MAX_STARS} 星啦！后续再抽到它会自动转化为星象碎片（每 {SHARDS_PER_DRAW} 枚兑 1 抽）哦～")
         if item.copies < 2:
             return _ok(f"{item.card.label}({item.card.name}) 目前只有 1 张，至少需要 2 张重复卡才能升星哦。")
 
@@ -2823,8 +2804,13 @@ class GachaService:
         if not stars:
             return _ok("升星失败，请确认手里有重复卡且未满星。")
 
+        now_iso = _now().isoformat()
         ssp_upgraded = False
         ssp_art_queued = False
+        gifted_ssr: Card | None = None
+        ssr_art_queued = False
+        ssr_art_in_flight = False
+
         if card.kind == KIND_PERSONAL_SP and stars >= MAX_STARS and (card.rarity or "").upper() != SSP:
             new_tags = ["2027元旦", "满星SSP", "初晓典藏"]
             card = (
@@ -2842,10 +2828,59 @@ class GachaService:
                         card_id=card.card_id,
                         owner_id=owner_id,
                         owner_name=speaker,
-                        now=_now().isoformat(),
+                        now=now_iso,
                     )
                     ssp_art_queued = True
                     self._wake_art_loop()
+        elif stars >= MAX_STARS and card.kind in {KIND_MEMBER, KIND_MOOD} and (card.rarity or "").upper() == "R":
+            card_deck = self.store.deck(group_id, card.deck_id) if card.deck_id else None
+            is_core_r = (
+                card_deck is not None
+                and (card_deck.slug == "core" or card_deck.kind == "core")
+                and (card_deck.slug or "").lower() not in ("bots", "liaozhai", "s0")
+            )
+            if is_core_r:
+                existing_ssr = self.store.ssr_for_base(group_id, card.card_id)
+                if existing_ssr is not None:
+                    if self.store.owned(group_id, owner_id, existing_ssr.card_id) is None:
+                        self.store.grant(group_id=group_id, owner_id=owner_id, card_id=existing_ssr.card_id, now=now_iso)
+                    gifted_ssr = existing_ssr
+                elif self.amkr.configured and (ART_PER_DAY > 0 or DECK_ART_PER_DAY > 0):
+                    if not self.store.pending_art_job_for_card(group_id, card.card_id, kind=KIND_AWAKENED):
+                        self.store.add_art_job(
+                            group_id=group_id,
+                            kind=KIND_AWAKENED,
+                            card_id=card.card_id,
+                            owner_id=owner_id,
+                            owner_name=speaker,
+                            now=now_iso,
+                        )
+                        self._wake_art_loop()
+                        ssr_art_queued = True
+                    else:
+                        ssr_art_in_flight = True
+                else:
+                    created_ssr = self.store.add_card(
+                        group_id=group_id,
+                        subject_id=card.subject_id,
+                        subject_name=card.subject_name,
+                        subject_uid=card.subject_uid,
+                        rarity="SSR",
+                        title=f"{card.title}·星耀" if len(card.title) <= 10 else card.title,
+                        skill_name=card.skill_name or "星辉共鸣",
+                        skill_text=card.skill_text or f"常驻群友 {card.name} 满星解锁的共享 SSR 典藏卡。",
+                        note=card.note or f"送给每一位把 {card.name} 升满三星的收藏家～",
+                        stats=card.stats,
+                        now=now_iso,
+                        kind=KIND_AWAKENED,
+                        base_card=card.card_id,
+                        deck_id=card.deck_id,
+                        card_type=card.card_type or KIND_MEMBER,
+                        related_ids=list(card.related_ids),
+                        related_names=list(card.related_names),
+                    )
+                    self.store.grant(group_id=group_id, owner_id=owner_id, card_id=created_ssr.card_id, now=now_iso)
+                    gifted_ssr = created_ssr
 
         upgraded = self.store.owned(group_id, owner_id, card.card_id)
         news = FanNews()
@@ -2860,7 +2895,6 @@ class GachaService:
             f"新解锁的悄悄话：「{note}」",
         ]
         if ssp_upgraded and ssp_art_queued:
-            # Skip sending a premature avatar-only SSP card while the bespoke 2027 illustration is being painted.
             lines.append(
                 f"已满星！你的元旦专属 SP 卡正式升级为【SSP】！"
                 f"{self.persona_name}已立刻开画你的专属 2027 元旦主题插画（有立绘优先参考立绘，其次头像），"
@@ -2874,52 +2908,45 @@ class GachaService:
             return _ok("\n".join(lines))
 
         rel = await self._render_card_to_home(card, upgraded, prefix="star")
+        rel_ssr = ""
+        if gifted_ssr is not None:
+            ssr_owned = self.store.owned(group_id, owner_id, gifted_ssr.card_id)
+            rel_ssr = await self._render_card_to_home(gifted_ssr, ssr_owned, prefix="ssr")
+
         if ssp_upgraded:
             lines.append("已满星！你的元旦专属 SP 卡正式升级为【SSP】！你的 2027 元旦专属 SSP 典藏卡已完成进阶！")
+        elif gifted_ssr is not None:
+            lines.append(
+                f"已满星！常驻 R 卡满 {MAX_STARS}★ 自动获赠对应共享 SSR 典藏卡【{gifted_ssr.label} {gifted_ssr.name}「{gifted_ssr.title}」】！"
+            )
+        elif ssr_art_queued:
+            lines.append(
+                f"已满星！你是全群首位将这张常驻 R 卡升满 {MAX_STARS}★ 的群友，"
+                f"{self.persona_name}已立刻开画全群唯一的对应 SSR 典藏卡，画好后会自动送入你的图鉴并来群里展示！"
+            )
+        elif ssr_art_in_flight:
+            lines.append(
+                f"已满星！这张常驻 R 卡对应的共享 SSR 典藏卡正在后台绘制中，画好后会自动送入你的图鉴并来群里展示！"
+            )
         elif card.kind == KIND_PERSONAL_SP:
             lines.append(f"再升至满星 {MAX_STARS}★ 即可自动升级为【SSP】并解锁专属 2027 元旦主题插画哦！")
         elif stars >= MAX_STARS:
-            lines.append(f"已满星！现在可以发 /觉醒 {card.no} 为它画一张专属 SSR 觉醒插画。")
+            lines.append(
+                f"已满星！3★ 星耀全息卡面特效已解锁，之后再抽到这张卡会自动转化为星象碎片（每 {SHARDS_PER_DRAW} 枚自动兑 1 抽）！"
+            )
         if news.facts:
             lines.append("里程碑喜报：" + "；".join(news.facts))
         lines.append(f"图片路径：{rel}")
-        lines.append(
-            f"请调用 send_message(images=[\"{rel}\"]) 把升星后的卡发出去（不要 @ 卡上被画的群友）！"
-        )
+        if rel_ssr:
+            lines.append(f"图片路径：{rel_ssr}")
+            lines.append(
+                f"请调用 send_message(images=[\"{rel}\", \"{rel_ssr}\"]) 把升星后的 3★ 卡与自动获赠的对应 SSR 典藏卡一起发出去（不要 @ 卡上被画的群友）！"
+            )
+        else:
+            lines.append(
+                f"请调用 send_message(images=[\"{rel}\"]) 把升星后的卡发出去（不要 @ 卡上被画的群友）！"
+            )
         return _ok("\n".join(lines))
-
-    def _act_awaken(self, group_id: str, owner_id: str, speaker: str, card_q: str) -> dict[str, Any]:
-        if not card_q.strip():
-            return _ok("请告诉我要觉醒哪张卡，用法：/觉醒 <编号或名字>")
-        if ART_PER_DAY <= 0:
-            return _ok("当前未开启插画绘制功能，暂时无法觉醒。")
-        item = self._find_owned(group_id, owner_id, card_q)
-        if item is None:
-            return _ok(f"{speaker} 手里没有「{card_q}」这张卡。")
-        card = item.card
-        if card.kind == KIND_PERSONAL_SP:
-            return _ok("元旦专属 SP 卡升到满星 3★ 后会自动升级为【SSP】并绘制专属 2027 元旦主题插画，不需要再单独 /觉醒 哦！")
-        if card.kind not in {KIND_MEMBER, KIND_MOOD}:
-            return _ok("只有普通群友卡或心情卡可以觉醒哦（名场面卡和已觉醒卡不能再觉醒）。")
-        if item.stars < MAX_STARS:
-            return _ok(f"{card.label}({card.name}) 目前只有 {item.stars}★，需要升到满 {MAX_STARS}★ 才能觉醒。")
-        if self.store.awakened_from(group_id, owner_id, card.card_id) is not None:
-            return _ok(f"你已经觉醒过 {card.label}({card.name}) 啦，每张卡只能觉醒一次。")
-        if self.store.pending_art_job(group_id, owner_id, card.card_id):
-            return _ok(f"{card.label}({card.name}) 正在后台画插画中，画好后会自动来群里喊你的！")
-        self.store.add_art_job(
-            group_id=group_id,
-            kind=KIND_AWAKENED,
-            card_id=card.card_id,
-            owner_id=owner_id,
-            owner_name=speaker,
-            now=_now().isoformat(),
-        )
-        self._wake_art_loop()
-        return _ok(
-            f"【觉醒任务已排入画板】已立刻开画 {speaker} 的满星卡 {card.label}({card.name}「{card.title}」) 的 SSR 觉醒插画，"
-            "约 1 分钟画好后会自动来群里叫你领卡！"
-        )
 
     def _act_opt_out(self, group_id: str, owner_id: str) -> dict[str, Any]:
         doomed = [c for c in self.store.cards(group_id) if c.involves(owner_id)]
@@ -2939,8 +2966,8 @@ class GachaService:
             if card:
                 portrait = self._find_portrait(card.subject_name, uid=card.subject_uid or card.subject_id)
         if portrait is not None:
-            return _ok(f"已恢复「画我」权限！立绘库里已有你的参考图（{portrait.parent.name}/{portrait.name}），以后你的卡觉醒时会直接照你的形象来画。")
-        return _ok("已恢复「画我」权限（只要在立绘库里登记了你的设图，以后觉醒时就会默认照着画啦）。")
+            return _ok(f"已恢复「画我」权限！立绘库里已有你的参考图（{portrait.parent.name}/{portrait.name}），以后绘制你的主题插画或满星 SSR 卡时会直接照你的形象来画。")
+        return _ok("已恢复「画我」权限（只要在立绘库里登记了你的设图，以后绘制插画或满星 SSR 卡时就会默认照着画啦）。")
 
     def _act_likeness_off(self, group_id: str, owner_id: str) -> dict[str, Any]:
         self.store.set_likeness_denied(group_id, owner_id, _now().isoformat())
@@ -2948,7 +2975,7 @@ class GachaService:
         self._forget_art_files(art_cards)
         for c in art_cards:
             self.store.set_art(c.card_id, "", likeness=False)
-        return _ok("已关闭你的「画我」权限，并清除了之前照你本人形象画的觉醒插画（卡片本身保留，以后觉醒只画象征物）。")
+        return _ok("已关闭你的「画我」权限，并清除了之前照你本人形象画的插画（卡片本身保留，以后绘制只画象征物）。")
 
     async def _act_remint(
         self,
@@ -3246,8 +3273,14 @@ class GachaService:
             base = self.store.card(group_id, card_id)
             if base is None:
                 return True
-            owner_id = str(job["owner_id"])
-            return self.store.awakened_from(group_id, owner_id, base.card_id) is not None
+            existing = self.store.ssr_for_base(group_id, base.card_id)
+            if existing is None:
+                return False
+            owner_id = str(job.get("owner_id") or "")
+            recipients = set(self.store.max_star_owner_ids(group_id, base.card_id))
+            if owner_id:
+                recipients.add(owner_id)
+            return all(self.store.owned(group_id, uid, existing.card_id) is not None for uid in recipients)
         if kind in (KIND_MOMENT, KIND_DECK_ART, KIND_SSP_UPGRADE):
             card = self.store.card(group_id, card_id)
             return card is None or bool((card.art or "").strip())
@@ -3266,8 +3299,9 @@ class GachaService:
                 if job.get("kind") == KIND_DECK_ART:
                     await check_warming_decks(self, str(job["group_id"]))
                 return
-            quota_key = "deck_art" if job.get("kind") in (KIND_DECK_ART, KIND_SSP_UPGRADE) else "art"
-            quota_limit = DECK_ART_PER_DAY if quota_key == "deck_art" else ART_PER_DAY
+            use_deck_quota = job.get("kind") in (KIND_DECK_ART, KIND_SSP_UPGRADE, KIND_AWAKENED) and DECK_ART_PER_DAY > 0
+            quota_key = "deck_art" if use_deck_quota else "art"
+            quota_limit = DECK_ART_PER_DAY if use_deck_quota else ART_PER_DAY
             if not self._take_quota(quota_key, quota_limit):
                 return
             try:
@@ -3302,13 +3336,27 @@ class GachaService:
                     await check_warming_decks(self, str(job["group_id"]))
 
     async def _paint_awakened(self, job: dict[str, Any]) -> bool:
+        """Paint the ONE shared corresponding SSR card for a permanent Core R card maxed to 3★, and grant it to all 3★ owners."""
         group_id = str(job["group_id"])
-        owner_id = str(job["owner_id"])
-        owner_name = str(job["owner_name"] or owner_id)
+        owner_id = str(job.get("owner_id") or "")
+        owner_name = str(job.get("owner_name") or owner_id)
         base = self.store.card(group_id, str(job["card_id"]))
         if base is None:
             return True
-        if self.store.awakened_from(group_id, owner_id, base.card_id) is not None:
+
+        now_iso = _now().isoformat()
+        recipients = list(
+            dict.fromkeys(
+                ([owner_id] if owner_id else []) + self.store.max_star_owner_ids(group_id, base.card_id)
+            )
+        )
+
+        # Shared-once guarantee: if another job or existing record already created this base_card's SSR, reuse it!
+        existing_ssr = self.store.ssr_for_base(group_id, base.card_id)
+        if existing_ssr is not None:
+            for uid in recipients:
+                if self.store.owned(group_id, uid, existing_ssr.card_id) is None:
+                    self.store.grant(group_id=group_id, owner_id=uid, card_id=existing_ssr.card_id, now=now_iso)
             return True
 
         # Follow universal 3 art rules: unified deck art_style, card-related subject only, portrait -> avatar -> symbolic
@@ -3333,7 +3381,7 @@ class GachaService:
                 art_style=plan["art_style"],
                 art_canvas=art_canvas,
             ),
-            "（请输出觉醒卡 JSON）",
+            "（请输出常驻满星 SSR 典藏卡 JSON）",
         )
         aw = parse_awaken(raw)
         if aw is None:
@@ -3409,20 +3457,29 @@ class GachaService:
             },
         )
         ssr = self.store.card(group_id, ssr.card_id) or ssr
-        self.store.grant(group_id=group_id, owner_id=owner_id, card_id=ssr.card_id, now=now_iso)
-        owned = self.store.owned(group_id, owner_id, ssr.card_id)
+        recipients = list(
+            dict.fromkeys(
+                ([owner_id] if owner_id else []) + self.store.max_star_owner_ids(group_id, base.card_id)
+            )
+        )
+        for uid in recipients:
+            if self.store.owned(group_id, uid, ssr.card_id) is None:
+                self.store.grant(group_id=group_id, owner_id=uid, card_id=ssr.card_id, now=now_iso)
+
+        owned = self.store.owned(group_id, owner_id, ssr.card_id) if owner_id else None
         rel = await self._render_card_to_home(ssr, owned, prefix="ssr")
-        owner_qq = bare_qq_uid(owner_id)
+        mention_qqs = [bare_qq_uid(uid) for uid in recipients if bare_qq_uid(uid)]
+        mention_arg = (
+            f", mentions={json.dumps(mention_qqs, ensure_ascii=False)}" if mention_qqs else ""
+        )
         await self._notify_webhook(
             group_id=group_id,
             content=(
-                f"你给 {owner_name} 专门画的 SSR 觉醒超级卡终于画好啦！\n"
+                f"常驻 R 卡 {base.label}（{base.name}）满星解锁的共享 SSR 典藏卡终于画好啦！已自动送入 {owner_name} 等满星收藏家的图鉴！\n"
                 f"{self._card_summary(ssr, owned)}\n"
                 f"卡面图片路径：{rel}\n"
-                + (f"请用 send_message(channel=\"qq:group:{group_id}\", images=[\"{rel}\"], mentions=[\"{owner_qq}\"]) "
-                   if owner_qq
-                   else f"请用 send_message(channel=\"qq:group:{group_id}\", images=[\"{rel}\"]) ")
-                + "兴冲冲地发到群里喊他来领卡！"
+                f"请用 send_message(channel=\"qq:group:{group_id}\", images=[\"{rel}\"]{mention_arg}) "
+                "兴冲冲地发到群里展示这张全群首次解锁的常驻满星 SSR 典藏卡！"
             ),
         )
         return True
@@ -3545,8 +3602,8 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "gacha",
         "description": (
-            "群友图鉴 V2（统一开放大池两阶段概率/多卡组独立画风/数据库驱动卡面样式/抽卡/收藏/交换/升星/觉醒/月白自主策展与单卡编辑）统一入口：仅限 QQ 群聊。"
-            "支持 /抽卡、/卡组（开放卡池方格概率图）、/图鉴、/卡、/送卡、/交换、/同意交换、/拒绝交换、/升星、/觉醒、/我的卡 及口语请求；"
+            "群友图鉴 V2（统一开放大池两阶段概率/多卡组独立画风/数据库驱动卡面样式/抽卡/收藏/交换/升星/常驻满星赠共享SSR/月白自主策展与单卡编辑）统一入口：仅限 QQ 群聊。"
+            "支持 /抽卡、/卡组（开放卡池方格概率图）、/图鉴、/卡、/送卡、/交换、/同意交换、/拒绝交换、/升星、/我的卡 及口语请求；"
             "月白可直接调用 card_update 编辑任意活跃 V2 卡片的标题/卡名/技能/批注/原话/梗标签/单卡样式微调并清理旧升星悄悄话（不可改稀有度/限量/持有数，S0 绝版老卡默认锁定需临雀授权）；"
             "同时开放给临雀与月白巡检：deck_inspect_topics(看近期群聊热梗/黑话素材)、deck_create(策展并入库原创风格主题卡组，支持 draw_weight/rarity_rates)、"
             "deck_rates(调整各卡组基础抽中权重与组内稀有度分布)、style_list/style_save(查看与热更新数据库 card_styles 样式/CSS/HTML模板)、art_redraw(带视觉质检重绘插画)、"
@@ -3582,7 +3639,6 @@ TOOLS: list[dict[str, Any]] = [
                         "accept",
                         "reject",
                         "star",
-                        "awaken",
                         "remint",
                         "help",
                         "opt_out",
@@ -3601,7 +3657,7 @@ TOOLS: list[dict[str, Any]] = [
                         "art_redraw(带视觉质检重绘某张卡的插画)/"
                         "deck_seal(封箱)/deck_open(开池)/mint_special(收录共创画作特典卡，或传 deck='liaozhai' 收录聊斋志异 SR+ 小事件卡)/view(看某张实体卡面，支持卡组+组内序号)/"
                         "mine(看画自己的卡)/fans(看收藏家)/gift(送卡)/trade(提议换卡)/accept(同意交换)/reject(拒绝交换)/"
-                        "star(升星)/awaken(满星觉醒SSR)/remint(重铸新版卡)/help(玩法卡)/opt_out/opt_in/likeness_on/likeness_off"
+                        "star(升星，常驻池 R 卡满 3★ 自动获赠共享 SSR)/remint(重铸新版卡)/help(玩法卡)/opt_out/opt_in/likeness_on/likeness_off"
                     ),
                 },
                 "deck": {"type": "string", "description": "卡组名、slug（常驻池：core 真人群友R / bots 熟悉BOT三阶 / liaozhai 聊斋志异小事件）、序号，或 collection 时的群友名"},
@@ -3610,11 +3666,11 @@ TOOLS: list[dict[str, Any]] = [
                 "pool_share": {"type": "number", "description": "deck_rates：可选固定大池占比（如 0.80 表示主打池精准占 80% 出率，其余卡组按权重分摊剩余 20%；传 0 或 null 恢复按权重分配）"},
                 "rarity_rates": {"type": "object", "description": "deck_create / deck_rates：该卡组自定义稀有度出率（如 {\"R\": 50, \"SR\": 35, \"SSR\": 12, \"UR\": 3}，缺档自动按比例归一；传 null 或 {} 恢复默认 60/30/8/2）"},
                 "page": {"type": "integer", "description": "collection / deck_list 分页页码（默认 1，图鉴双页卡册每册页 12 张）"},
-                "filter": {"type": "string", "enum": ["all", "missing", "owned", "upgradable"], "description": "collection 筛选：all(全部)/missing(缺卡)/owned(已拥有)/upgradable(可升星或可觉醒)"},
+                "filter": {"type": "string", "enum": ["all", "missing", "owned", "upgradable"], "description": "collection 筛选：all(全部)/missing(缺卡)/owned(已拥有)/upgradable(可升星)"},
                 "query": {"type": "string", "description": "card_search 关键词（人名、称号、标签、或稀有度如 SSR）"},
                 "only_owned": {"type": "boolean", "description": "card_search 是否仅查自己已拥有的卡"},
                 "ttl_days": {"type": "integer", "description": "deck_create 可选：限时开放天数（自动卡组默认 15 天，手动主题卡组默认永久开放直到封箱）"},
-                "card": {"type": "string", "description": "卡编号（如 '118' 或 'No.118'）、组内序号或群友名/称号（view/gift/star/awaken/trade/card_update/art_redraw 时必填）"},
+                "card": {"type": "string", "description": "卡编号（如 '118' 或 'No.118'）、组内序号或群友名/称号（view/gift/star/trade/card_update/art_redraw 时必填）"},
                 "scene": {"type": "string", "description": "art_redraw 可选：覆盖重绘使用的画面描述"},
                 "fix_hint": {"type": "string", "description": "art_redraw 可选：针对上一稿瑕疵的专项修正指令（如 '只画一只单头猫，手自然连在身上'）"},
                 "target": {"type": "string", "description": "对方群友昵称或 QQ 号（gift/trade 时必填）"},
@@ -3805,7 +3861,7 @@ async def lifespan(_app: Starlette):
         service.store.close()
 
 
-_COMPACT_SLASH_RE = re.compile(r"^(/升星|/觉醒|/卡组|/卡|/图鉴)(#?\d+.*)$")
+_COMPACT_SLASH_RE = re.compile(r"^(/升星|/卡组|/卡|/图鉴)(#?\d+.*)$")
 
 
 def parse_slash_command(text: str) -> dict[str, Any] | None:
@@ -3862,7 +3918,7 @@ def parse_slash_command(text: str) -> dict[str, Any] | None:
         filt_map = {
             "缺": "missing", "未拥有": "missing", "差": "missing", "missing": "missing",
             "已有": "owned", "已拥有": "owned", "owned": "owned",
-            "可升星": "upgradable", "升星": "upgradable", "可觉醒": "upgradable", "满星": "upgradable", "upgradable": "upgradable",
+            "可升星": "upgradable", "升星": "upgradable", "满星": "upgradable", "upgradable": "upgradable",
         }
         page = 1
         filt = "all"
@@ -3931,8 +3987,6 @@ def parse_slash_command(text: str) -> dict[str, Any] | None:
         return {"action": "reject"}
     if cmd == "/升星":
         return {"action": "star", "card": " ".join(rest)}
-    if cmd == "/觉醒":
-        return {"action": "awaken", "card": " ".join(rest)}
     if cmd == "/重铸":
         q = " ".join(rest).strip()
         if q in {"我的卡", "我的", "自己"}:
